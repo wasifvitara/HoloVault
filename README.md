@@ -2,6 +2,10 @@
 
 A local-first Android collection tracker. See [the product requirements and current scope](PRD.md) and [the engineering handoff](CLAUDE.md).
 
+## Interface update · 0.2
+
+Install over 0.1 with the same signing identity. No data migration is required. The dashboard uses a midnight palette, mint actions and directional price badges. Drag across the chart to inspect saved daily values after two days of history. Swipe down from a sheet header to dismiss it, except in the item editor. The scanner shows a framing guide for the selected layout. Settings → Motion follows the device by default and can disable animation independently.
+
 ## Run on Android
 
 Install your signed HoloVault.apk on Android 12 or later. Use a current Android System WebView. The primary target is a Pixel 10 Pro XL. No server, cloud account or paid API is required. A device with a secure lock prompts for authentication at cold launch. This is a hybrid Android APK with bundled React screens and Java platform integration.

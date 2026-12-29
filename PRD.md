@@ -1,12 +1,14 @@
 # HoloVault · Android product requirements
 
-**Release 0.1 · Implementation handoff**
+**Release 0.2 · Implementation handoff**
 
 Build a private, dark Android portfolio for 100+ collectibles. Prioritise Pokémon, support console hardware, games, Beyblades, Bakugan and other items. Target the Pixel 10 Pro XL. AUD is primary and USD is optional. No additional spend, hosted app, paid feed or mandatory account. No automatic purchases.
 
 ## What ships today
 
-| Workflow | 0.1 status | Next increment |
+The Android 0.2 update adds animated navigation, swipe dismissal for non-editing sheets, scanner framing previews, a scrubber for recorded daily totals and a persistent reduced-motion override. No new permissions or external services are required.
+
+| Workflow | 0.2 status | Next increment |
 |---|---|---|
 | Capture | Android camera, multiselect, local English OCR, fixed 2×2 and 3×3 crops with skipped slots and review drafts | Live multi-frame capture, perspective correction, automatic pocket detection and per-card matching |
 | Review | Editable identity, reference comparison, condition, notes, owner authenticity, exclusions | Evidence-linked wear suggestions and discrepancy checks. No automated authenticity certification |

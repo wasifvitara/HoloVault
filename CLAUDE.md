@@ -5,7 +5,7 @@ Read PRD.md and README.md. Continue the Android app. Keep the existing package I
 ## Map
 
 - android/java/Main.java loads bundled assets from an isolated HTTPS origin. It handles cold-start unlock, Android insets, message channel, camera, document export, notifications and JobScheduler. Photo.java grants narrow capture access. Prices.java checks watch thresholds without the UI.
-- src/main.jsx contains the five destinations and sheets. src/data.js owns Dexie, online catalogue, monetary rules, image crops and local OCR. src/style.css defines the dark interface. prepare.mjs creates ignored local assets. seed.py refreshes bundled public data manually.
+- src/main.jsx contains the five destinations and sheets. src/data.js owns Dexie, online catalogue, monetary rules, image crops and local OCR. src/Motion.jsx contains gesture handling, the capture guide and the interactive history chart. src/style.css defines the dark interface, transitions and reduced-motion behaviour. prepare.mjs creates ignored local assets. seed.py refreshes bundled public data manually.
 - npm run apk signs and verifies. npm test exercises the offline bundled interface. Use a disposable emulator for platform checks. No real device is required for the automated UI suite.
 
 ## Priorities

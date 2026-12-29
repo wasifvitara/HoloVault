@@ -18,9 +18,11 @@ import {
   RefreshCw,
   ChevronRight,
   Camera,
-  Grid2X2,
   ImagePlus,
-  ArrowLeft,
+  ArrowDownRight,
+  Check,
+  TrendingUp,
+  ArrowLeftRight,
   ShieldCheck,
   ExternalLink,
   WalletCards,
@@ -47,6 +49,7 @@ import {
 } from "./data";
 import "@fontsource-variable/manrope";
 import "./style.css";
+import { Sheet, Chart, CaptureGuide } from "./Motion";
 const cats = ["Pokémon", "Console", "Game", "Beyblade", "Bakugan", "Other"];
 const blank = (c, photos = []) => ({
   id: uid(),
@@ -69,7 +72,14 @@ function Tabs({ options, current, on }) {
         <button
           key={x}
           className={x === current ? "active" : ""}
-          onClick={() => on(x)}
+          aria-pressed={x === current}
+          onClick={(e) => {
+            e.currentTarget.scrollIntoView({
+              block: "nearest",
+              inline: "nearest",
+            });
+            on(x);
+          }}
         >
           {x}
         </button>
@@ -80,7 +90,7 @@ function Tabs({ options, current, on }) {
 function Guide({ c, open, money, fx }) {
   const delta = change(c);
   return (
-    <button className="row" onClick={() => open(c)}>
+    <button className="row quote" onClick={() => open(c)}>
       <Thumb c={c} />
       <span className="grow">
         <b>{c.name}</b>
@@ -91,13 +101,13 @@ function Guide({ c, open, money, fx }) {
       </span>
       <span className="right">
         <b>{money(price(c, fx))}</b>
-        <small className={delta < 0 ? "down" : "up"}>
+        <small className={delta == null ? "" : delta < 0 ? "down" : "up"}>
+          {delta != null && (delta < 0 ? <ArrowDownRight /> : <ArrowUpRight />)}
           {delta != null
             ? (delta >= 0 ? "+" : "") + delta.toFixed(1) + "%"
             : "View card"}
         </small>
       </span>
-      <ChevronRight size={16} />
     </button>
   );
 }
@@ -110,39 +120,6 @@ function Thumb({ c }) {
     </span>
   );
 }
-function Chart({ history, money }) {
-  const [range, set] = state("30D");
-  const list = history.filter(
-    (h) => range === "All" || Date.now() - h.time < parseInt(range) * DAY,
-  );
-  const a = list.map((h) => h.total),
-    min = Math.min(...a),
-    span = Math.max(...a) - min || 1;
-  return (
-    <>
-      <svg
-        viewBox="0 0 320 78"
-        role="img"
-        aria-label="Saved daily totals including new purchases"
-      >
-        <polyline
-          points={a
-            .map((v, i) =>
-              [(i * 316) / Math.max(1, a.length - 1), 72 - (v - min) * 66].join(
-                ",",
-              ),
-            )
-            .join(" ")}
-          stroke="var(--mint)"
-          strokeWidth="2"
-          fill="none"
-        />
-      </svg>
-      <small>{list.length} saved days · Includes additions and sales</small>
-      <Tabs options={["7D", "30D", "365D", "All"]} current={range} on={set} />
-    </>
-  );
-}
 let nativePort;
 window.addEventListener("message", (e) => {
   if (e.data === "vault" && e.ports.length && !nativePort) {
@@ -152,7 +129,7 @@ window.addEventListener("message", (e) => {
 });
 function App() {
   const [page, setPage] = state("Home"),
-    [modal, show] = state(null),
+    [modal, setModal] = state(null),
     [msg, say] = state(""),
     [busy, spin] = state(false),
     [hidden, hide] = state(false),
@@ -161,6 +138,28 @@ function App() {
     [q, query] = state(""),
     [tab, pick] = state("Movers"),
     [results, found] = state(null);
+  const [closing, setClosing] = state(false);
+  const show = (next) => {
+    if (
+      !next &&
+      modal &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches &&
+      document.documentElement.dataset.motion !== "off"
+    ) {
+      setClosing(true);
+      return;
+    }
+    setClosing(false);
+    setModal(next);
+  };
+  useEffect(() => {
+    if (!closing) return;
+    const timer = setTimeout(() => {
+      setModal(null);
+      setClosing(false);
+    }, 155);
+    return () => clearTimeout(timer);
+  }, [closing]);
   useEffect(() => {
     window.closeVaultSheet = () => {
       if (modal) {
@@ -373,7 +372,7 @@ function App() {
   );
   return (
     <>
-      <main>
+      <main inert={!!modal}>
         <header>
           <button className="brand" onClick={() => go("Home")}>
             <span className="logo">
@@ -383,7 +382,9 @@ function App() {
           </button>
           <div>
             <button aria-label="Currency" onClick={() => unit(!usd)}>
-              {usd ? "USD" : "AUD"}
+              <span>
+                {usd ? "USD" : "AUD"} <ArrowLeftRight />
+              </span>
             </button>
             <button
               aria-label="Settings"
@@ -393,227 +394,271 @@ function App() {
             </button>
           </div>
         </header>
-        {page === "Home" && (
-          <>
-            <section className="hero">
-              <div className="stack">
-                {[starter[3], starter[1], starter[0]].map((c) => (
-                  <img key={c.id} src={art(c)} alt="" />
-                ))}
-              </div>
-              <div className="caption">
-                Portfolio value{" "}
-                <button
-                  aria-label="Toggle privacy"
-                  onClick={() => hide(!hidden)}
+        <div className="page" key={page}>
+          {page === "Home" && (
+            <>
+              <section className="hero">
+                <svg
+                  className="foil"
+                  aria-hidden="true"
+                  viewBox="0 0 420 220"
+                  preserveAspectRatio="none"
                 >
-                  {hidden ? <EyeOff /> : <Eye />}
-                </button>
-              </div>
-              <h1>
-                {priced.length ? money(total) : hidden ? "••••" : "$0.00"}
-              </h1>
-              <small>
-                {owned.length} {owned.length === 1 ? "item" : "items"}{" "}
-                &nbsp;·&nbsp; {priced.length} valued
-              </small>
-              <button className="primary" onClick={scan}>
-                <Plus /> Add item
-              </button>
-              {history.length > 1 && !hidden && (
-                <Chart history={history} money={money} />
-              )}
-            </section>
-            {linkedGuides.length > 0 && (
-              <button className="row panel" onClick={market}>
-                <span className="grow">
-                  <b>Card guide · {linkedGuides.length}</b>
-                  <small>Separate from portfolio value</small>
-                </span>
-                <b>
-                  {money(linkedGuides.reduce((s, c) => s + price(c, fx), 0))}
-                </b>
-              </button>
-            )}
-            {review.length > 0 && (
-              <button
-                className="row panel"
-                onClick={() => {
-                  go("Collection");
-                  choose("Review");
-                }}
-              >
-                <ShieldCheck />
-                <b className="grow">{review.length} to review</b>
-                <ChevronRight />
-              </button>
-            )}
-            {owned.length > 0 && (
-              <>
-                <div className="heading">
-                  <h2>Recently added</h2>
-                  <button onClick={() => go("Collection")}>
-                    View all <ChevronRight />
+                  {Array.from({ length: 22 }, (_, i) => (
+                    <path
+                      key={i}
+                      d={
+                        "M " +
+                        (60 + i * 8) +
+                        " 240 Q 285 " +
+                        (190 - i * 8) +
+                        " 461 " +
+                        (100 - i * 9)
+                      }
+                    />
+                  ))}
+                </svg>
+                <div className="stack" aria-hidden="true">
+                  {[starter[3], starter[1], starter[0]].map((c) => (
+                    <img key={c.id} src={art(c)} alt="" />
+                  ))}
+                </div>
+                <div className="caption">
+                  Portfolio value{" "}
+                  <button
+                    aria-label="Toggle privacy"
+                    onClick={() => hide(!hidden)}
+                  >
+                    {hidden ? <EyeOff /> : <Eye />}
                   </button>
                 </div>
-                <div className="strip">
-                  {owned
-                    .sort((a, b) => b.created - a.created)
-                    .slice(0, 6)
-                    .map((i) => (
-                      <button key={i.id} onClick={() => edit(i)}>
-                        <Thumb c={i.photos.length ? i : catalog.get(i.ref)} />
-                        <b>{i.name}</b>
-                        <small>{money(value(i))}</small>
-                      </button>
-                    ))}
-                </div>
-              </>
-            )}
-            <div className="heading">
-              <h2>Pokémon movers</h2>
-              <button onClick={market}>
-                View all <ChevronRight />
-              </button>
-            </div>
-            <small>Cardmarket · 7-day vs 30-day average</small>
-            <div className="panel">{list(movers.slice(0, 5))}</div>
-            <p>
-              Guide prices via TCGdex · {cm(movers[0])?.updated.slice(0, 10)}
-              <br />
-              Converted from EUR. Australian sold prices may differ.
-            </p>
-          </>
-        )}
-        {page === "Collection" && (
-          <>
-            <div className="heading">
-              <h2>Collection · {owned.length}</h2>
-              <button onClick={scan}>
-                <Plus /> Add
-              </button>
-            </div>
-            {searchBox}
-            <Tabs
-              options={["All", "Review", "Unpriced", ...cats, "Sold"]}
-              current={filter}
-              on={choose}
-            />
-            <div className="grid">
-              {visible.map((i) => (
-                <button key={i.id} onClick={() => edit(i)}>
-                  <Thumb c={i.photos.length ? i : catalog.get(i.ref)} />
-                  <b>{i.name}</b>
-                  <small>
-                    {i.sold
-                      ? "Sold"
-                      : needs(i)
-                        ? "Review"
-                        : i.auth === "Replica"
-                          ? "Replica"
-                          : value(i) == null
-                            ? "Unpriced"
-                            : money(value(i))}
-                  </small>
+                <h1
+                  className={
+                    money(total).length > 10
+                      ? "compact"
+                      : money(total).length > 7
+                        ? "medium"
+                        : ""
+                  }
+                  key={String(usd) + hidden + total}
+                >
+                  {priced.length ? money(total) : hidden ? "••••" : "$0.00"}
+                </h1>
+                <small>
+                  {owned.length} {owned.length === 1 ? "item" : "items"}{" "}
+                  &nbsp;·&nbsp; {priced.length} valued
+                </small>
+                <button className="primary" onClick={scan}>
+                  <Plus /> Add item
                 </button>
-              ))}
-            </div>
-            {!visible.length && (
-              <Empty
-                text={
-                  items.length
-                    ? "No matching items"
-                    : "Ready for your first item?"
-                }
-                action={scan}
-                label="Add item"
-              />
-            )}
-          </>
-        )}
-        {page === "Market" && (
-          <>
-            <div className="heading">
-              <h2>Pokémon market</h2>
-              <button onClick={() => sync(true)} disabled={busy}>
-                <RefreshCw className={busy ? "spin" : ""} />
-                {busy ? "Checking" : "Refresh"}
-              </button>
-            </div>
-            {searchBox}
-            <Tabs
-              options={["Movers", "Watching", "Playable"]}
-              current={tab}
-              on={(x) => {
-                pick(x);
-                query("");
-                found(null);
-              }}
-            />
-            <p>
-              {tab === "Playable" ? "Standard legal per TCGdex · " : ""}Saved
-              cards · Cardmarket 7-day vs 30-day average. Tap Find to search
-              online.
-            </p>
-            <div className="panel">
-              {list(
-                results ||
-                  guides.filter((c) =>
-                    (c.name + " #" + c.localId)
-                      .toLowerCase()
-                      .includes(q.toLowerCase()),
-                  ),
+                {history.length > 1 && !hidden && (
+                  <Chart history={history} money={money} />
+                )}
+              </section>
+              {linkedGuides.length > 0 && (
+                <button className="row panel" onClick={market}>
+                  <span className="grow">
+                    <b>Card guide · {linkedGuides.length}</b>
+                    <small>Separate from portfolio value</small>
+                  </span>
+                  <b>
+                    {money(linkedGuides.reduce((s, c) => s + price(c, fx), 0))}
+                  </b>
+                </button>
               )}
-            </div>
-            {!q && !guides.length && (
-              <Empty
-                text="Open a card to save it to your watchlist."
-                action={() => pick("Movers")}
-                label="Browse cards"
+              {review.length > 0 && (
+                <button
+                  className="row panel"
+                  onClick={() => {
+                    go("Collection");
+                    choose("Review");
+                  }}
+                >
+                  <ShieldCheck />
+                  <b className="grow">{review.length} to review</b>
+                  <ChevronRight />
+                </button>
+              )}
+              {owned.length > 0 && (
+                <>
+                  <div className="heading">
+                    <h2>Recently added</h2>
+                    <button onClick={() => go("Collection")}>
+                      View all <ChevronRight />
+                    </button>
+                  </div>
+                  <div className="strip">
+                    {owned
+                      .sort((a, b) => b.created - a.created)
+                      .slice(0, 6)
+                      .map((i) => (
+                        <button key={i.id} onClick={() => edit(i)}>
+                          <Thumb c={i.photos.length ? i : catalog.get(i.ref)} />
+                          <b>{i.name}</b>
+                          <small>{money(value(i))}</small>
+                        </button>
+                      ))}
+                  </div>
+                </>
+              )}
+              <div className="heading">
+                <h2 className="marketTitle">
+                  <TrendingUp /> Pokémon movers
+                </h2>
+                <button onClick={market}>
+                  View all <ChevronRight />
+                </button>
+              </div>
+              <small>Cardmarket · 7-day vs 30-day average</small>
+              <div className="panel quotes">{list(movers.slice(0, 5))}</div>
+              <p>
+                Guide prices via TCGdex · {cm(movers[0])?.updated.slice(0, 10)}
+                <br />
+                Converted from EUR. Australian sold prices may differ.
+              </p>
+            </>
+          )}
+          {page === "Collection" && (
+            <>
+              <div className="heading">
+                <h2>Collection · {owned.length}</h2>
+                <button onClick={scan}>
+                  <Plus /> Add
+                </button>
+              </div>
+              {searchBox}
+              <Tabs
+                options={["All", "Review", "Unpriced", ...cats, "Sold"]}
+                current={filter}
+                on={choose}
               />
-            )}
-            {results?.length === 0 && (
-              <p>No matches. Try just the Pokémon name.</p>
-            )}
-          </>
-        )}
-        {page === "Alerts" && (
-          <>
-            <h2>Price alerts</h2>
-            <p>
-              Watched cards are checked daily when you open HoloVault. Alerts
-              appear here for a 10% rise since watching or when the AUD guide
-              reaches your target.
-            </p>
-            {!alerts.length && (
-              <Empty
-                text="No price alerts yet"
-                label="Manage watchlist"
-                action={() => {
-                  go("Market");
-                  pick("Watching");
+              <div className="grid" key={filter}>
+                {visible.map((i) => (
+                  <button key={i.id} onClick={() => edit(i)}>
+                    <Thumb c={i.photos.length ? i : catalog.get(i.ref)} />
+                    <b>{i.name}</b>
+                    <small>
+                      {i.sold
+                        ? "Sold"
+                        : needs(i)
+                          ? "Review"
+                          : i.auth === "Replica"
+                            ? "Replica"
+                            : value(i) == null
+                              ? "Unpriced"
+                              : money(value(i))}
+                    </small>
+                  </button>
+                ))}
+              </div>
+              {!visible.length && (
+                <Empty
+                  text={
+                    items.length
+                      ? "No matching items"
+                      : "Ready for your first item?"
+                  }
+                  action={scan}
+                  label="Add item"
+                />
+              )}
+            </>
+          )}
+          {page === "Market" && (
+            <>
+              <div className="heading">
+                <h2>Pokémon market</h2>
+                <button onClick={() => sync(true)} disabled={busy}>
+                  <RefreshCw className={busy ? "spin" : ""} />
+                  {busy ? "Checking" : "Refresh"}
+                </button>
+              </div>
+              {searchBox}
+              <Tabs
+                options={["Movers", "Watching", "Playable"]}
+                current={tab}
+                on={(x) => {
+                  pick(x);
+                  query("");
+                  found(null);
                 }}
               />
-            )}
-            {alerts
-              .sort((a, b) => b.time - a.time)
-              .map((a) => (
-                <button
-                  key={a.id}
-                  className="row panel"
-                  onClick={() => open(catalog.get(a.card))}
-                >
-                  <Bell />
-                  <span>
-                    {a.text}
-                    <small>{new Date(a.time).toLocaleString()}</small>
-                  </span>
-                </button>
-              ))}
-          </>
-        )}
+              <p>
+                {tab === "Playable" ? "Standard legal per TCGdex · " : ""}Saved
+                cards · Cardmarket 7-day vs 30-day average. Tap Find to search
+                online.
+              </p>
+              <div className="panel quotes" key={tab}>
+                {list(
+                  results ||
+                    guides.filter((c) =>
+                      (c.name + " #" + c.localId)
+                        .toLowerCase()
+                        .includes(q.toLowerCase()),
+                    ),
+                )}
+              </div>
+              {!q && !guides.length && (
+                <Empty
+                  text="Open a card to save it to your watchlist."
+                  action={() => pick("Movers")}
+                  label="Browse cards"
+                />
+              )}
+              {results?.length === 0 && (
+                <p>No matches. Try just the Pokémon name.</p>
+              )}
+            </>
+          )}
+          {page === "Alerts" && (
+            <>
+              <h2>Price alerts</h2>
+              <p>
+                Get alerts when a watched card rises 10% or reaches your AUD
+                target.
+              </p>
+              {!alerts.length && (
+                <Empty
+                  text="No price alerts yet"
+                  label="Manage watchlist"
+                  action={() => {
+                    go("Market");
+                    pick("Watching");
+                  }}
+                />
+              )}
+              {alerts
+                .sort((a, b) => b.time - a.time)
+                .map((a) => (
+                  <button
+                    key={a.id}
+                    className="row panel"
+                    onClick={() => open(catalog.get(a.card))}
+                  >
+                    <Bell />
+                    <span>
+                      {a.text}
+                      <small>{new Date(a.time).toLocaleString()}</small>
+                    </span>
+                  </button>
+                ))}
+            </>
+          )}
+        </div>
       </main>
-      <nav>
+      <nav inert={!!modal} aria-label="Main navigation">
+        <div className="navTrack" aria-hidden="true">
+          <i
+            style={{
+              translate:
+                ["Home", "Collection", "Scan", "Market", "Alerts"].indexOf(
+                  page,
+                ) *
+                  100 +
+                "% 0",
+            }}
+          />
+        </div>
         {[
           [House, "Home"],
           [Layers, "Collection"],
@@ -622,8 +667,11 @@ function App() {
           [Bell, "Alerts"],
         ].map(([Icon, label]) => (
           <button
+            aria-current={page === label ? "page" : undefined}
             key={label}
-            className={label === page ? "active" : ""}
+            className={
+              label === "Scan" ? "scanAction" : label === page ? "active" : ""
+            }
             onClick={() => (label === "Scan" ? scan() : go(label))}
           >
             <span>
@@ -635,33 +683,25 @@ function App() {
       </nav>
       {modal && (
         <div
-          className="shade"
+          className={closing ? "shade closing" : "shade"}
           onClick={(e) => {
             if (e.target === e.currentTarget && modal.type !== "item")
               show(null);
           }}
         >
-          <section
-            className="sheet"
-            role="dialog"
-            aria-modal="true"
+          <Sheet
             key={modal.type + (modal.i?.id || "")}
+            kind={modal.type}
+            close={() => show(null)}
+            title={
+              {
+                settings: "Settings",
+                scan: "Add to vault",
+                item: "Item details",
+                guide: "Card guide",
+              }[modal.type]
+            }
           >
-            <div className="heading">
-              <h2>
-                {
-                  {
-                    settings: "Settings",
-                    scan: "Add to vault",
-                    item: "Item details",
-                    guide: "Card guide",
-                  }[modal.type]
-                }
-              </h2>
-              <button aria-label="Close" onClick={() => show(null)}>
-                <X />
-              </button>
-            </div>
             {modal.type === "guide" && (
               <Detail {...{ c: modal.c, watch, edit, fx, money, say }} />
             )}
@@ -672,10 +712,15 @@ function App() {
               />
             )}
             {modal.type === "settings" && <Settings {...{ say, fx, go }} />}
-          </section>
+          </Sheet>
         </div>
       )}
-      {msg && <aside role="status">{msg}</aside>}
+      {msg && (
+        <aside key={msg} role="status">
+          {/saved|restored/i.test(msg) && <Check />}
+          {msg}
+        </aside>
+      )}
     </>
   );
 }
@@ -713,7 +758,9 @@ function Detail({ c, watch, edit, fx, money, say }) {
     [target, set] = state(w?.target || "");
   return (
     <>
-      <img className="full" src={art(c)} alt={c.name} />
+      <div className="showcase">
+        <img className="full" src={art(c)} alt={c.name} />
+      </div>
       <h2>{c.name}</h2>
       <small>
         {c.set} · #{c.localId} · English
@@ -751,7 +798,7 @@ function Detail({ c, watch, edit, fx, money, say }) {
           say("Watch saved");
         }}
       >
-        <Star />
+        <Star key={String(!!w)} fill={w ? "currentColor" : "none"} />
         {w ? "Update watch" : "Watch card"}
       </button>
       {w && (
@@ -814,6 +861,7 @@ function Scan({ edit, go, choose, say }) {
           put([]);
         }}
       />
+      {!pics.length && <CaptureGuide mode={mode} busy={busy} />}
       <p>
         {mode === "Single"
           ? "One item per scan. Include the front, back and visible wear. Photos stay on this device."
@@ -833,14 +881,16 @@ function Scan({ edit, go, choose, say }) {
         {pics.map((p, i) => (
           <button
             key={i}
-            style={{ opacity: skip.includes(i) ? 0.2 : 1 }}
+            aria-label={"Pocket " + (i + 1)}
+            aria-pressed={!skip.includes(i)}
             onClick={() =>
               toggle(
                 skip.includes(i) ? skip.filter((x) => x !== i) : [...skip, i],
               )
             }
           >
-            <img src={p} />
+            <img alt="" src={p} />
+            <span>{skip.includes(i) ? <X /> : <Check />}</span>
           </button>
         ))}
       </div>
@@ -1180,6 +1230,23 @@ function Item({ initial, items, say, show, money, catalog, fx }) {
     </>
   );
 }
+document.documentElement.dataset.motion =
+  localStorage.getItem("motion") || "system";
+function MotionSettings() {
+  const [mode, set] = state(document.documentElement.dataset.motion);
+  return (
+    <Tabs
+      options={["Use device setting", "Reduce motion"]}
+      current={mode === "off" ? "Reduce motion" : "Use device setting"}
+      on={(v) => {
+        const key = v === "Reduce motion" ? "off" : "system";
+        document.documentElement.dataset.motion = key;
+        localStorage.setItem("motion", key);
+        set(key);
+      }}
+    />
+  );
+}
 function Settings({ say, fx, go }) {
   return (
     <>
@@ -1289,6 +1356,8 @@ function Settings({ say, fx, go }) {
           }}
         />
       </label>
+      <h2>Motion</h2>
+      <MotionSettings />
       <h2>Android notifications</h2>
       <p>
         Optional daily background checks for watched cards. Android controls
