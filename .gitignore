@@ -1,0 +1,15 @@
+node_modules
+dist
+.env*
+.vercel
+.DS_Store
+*.backup.json
+.local/
+*.jks
+*.keystore
+*.apk*
+build/
+Collectr-PRD.html
+public/cards/
+public/ocr/
+personal/
