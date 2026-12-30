@@ -537,11 +537,25 @@ function App() {
                   }
                   key={String(usd) + hidden + total}
                 >
-                  {priced.length ? money(total) : hidden ? "••••" : "$0.00"}
+                  {/* Nothing until the vault has been read: an empty total here
+                      would look, for a moment, like an empty vault. */}
+                  {!data
+                    ? "\u00a0"
+                    : priced.length
+                      ? money(total)
+                      : hidden
+                        ? "••••"
+                        : "$0.00"}
                 </h1>
                 <small>
-                  {owned.length} {owned.length === 1 ? "item" : "items"}{" "}
-                  &nbsp;·&nbsp; {priced.length} valued
+                  {data ? (
+                    <>
+                      {owned.length} {owned.length === 1 ? "item" : "items"}{" "}
+                      &nbsp;·&nbsp; {priced.length} valued
+                    </>
+                  ) : (
+                    "\u00a0"
+                  )}
                 </small>
                 <button className="primary" onClick={scan}>
                   <Plus /> Add item
@@ -1737,4 +1751,21 @@ function Start() {
     </main>
   );
 }
+// A picture that cannot be loaded (offline, or a reference with no artwork)
+// leaves a clean gap instead of the browser's broken-image mark. These events
+// do not bubble, so they are caught on the way down.
+document.addEventListener(
+  "error",
+  (e) => {
+    if (e.target?.tagName === "IMG") e.target.style.visibility = "hidden";
+  },
+  true,
+);
+document.addEventListener(
+  "load",
+  (e) => {
+    if (e.target?.tagName === "IMG") e.target.style.visibility = "";
+  },
+  true,
+);
 createRoot(document.getElementById("root")).render(<Start />);

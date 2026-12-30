@@ -1212,9 +1212,10 @@ aside svg {
 .sheet.settings > .heading + h2 {
   margin-top: 0;
 }
-/* A file button is a label, and must not pick up a form label's spacing. */
+/* A file button is a label, and must not pick up a form label's spacing:
+   either margin would shift it against the button beside it. */
 .links > .file {
-  margin-top: 0;
+  margin: 0;
 }
 /* A short fixed set of options: wrap onto a second line instead of scrolling out of view. */
 .tabs.choices {
