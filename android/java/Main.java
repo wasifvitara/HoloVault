@@ -228,9 +228,11 @@ public class Main extends Activity {
   // Used for the first unlock and every relock.
   private void unlock() {
     if (!secure()) {
-      // The screen lock was removed while locked. Nothing can authenticate
-      // now, so begin again as a fresh start would.
-      recreate();
+      // The screen lock was removed while locked, which Android only allows
+      // after the owner has proved who they are. Nothing can authenticate
+      // now, and a fresh start would open without asking, so open as it is:
+      // an edit that was in progress is still there.
+      reveal();
       return;
     }
     CancellationSignal old = prompt;
