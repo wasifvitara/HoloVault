@@ -2,43 +2,38 @@
 // records by how well they fit. Pure: no browser, no storage, no network, so it
 // is tested in Node (test/identify.mjs).
 
-// The total printed after the slash, by catalogue set id: TCGdex `official`
-// counts, read from its public set list on 2026-12-30. Saved cards keep only the
-// set's name, so this is what lets "165" point at one set without a request.
-// Promo sets print no total and are left out. A newer set that is missing here
-// only loses that one piece of evidence.
-const TOTALS = Object.fromEntries(
-  (
-    "base1 102,base2 64,base3 62,base4 130,base5 82,gym1 132,gym2 132,neo1 111," +
-    "neo2 75,neo3 64,neo4 105,lc 110,ecard1 165,ecard2 147,ecard3 144,ex1 109," +
-    "ex2 100,ex3 97,ex4 95,ex5 101,ex6 112,ex7 109,ex8 107,ex9 106,ex10 115," +
-    "ex11 113,ex12 92,ex13 110,ex14 100,ex15 101,ex16 108,pop1 17,pop2 17," +
-    "pop3 17,pop4 17,pop5 17,pop6 17,pop7 17,pop8 17,pop9 17,dp1 130,dp2 123," +
-    "dp3 132,dp4 106,dp5 100,dp6 146,dp7 100,pl1 127,pl2 111,pl3 147,pl4 99," +
-    "ru1 16,hgss1 123,hgss2 95,hgss3 90,hgss4 102,col1 95,bw1 114,bw2 98," +
-    "bw3 101,bw4 99,bw5 108,bw6 124,dv1 20,bw7 149,bw8 135,bw9 116,bw10 101," +
-    "bw11 113,rc 25,xy0 39,xy1 146,xy2 106,xy3 111,xy4 119,xy5 160,dc1 34," +
-    "xy6 108,xy7 98,xy8 162,xy9 122,g1 83,xy10 124,xy11 114,xy12 108,sm1 149," +
-    "sm2 145,sm3 147,sm3.5 73,sm4 111,sm5 156,sm6 131,sm7 168,sm7.5 70,sm8 214," +
-    "sm9 181,det1 18,sm10 214,sm11 236,sm115 68,sma 94,sm12 236,swsh1 202," +
-    "swsh2 192,swsh3 189,swsh3.5 73,swsh4 185,swsh4.5sv 122,swsh4.5 72," +
-    "swsh5 163,swsh6 198,swsh7 203,cel25 25,swsh8 264,swsh9 172,swsh9tg 30," +
-    "swsh10 189,swsh10tg 30,swsh10.5 78,swsh11 196,swsh11tg 30,swsh12tg 30," +
-    "swsh12 195,swsh12.5gg 70,swsh12.5 159,sv01 198,sv02 193,sv03 197," +
-    "sv03.5 165,sv04 182,sv04.5 91,sv05 162,sv06 167,sv06.5 64,sv07 142," +
-    "sv08 191,sv08.5 131,sv09 159,sv10 182,sv10.5b 86,sv10.5w 86,me01 132," +
-    "me02 94,me02.5 217,me03 88,me04 86,me05 84,me06 103,30th 128"
-  )
-    .split(",")
-    .map((x) => x.split(" "))
-    .map(([id, n]) => [id, +n]),
-);
-const KNOWN = new Set(Object.values(TOTALS));
+// ---- The index -----------------------------------------------------------
+// src/catalogue.json: every English card's set, number and name, written by
+// catalogue.mjs. Saved cards keep only their set's name, so the index is also
+// what lets a printed total of 165 point at one set without a request.
+let totals = new Map(),
+  known = new Set();
+
+// Takes the file's contents, uses its set totals from then on, and resolves to
+// its cards, newest set first. A set it lacks has no known total: that neither
+// supports a card nor rules it out.
+export function openIndex(raw) {
+  const cards = [];
+  for (const [id, set, , list] of raw.sets.toReversed())
+    for (const line of list.split("\n")) {
+      const at = line.indexOf("|"),
+        localId = line.slice(0, at);
+      cards.push({
+        id: id + "-" + localId,
+        localId,
+        name: line.slice(at + 1),
+        set,
+      });
+    }
+  totals = new Map(raw.sets.filter((s) => s[2]).map((s) => [s[0], s[2]]));
+  known = new Set(totals.values());
+  return cards;
+}
 
 const setId = (c) => c.id.slice(0, Math.max(0, c.id.lastIndexOf("-")));
 export const setName = (c) =>
   (typeof c?.set === "string" ? c.set : c?.set?.name) || setId(c);
-export const totalOf = (c) => TOTALS[setId(c)] ?? null;
+export const totalOf = (c) => totals.get(setId(c)) ?? null;
 // Pocket is a phone game: its set ids start with a capital, printed sets' never do.
 const digital = (c) => /^[A-Z]/.test(c.id);
 
@@ -106,11 +101,20 @@ export function numbersIn(text) {
       const pre = p ? PREFIX[p] || p : "",
         n = digits(a),
         rest = digits(b);
-      // A rarity mark after the total is often read as one more digit.
-      const total =
-        [3, 2].map((k) => rest.slice(0, k)).find((x) => KNOWN.has(+x)) ||
-        (rest.length <= 3 ? rest : null);
-      if (!+n || (total && !KNOWN.has(+total) && +n > +total * 3)) continue;
+      // A rarity mark after the total is often read as one more digit. Three
+      // digits are cut to two only if they cannot be a total themselves: no set
+      // reaches 300, and one newer than the index may have any other.
+      const three = rest.slice(0, 3),
+        two = rest.slice(0, 2);
+      const whole = /^\S{3}/.test(b) && +three < 300 && !pre;
+      const total = known.has(+three)
+        ? three
+        : !whole && known.has(+two)
+          ? two
+          : rest.length <= 3
+            ? rest
+            : null;
+      if (!+n || (total && !known.has(+total) && +n > +total * 3)) continue;
       out.push({
         number: pre ? pad(pre, n) : String(+n),
         total: total && +total ? +total : null,
@@ -165,7 +169,7 @@ export function pickNumbers(texts) {
 function plausible({ number, total, text }) {
   if (!text.includes("/")) return true;
   const n = +number.replace(/\D/g, "");
-  return KNOWN.has(total) && n <= total * (total < 100 ? 3 : 1.7);
+  return known.has(total) && n <= total * (total < 100 ? 3 : 1.7);
 }
 
 // What the owner typed: everything above, and a bare "173" or "TG12".
@@ -195,74 +199,123 @@ const letters = (s) =>
     .replace(/♂/g, "m")
     .replace(/[^a-z0-9]/g, "");
 
+// Names repeat across sets, so each is prepared once.
+const prepared = new Map();
+const plain = (name) => {
+  let x = prepared.get(name);
+  if (x === undefined) prepared.set(name, (x = letters(name)));
+  return x;
+};
+
 // Fewest edits that turn `a` into `b`, or, with `inside`, into any stretch of b.
+let row = new Uint16Array(64);
 function edits(a, b, inside = false) {
-  let row = Array.from({ length: b.length + 1 }, (_, j) => (inside ? 0 : j));
+  const n = b.length;
+  if (row.length <= n) row = new Uint16Array(n * 2);
+  for (let j = 0; j <= n; j++) row[j] = inside ? 0 : j;
   for (let i = 1; i <= a.length; i++) {
-    const next = [i];
-    for (let j = 1; j <= b.length; j++)
-      next[j] = Math.min(
-        row[j] + 1,
-        next[j - 1] + 1,
-        row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
-    row = next;
+    let corner = row[0];
+    row[0] = i;
+    const ch = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const up = row[j];
+      let d = corner + (ch === b.charCodeAt(j - 1) ? 0 : 1);
+      if (up + 1 < d) d = up + 1;
+      if (row[j - 1] + 1 < d) d = row[j - 1] + 1;
+      row[j] = d;
+      corner = up;
+    }
   }
-  return inside ? Math.min(...row) : row[b.length];
+  if (!inside) return row[n];
+  let best = a.length;
+  for (let j = 0; j <= n; j++) if (row[j] < best) best = row[j];
+  return best;
 }
-export function likeness(a, b) {
-  const x = letters(a),
-    y = letters(b);
-  return x && y ? 1 - edits(x, y) / Math.max(x.length, y.length) : 0;
-}
+const alike = (x, y) =>
+  x && y ? 1 - edits(x, y) / Math.max(x.length, y.length) : 0;
+export const likeness = (a, b) => alike(letters(a), letters(b));
 
 // The line under the name says what the card evolves from: not this card.
 const lines = (texts) =>
   texts.flatMap((t) =>
     String(t ?? "")
       .split("\n")
-      .map((l) => l.replace(/ev[o0][l1i][a-z]{1,4}\s*fr?.*$/i, "").trim())
+      .map((l) =>
+        l
+          .replace(/ev[o0][l1i][a-z]{1,4}\s*fr?.*$/i, "")
+          // "Lv.40" beside the name, not the "V" of a Pokémon V.
+          .replace(/[a-z]{1,2}\.\s?\d+/i, " ")
+          .trim(),
+      )
       .filter(Boolean),
   );
 
-// The known name that best explains the text, or "". `cards` may be any mix of
-// records. A record whose number and total were both read needs less of its name.
-export function knownName(texts, cards, number = null) {
+// The known name that best explains the text: { name, number }, or null. `cards`
+// may be any mix of records. `numbers` are the readings of the number, any of
+// which may be wrong. A record that one of them points at needs less of its name
+// to be legible, and says which reading was right.
+export function knownName(texts, cards, numbers = [], typed = false) {
   const all = lines(texts),
-    joined = all.map(letters);
+    joined = [...new Set(all.map(letters))].filter((l) => l.length > 2);
   const words = new Set(
     all.flatMap((l) => l.split(/[^\p{L}\p{N}]+/u).map(letters)),
   );
-  let best = null;
-  const done = new Set();
+  // Edits needed to find the name somewhere in the text, once per name.
+  const seen = new Map();
+  const missing = (n) => {
+    let d = seen.get(n);
+    if (d === undefined) {
+      d = n.length;
+      // A few letters turn up in any noise, so a short name must be a word,
+      // or for five or six letters within one letter of a word.
+      if (n.length <= 4) d = words.has(n) ? 0 : d;
+      else if (n.length <= 6) {
+        if (joined.some((l) => l.includes(n))) d = 0;
+        else for (const w of words) if (d > 1 && edits(n, w) === 1) d = 1;
+      } else for (const l of joined) if (d) d = Math.min(d, edits(n, l, true));
+      seen.set(n, d);
+    }
+    return d;
+  };
+  let plainest = null,
+    pointed = null;
   for (const c of cards) {
-    if (typeof c?.name !== "string" || digital(c)) continue;
-    const exact =
-      !!number?.total && !!numberFits(c, number) && totalOf(c) === number.total;
-    const key = c.name + exact,
-      n = letters(c.name);
-    if (!n || done.has(key)) continue;
-    done.add(key);
-    let d;
-    if (n.length <= 4) {
-      // Three letters turn up in any noise, so a short name must be a word.
-      if (!words.has(n)) continue;
-      d = 0;
-    } else d = Math.min(n.length, ...joined.map((l) => edits(n, l, true)));
-    const like = 1 - d / n.length;
-    if (like < (exact ? 0.5 : n.length <= 6 ? 0.8 : n.length < 10 ? 0.75 : 0.7))
-      continue;
+    if (typeof c?.name !== "string" || typeof c.id !== "string") continue;
+    const n = plain(c.name);
+    if (!n || n.length < 3 || digital(c)) continue;
+    const number = numbers.find((x) => pointsAt(c, x));
+    if (!number && seen.has(n)) continue;
+    const d = missing(n),
+      like = 1 - d / n.length;
     // Counting matched letters lets "Pikachu ex" beat "Pikachu" when the text
     // has something like an "ex", and lose when it does not.
-    const score = n.length - 2 * d + (exact ? 100 : 0);
-    if (
-      !best ||
-      score > best.score ||
-      (score === best.score && n.length > best.size)
-    )
-      best = { name: c.name, score, size: n.length };
+    const it = { name: c.name, n, number, like, score: n.length - 2 * d };
+    const beats = (b) =>
+      !b ||
+      it.score > b.score ||
+      (it.score === b.score &&
+        (n.startsWith(b.n) || (!b.n.startsWith(n) && like > b.like)));
+    if (number && like >= 0.5 && beats(pointed)) pointed = it;
+    // Words printed on every card make names such as "Pokémon Center" look half
+    // read already.
+    const need = /pokemon|trainer|stadium|supporter|energy/.test(n)
+      ? 0.9
+      : n.length <= 6
+        ? 0.8
+        : n.length < 10
+          ? 0.75
+          : 0.7;
+    if (like >= need && beats(plainest)) plainest = it;
   }
-  return best?.name || "";
+  // A misread number points at some card too. Unless the owner typed it, it must not outweigh a name that
+  // was read well.
+  const best =
+    pointed && (typed || !plainest || pointed.like >= plainest.like - 0.25)
+      ? pointed
+      : plainest;
+  return (
+    best && { name: best.name, number: best === pointed ? best.number : null }
+  );
 }
 
 const NOT_A_NAME =
@@ -298,20 +351,37 @@ export function guessName(texts) {
 
 // What to put in the boxes for one reading { name: [text], number: [text],
 // whole }. from: "known" matched a card we have, "guess" is only what was read.
-export function parse(reading, cards) {
-  const read = pickNumbers(reading.number || []);
+// typed: a number the owner has entered, which replaces the ones that were read.
+export function parse(reading, cards, typed = null) {
+  const read = typed ? [typed] : pickNumbers(reading.number || []);
   const numbers = read.length ? read : pickNumbers([reading.whole]);
   const tries = [reading.name || [], [reading.whole]];
   for (const t of tries) {
-    const name = knownName(t, cards, numbers[0]);
-    if (name) return { name, from: "known", numbers };
+    const hit = knownName(t, cards, numbers, !!typed);
+    if (hit)
+      return {
+        name: hit.name,
+        from: "known",
+        numbers: hit.number
+          ? [hit.number, ...numbers.filter((n) => n !== hit.number)]
+          : numbers,
+      };
   }
   const name = guessName(tries[0]);
   return { name, from: name ? "guess" : "", numbers };
 }
 
 // ---- Ranking -------------------------------------------------------------
-const numberFits = (c, n) => plainId(c.localId) === plainId(n.number);
+const ids = new Map();
+const idOf = (s) => {
+  let x = ids.get(s);
+  if (x === undefined) ids.set(s, (x = plainId(s)));
+  return x;
+};
+const numberFits = (c, n) => idOf(c.localId) === idOf(n.number);
+// The number alone names the set as well: by its total, its code or its letters.
+const pointsAt = (c, n) =>
+  numberFits(c, n) && (setFits(c, n) === true || /^[A-Z]{2}/.test(n.number));
 // true, false, or null when it cannot be told.
 function setFits(c, n) {
   if (!n) return null;
@@ -321,13 +391,15 @@ function setFits(c, n) {
   if (total === n.total) return true;
   // Gallery cards count separately from the set they came in, and a total that
   // no set has was misread: neither rules a card out.
-  return /^[A-Z]/.test(n.number) || !KNOWN.has(n.total) ? null : false;
+  return /^[A-Z]/.test(n.number) || !known.has(n.total) ? null : false;
 }
 
-// read   { name, sure, number }   sure: the name came from the owner or from a
-//        card we have, so a different name counts against a record
+// read   { name, sure, number }   sure: a different name rules a record out.
+//        Not so for a name taken from the photo once the owner has typed the
+//        number: then the number is the better evidence
 // Resolves to { best: candidate | null, others: [up to 4], kind, tied }.
-// kind   "number"  the number fits, with the name or the set total
+// kind   "number"  the number fits, and so does the name
+//        "loose"   the number fits, but the name differs or was not read
 //        "name"    only a name to go on
 //        ""        nothing fits well enough to suggest
 // candidate: { card, evidence: [{ ok, text }], detail }, detail being what sets
@@ -336,19 +408,26 @@ export function rank(read, cards) {
   const name = (read.name || "").trim(),
     n = read.number || null;
   const list = [],
-    seen = new Set();
+    seen = new Set(),
+    asked = letters(name),
+    likes = new Map();
+  const liked = (other) => {
+    let x = likes.get(other);
+    if (x === undefined) likes.set(other, (x = alike(asked, plain(other))));
+    return x;
+  };
   for (const c of cards) {
     if (typeof c?.id !== "string" || typeof c.name !== "string") continue;
     if (c.localId == null || digital(c) || seen.has(c.id)) continue;
     seen.add(c.id);
-    const like = name ? likeness(name, c.name) : 0,
+    const like = name ? liked(c.name) : 0,
       same = n ? numberFits(c, n) : null,
       set = setFits(c, n);
     const named = like >= 0.7;
     const fits = n
       ? same &&
         set !== false &&
-        (named || (set === true && (!name || !read.sure || like >= 0.5)))
+        (named || (pointsAt(c, n) && (!name || !read.sure || like >= 0.5)))
       : like >= 0.8;
     if (!fits && !named && !(same && set === true)) continue;
     list.push({
@@ -358,7 +437,9 @@ export function rank(read, cards) {
       set,
       fits,
       score:
-        (same ? 4 : 0) + (set === true ? 3 : set === false ? -2 : 0) + 3 * like,
+        (same ? 4 : 0) +
+        (set === true ? 3 : set === false ? -2 : 0) +
+        3 * (like >= 0.5 ? like : 0),
     });
   }
   list.sort((a, b) => b.fits - a.fits || b.score - a.score);
@@ -374,7 +455,7 @@ export function rank(read, cards) {
   return {
     best: view(top),
     others: rest.map(view),
-    kind: n ? "number" : "name",
+    kind: !n ? "name" : top.like >= 0.5 ? "number" : "loose",
     tied,
   };
 }
@@ -415,7 +496,9 @@ function evidence({ card, like, same, set }, name, n) {
             }
           : { ok: false, text: "Set total could not be checked" },
     );
-  else out.push({ ok: false, text: "Set total not given" });
+  // A promo number such as SWSH020 names its set, and has no total to give.
+  else if (!/^[A-Z]{2}/.test(n.number))
+    out.push({ ok: false, text: "Set total not given" });
   return out;
 }
 

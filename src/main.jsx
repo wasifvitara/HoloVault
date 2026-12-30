@@ -70,7 +70,7 @@ import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
 import { Sync } from "./SyncPanel";
-import { Identify, Finish, Remember } from "./Identify.jsx";
+import { Identify, Finish, Picture, Remember } from "./Identify.jsx";
 import { setName } from "./identify.js";
 import "@fontsource-variable/manrope";
 import "./style.css";
@@ -1530,14 +1530,20 @@ function Item({
               </button>
             ))}
           </div>
-          {linked && (
+          {i.ref && (
             <>
               <div className="compare">
                 {shots[0]?.url && <img src={shots[0].url} alt="Your photo" />}
-                <img src={art(linked)} alt="Catalogue reference" />
+                <Picture c={linked} online alt="Catalogue reference" />
               </div>
+              {!linked && (
+                <p>
+                  Linked to catalogue card {i.ref}. Its price guide and picture
+                  are not on this phone until guides are refreshed online.
+                </p>
+              )}
               <button onClick={() => patch({ ref: "" })}>
-                Unlink {linked.name} #{linked.localId}
+                Unlink {linked ? linked.name + " #" + linked.localId : i.ref}
               </button>
             </>
           )}

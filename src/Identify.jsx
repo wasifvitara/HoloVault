@@ -14,6 +14,7 @@ import { db, art, card, search, readCard, READING } from "./data";
 import {
   finishes,
   finishIn,
+  openIndex,
   parse,
   pickNumbers,
   rank,
@@ -30,6 +31,17 @@ const NAME = [0, 0.015, 1, 0.1],
   LEFT = [0.02, 0.915, 0.48, 0.07],
   RIGHT = [0.5, 0.915, 0.48, 0.07];
 
+// The index of English cards is loaded the first time it is needed. Without it
+// saved and starter cards still work, and the next panel tries again.
+let index = null;
+const loadIndex = () =>
+  (index ??= import("./catalogue.json").then(
+    (m) => openIndex(m.default),
+    () => {
+      index = null;
+      return [];
+    },
+  ));
 // Readings of photos not saved yet, for as long as the photo is in memory.
 const held = new WeakMap();
 // Kept only for a photo in the vault. Readings of deleted photos go at the same
@@ -107,10 +119,12 @@ function Strip({ url, size, box: [x, y, w, h], label }) {
 
 // A picture from the catalogue is a request, so before the owner has asked to
 // look online only the bundled ones are shown.
-function Picture({ c, online, alt = "" }) {
-  const url = art(c);
-  return url && (online || url.startsWith("/")) ? (
-    <img src={url} alt={alt} />
+// One that is missing or fails to load leaves words, not a broken image.
+export function Picture({ c, online, alt = "" }) {
+  const url = art(c),
+    [failed, fail] = useState("");
+  return url && url !== failed && (online || url.startsWith("/")) ? (
+    <img src={url} alt={alt} onError={() => fail(url)} />
   ) : (
     <span className="idBlank">
       <Layers />
@@ -124,7 +138,9 @@ export function Identify({ photo, name: typed, catalog, on }) {
     [parsed, setParsed] = useState(null),
     [error, setError] = useState(""),
     [name, setName_] = useState(""),
-    [sure, setSure] = useState(false),
+    // Whether each box holds the owner's own words or what was read.
+    [ownName, setOwnName] = useState(false),
+    [ownNumber, setOwnNumber] = useState(false),
     [number, setNumber] = useState(""),
     [found, setFound] = useState([]),
     [note, setNote] = useState(""),
@@ -133,38 +149,51 @@ export function Identify({ photo, name: typed, catalog, on }) {
     [pick, setPick] = useState("");
   const live = useRef(true),
     hint = useId();
-  const local = useMemo(() => [...catalog.values()], [catalog.size]);
+  const [listed, setListed] = useState([]);
+  const local = useMemo(
+    () => [...catalog.values(), ...listed],
+    [catalog.size, listed],
+  );
 
   useEffect(() => {
     live.current = true;
     // "Pocket 3" is what the binder scan calls a card it knows nothing about.
     const own = /^(Pocket \d+)?$/.test(typed.trim()) ? "" : typed.trim();
-    readingOf(photo).then(
-      (r) => {
-        if (!live.current) return;
-        const p = parse(r, local);
-        setReading(r);
-        setParsed(p);
-        setName_(own || p.name);
-        setSure(!!own || p.from === "known");
-        setNumber(p.numbers[0]?.text || "");
-      },
-      () => {
-        if (!live.current) return;
-        setError(
-          "This photo could not be read. Type the name and number instead.",
-        );
-        setParsed({ name: "", from: "", numbers: [] });
-        setName_(own);
-        setSure(!!own);
-      },
-    );
+    const cards = loadIndex();
+    // Its set totals help judge what was read, so it comes first.
+    cards
+      .then(() => readingOf(photo))
+      .then(
+        async (r) => {
+          const more = await cards;
+          if (!live.current) return;
+          const p = parse(r, [...local, ...more]);
+          setListed(more);
+          setReading(r);
+          setParsed(p);
+          setName_(own || p.name);
+          setOwnName(!!own);
+          setNumber(p.numbers[0]?.text || "");
+        },
+        async () => {
+          const more = await cards;
+          if (!live.current) return;
+          setListed(more);
+          setError(
+            "This photo could not be read. Type the name and number instead.",
+          );
+          setParsed({ name: "", from: "", numbers: [] });
+          setName_(own);
+          setOwnName(!!own);
+        },
+      );
     return () => {
       live.current = false;
     };
   }, []);
 
   const n = typedNumber(number);
+  const sure = ownName || (parsed?.from === "known" && !ownNumber);
   const query = useDeferredValue(
     JSON.stringify([name.replace(/#/g, " ").trim(), sure, number]),
   );
@@ -273,7 +302,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
           autoCapitalize="words"
           onChange={(e) => {
             setName_(e.target.value);
-            setSure(true);
+            setOwnName(true);
             fresh();
           }}
         />
@@ -304,6 +333,10 @@ export function Identify({ photo, name: typed, catalog, on }) {
           aria-describedby={hint}
           onChange={(e) => {
             setNumber(e.target.value);
+            setOwnNumber(true);
+            // The right number can settle a name that was only half legible.
+            if (reading && !ownName)
+              setName_(parse(reading, local, typedNumber(e.target.value)).name);
             fresh();
           }}
         />
@@ -345,18 +378,20 @@ export function Identify({ photo, name: typed, catalog, on }) {
       <p className="idHead" role="status">
         {result.kind === "number"
           ? "Possible match"
-          : result.kind === "name"
-            ? all.length > 1
-              ? "Several printings share this name: add the number to narrow it"
-              : "Name matches, but the number is needed to tell printings apart"
-            : refused.length
-              ? "Nothing else fits"
-              : asked || n
-                ? "Nothing on this phone fits " +
-                  [asked && "“" + asked + "”", n?.text]
-                    .filter(Boolean)
-                    .join(" ")
-                : "Type the name and number to find this card"}
+          : result.kind === "loose"
+            ? "Only the number fits: check the name and picture"
+            : result.kind === "name"
+              ? all.length > 1
+                ? "Several printings share this name: add the number to narrow it"
+                : "Name matches, but the number is needed to tell printings apart"
+              : refused.length
+                ? "Nothing else fits"
+                : asked || n
+                  ? "Nothing on this phone fits " +
+                    [asked && "“" + asked + "”", n?.text]
+                      .filter(Boolean)
+                      .join(" ")
+                  : "Type the name and number to find this card"}
       </p>
       {shown && (
         <>
@@ -378,9 +413,10 @@ export function Identify({ photo, name: typed, catalog, on }) {
                 {e.ok ? <Check /> : <TriangleAlert />} {e.text}
               </li>
             ))}
-            {result.kind === "number" && result.tied > 1 && (
+            {result.kind !== "name" && result.tied > 1 && (
               <li className="check">
-                <TriangleAlert /> {result.tied} printings fit equally well
+                <TriangleAlert /> {result.tied} printings fit equally well.
+                {!n?.total && " Add the total after the slash."}
               </li>
             )}
           </ul>
@@ -449,7 +485,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
         {asked
           ? "Searches the public TCGdex catalogue, then gets up to " +
             LOOKUPS +
-            " matching cards and their pictures. Your photo is not sent."
+            " matching cards with their pictures and finishes. Your photo is not sent."
           : "Type a name to look online."}
       </small>
       {note && (

@@ -54,24 +54,24 @@ const saved = [
     variants: one,
   },
 ];
-// The public catalogue, as TCGdex answers it.
+// The public catalogue, as TCGdex answers it, with sets newer than the index.
 const remote = {
-  "swsh3-136": {
-    name: "Furret",
-    localId: "136",
-    set: { id: "swsh3", name: "Darkness Ablaze" },
+  "zz01-007": {
+    name: "Zorblax",
+    localId: "007",
+    set: { id: "zz01", name: "First New Set" },
     variants: both,
   },
-  "sv01-136": {
-    name: "Furret",
-    localId: "136",
-    set: { id: "sv01", name: "Scarlet & Violet" },
+  "zz02-007": {
+    name: "Zorblax",
+    localId: "007",
+    set: { id: "zz02", name: "Second New Set" },
     variants: one,
   },
-  "neo1-35": {
-    name: "Furret",
-    localId: "35",
-    set: { id: "neo1", name: "Neo Genesis" },
+  "zz03-035": {
+    name: "Zorblax",
+    localId: "035",
+    set: { id: "zz03", name: "Third New Set" },
     variants: one,
   },
 };
@@ -82,6 +82,10 @@ p.setDefaultTimeout(8000);
 const errors = [];
 p.on("pageerror", (e) => errors.push(String(e)));
 const calls = [];
+let indexLoads = 0;
+p.on("request", (r) => {
+  if (/\/catalogue-[^/]*\.js$/.test(r.url())) indexLoads++;
+});
 let reachable = true;
 await ctx.route(
   (url) =>
@@ -203,8 +207,10 @@ try {
       new Promise((done) => {
         indexedDB.open("HoloVault").onsuccess = (e) => {
           const db = e.target.result,
-            tx = db.transaction("cards", "readwrite");
+            tx = db.transaction(["cards", "meta"], "readwrite");
           for (const c of cards) tx.objectStore("cards").put(c);
+          // The daily price check has run, so any request seen here is ours.
+          tx.objectStore("meta").put({ id: "checked", time: Date.now() });
           tx.oncomplete = () => (db.close(), done());
         };
       }),
@@ -216,7 +222,9 @@ try {
 
   // ---- Read, suggested from saved cards, accepted ----
   await capture("Pikachu", "025/165");
+  assert.equal(indexLoads, 0, "the index was loaded before it was needed");
   await identify();
+  assert.equal(indexLoads, 1);
   assert.equal(await field("Name on the card").inputValue(), "Pikachu");
   assert.equal(await field("Number on the card").inputValue(), "025/165");
   await head("Possible match");
@@ -346,6 +354,48 @@ try {
   await close();
   ok("a typed number finds the printing as well as a read one");
 
+  // ---- A printing known only from the bundled index, with no connection ----
+  await capture("Furret", "");
+  // The app's own files stay reachable, as they are inside the APK.
+  reachable = false;
+  await identify();
+  assert.equal(await field("Name on the card").inputValue(), "Furret");
+  await field("Number on the card").fill("136/189");
+  await panel
+    .locator(".idName + small", { hasText: "Darkness Ablaze · #136" })
+    .waitFor();
+  assert.deepEqual(await values(), ["", "", "Unchecked"]);
+  await button("Use this printing").click();
+  await panel.waitFor({ state: "detached" });
+  assert.deepEqual(await values(), [
+    "Furret",
+    "Darkness Ablaze #136",
+    "Needs review",
+  ]);
+  assert.equal(await finish.count(), 0);
+  await p.getByText(/Linked to catalogue card swsh3-136/).waitFor();
+  await p.getByText("No picture on this phone", { exact: true }).waitFor();
+  await p
+    .getByText("No picture on this phone", { exact: true })
+    .scrollIntoViewIfNeeded();
+  await p.screenshot({ path: "/private/tmp/holo-identify-index.png" });
+  assert.equal(await p.locator(".compare img").count(), 1);
+  await button("Save item").click();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  const kept = (await table("items")).find((x) => x.name === "Furret");
+  assert.equal(kept.ref, "swsh3-136");
+  assert(!(await table("cards")).some((x) => x.id === "swsh3-136"));
+  await button("Collection").click();
+  await p.locator(".grid button", { hasText: "Furret" }).first().click();
+  await button("Unlink swsh3-136").click();
+  assert.equal(await p.getByText(/Linked to catalogue card/).count(), 0);
+  await close();
+  assert.deepEqual(calls, []);
+  reachable = true;
+  ok(
+    "a read name and a typed number give the printing from the index, offline",
+  );
+
   // ---- A card that does not fill the frame ----
   await capture("Pikachu", "025/165", { margin: 0.2 });
   await identify();
@@ -355,43 +405,48 @@ try {
 
   // ---- Online, only when asked ----
   calls.length = 0;
-  await capture("Furret", "136/189");
+  await capture("Zorblax", "007/250");
   await identify();
-  assert.equal(await field("Name on the card").inputValue(), "Furret");
-  await head("Nothing on this phone fits “Furret” 136/189");
+  assert.equal(await field("Name on the card").inputValue(), "Zorblax");
+  await head("Nothing on this phone fits “Zorblax” 007/250");
   assert.deepEqual(calls, []);
-  assert.equal(await send().innerText(), "Send “Furret” and “136” to TCGdex");
+  assert.equal(await send().innerText(), "Send “Zorblax” and “7” to TCGdex");
   await send().click();
   await head("Possible match");
   const api = calls.filter((u) => u.includes("api.tcgdex.net"));
   assert.equal(
     api[0],
-    "https://api.tcgdex.net/v2/en/cards?name=Furret&localId=136",
+    "https://api.tcgdex.net/v2/en/cards?name=Zorblax&localId=7",
   );
   assert.deepEqual(api.slice(1).sort(), [
-    "https://api.tcgdex.net/v2/en/cards/sv01-136",
-    "https://api.tcgdex.net/v2/en/cards/swsh3-136",
+    "https://api.tcgdex.net/v2/en/cards/zz01-007",
+    "https://api.tcgdex.net/v2/en/cards/zz02-007",
   ]);
+  // Neither set is in the index, so nothing here separates the two. That is
+  // said, and the other one can be picked.
   await panel
-    .locator(".idName + small", { hasText: "Darkness Ablaze · #136" })
+    .getByText("2 printings fit equally well.", { exact: true })
     .waitFor();
+  const other = panel.locator(".idOther", { hasText: "First New Set · #007" });
+  await other
+    .getByText("same number in a different set", { exact: true })
+    .waitFor();
+  await other.click();
   await panel
-    .getByText("same number, but its set total is 198, not 189", {
-      exact: true,
-    })
+    .locator(".idName + small", { hasText: "First New Set · #007" })
     .waitFor();
   await panel.locator(".idOther").first().scrollIntoViewIfNeeded();
   await p.screenshot({ path: "/private/tmp/holo-identify-online.png" });
   assert.deepEqual(await values(), ["", "", "Unchecked"]);
-  assert(!(await table("cards")).some((c) => c.id === "swsh3-136"));
+  assert(!(await table("cards")).some((c) => c.id === "zz01-007"));
   await button("Use this printing").click();
   await finish.waitFor();
   assert.deepEqual(await values(), [
-    "Furret",
-    "Darkness Ablaze #136",
+    "Zorblax",
+    "First New Set #007",
     "Needs review",
   ]);
-  assert((await table("cards")).some((c) => c.id === "swsh3-136"));
+  assert((await table("cards")).some((c) => c.id === "zz01-007"));
   await close();
   ok("the online step sends the name and number, after its button");
 
@@ -420,6 +475,47 @@ try {
     await close();
   }
   ok("no connection is said plainly and saved cards still work");
+
+  // ---- A catalogue picture that will not load ----
+  await p.evaluate(
+    (card) =>
+      new Promise((done) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const db = e.target.result,
+            tx = db.transaction(["cards", "items"], "readwrite");
+          tx.objectStore("cards").put(card);
+          tx.objectStore("items").put({
+            id: "lost-picture",
+            name: "Lost picture",
+            category: "Pokémon",
+            ref: card.id,
+            detail: "",
+            photoIds: [],
+            auth: "Unchecked",
+            condition: "Unknown",
+            sales: [],
+            notes: "",
+            created: Date.now(),
+          });
+          tx.oncomplete = () => (db.close(), done());
+        };
+      }),
+    {
+      id: "sm1-7",
+      localId: "7",
+      name: "Fomantis",
+      set: "Sun & Moon",
+      image: "https://assets.tcgdex.net/en/sm/sm1/7",
+    },
+  );
+  await p.reload();
+  await button("Collection").click();
+  await p.locator(".grid button", { hasText: "Lost picture" }).click();
+  await p.getByText("No picture on this phone", { exact: true }).waitFor();
+  assert.equal(await p.getByAltText("Catalogue reference").count(), 0);
+  await field("Close").click();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  ok("a picture that fails to load leaves words, not a broken image");
 
   // ---- Other categories keep the plain reader ----
   await capture("Pikachu", "025/165", { margin: 0.2 });

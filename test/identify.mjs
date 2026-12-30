@@ -1,12 +1,14 @@
 // Parsing and ranking for card suggestions. No browser. The noisy samples are
 // what the bundled OCR really returned for card pictures, not invented typos.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import {
   finishes,
   finishIn,
   guessName,
   knownName,
   numbersIn,
+  openIndex,
   parse,
   pickNumbers,
   rank,
@@ -27,25 +29,38 @@ const c = (id, name, set, more) => ({
   set,
   ...more,
 });
-const cards = [
-  c("sv03.5-173", "Pikachu", "151"),
-  c("sv03.5-025", "Pikachu", "151"),
-  c("sv03.5-199", "Charizard ex", "151"),
-  c("base1-58", "Pikachu", "Base Set"),
-  c("base1-4", "Charizard", "Base Set"),
-  c("hgss4-58", "Gligar", "Triumphant"),
-  c("base4-87", "Pikachu", "Base Set 2"),
-  c("sv08-238", "Pikachu ex", "Surging Sparks"),
-  c("swsh7-215", "Umbreon VMAX", "Evolving Skies"),
-  c("swsh7-18", "Flareon VMAX", "Evolving Skies"),
-  c("swsh9tg-TG12", "Gengar", "Brilliant Stars Trainer Gallery"),
-  c("swshp-SWSH123", "Eevee", "SWSH Black Star Promos"),
-  c("svp-045", "Paradise Resort", "SVP Black Star Promos"),
-  c("sv01-045", "Slowpoke", "Scarlet & Violet"),
-  c("base2-60", "Mew", "Jungle"),
-  c("sm9-33", "Pikachu & Zekrom GX", "Team Up"),
-  c("A1-94", "Pikachu", "Genetic Apex"),
-];
+// A small index in the shape of src/catalogue.json.
+const small = {
+  sets: [
+    ["base1", "Base Set", 102, "4|Charizard\n58|Pikachu"],
+    ["base2", "Jungle", 64, "60|Mew"],
+    ["base4", "Base Set 2", 130, "87|Pikachu"],
+    ["neo1", "Neo Genesis", 111, "35|Furret"],
+    ["hgss4", "Triumphant", 102, "58|Gligar"],
+    ["bw1", "Black & White", 114, "7|Pansage"],
+    ["xy1", "XY", 146, "42|Pikachu"],
+    ["sm1", "Sun & Moon", 149, "7|Fomantis"],
+    ["sm9", "Team Up", 181, "33|Pikachu & Zekrom GX"],
+    ["swshp", "SWSH Black Star Promos", 0, "SWSH123|Eevee"],
+    ["swsh3", "Darkness Ablaze", 189, "136|Furret"],
+    [
+      "swsh7",
+      "Evolving Skies",
+      203,
+      "18|Flareon VMAX\n78|Galarian Yamask\n215|Umbreon VMAX",
+    ],
+    ["swsh9tg", "Brilliant Stars Trainer Gallery", 30, "TG12|Gengar"],
+    ["svp", "SVP Black Star Promos", 0, "045|Paradise Resort"],
+    ["sv01", "Scarlet & Violet", 198, "045|Slowpoke"],
+    ["sv03.5", "151", 165, "025|Pikachu\n173|Pikachu\n199|Charizard ex"],
+    ["sv06", "Twilight Masquerade", 167, "130|Dragapult ex"],
+    ["sv08", "Surging Sparks", 191, "238|Pikachu ex"],
+    ["swsh12.5gg", "Crown Zenith Galarian Gallery", 70, "GG35|Leafeon VSTAR"],
+  ],
+};
+const cards = [...openIndex(small), c("A1-94", "Pikachu", "Genetic Apex")];
+const named = (texts, list = cards, numbers) =>
+  knownName(texts, list, numbers)?.name || "";
 const first = (t) => numbersIn(t)[0];
 
 console.log("numbers");
@@ -73,6 +88,9 @@ ok("each form through OCR noise", () => {
   };
   is("| Mew 025/165 @ |", "25", 165);
   is("I73/l65 *", "173", 165);
+  is("60/640", "60", 64);
+  // A total no set has yet is left as printed, not cut down to one that exists.
+  is("007/250", "7", 250);
   is("Hus. MAHOU 42/1460 &", "42", 146);
   is("EE GAMEFREAK. © 1999Wards. 4/102 *x", "4", 102);
   is("\\{' (0) 136/189 o or", "136", 189);
@@ -117,7 +135,7 @@ ok("typed numbers", () => {
 
 console.log("names");
 ok("a known name is found inside noise", () => {
-  const is = (t, name) => assert.equal(knownName([t], cards), name, t);
+  const is = (t, name) => assert.equal(named([t]), name, t);
   is("Pikachu 60 HP", "Pikachu");
   is("BASIC pao h AD. - #559 Pikachul@g 200%", "Pikachu");
   is("viax fUmbreonVimx, 3100", "Umbreon VMAX");
@@ -131,17 +149,17 @@ ok("a known name is found inside noise", () => {
 });
 ok("the card it evolves from is not the card", () => {
   assert.equal(
-    knownName(
+    named(
       ["Evolves from Pikachu\nRaichu 90 HP"],
       [...cards, c("base1-14", "Raichu")],
     ),
     "Raichu",
   );
-  assert.equal(knownName(["EvolvesfromPikachu"], cards), "");
+  assert.equal(named(["EvolvesfromPikachu"]), "");
 });
 ok("short names need a word of their own", () => {
-  assert.equal(knownName(["TMEWX 3"], cards), "");
-  assert.equal(knownName(["= Mew 60"], cards), "Mew");
+  assert.equal(named(["TMEWX 3"]), "");
+  assert.equal(named(["= Mew 60"]), "Mew");
 });
 ok("an unknown name is only a guess", () => {
   assert.equal(guessName(["“Cc /Pansage / wb0"]), "Pansage");
@@ -150,7 +168,7 @@ ok("an unknown name is only a guess", () => {
   assert.equal(guessName(["Stage 1\nTrainer\n2 4 @ x"]), "");
   assert.deepEqual(
     (({ name, from }) => [name, from])(
-      parse({ name: ["/Pansage / wb0"], number: [] }, cards),
+      parse({ name: ["/Pansage / wb0"], number: [] }, []),
     ),
     ["Pansage", "guess"],
   );
@@ -162,6 +180,43 @@ ok("number and total let a badly read name through", () => {
   );
   assert.equal(p.name, "Paradise Resort");
   assert.equal(p.numbers[0].set, "svp");
+});
+ok("a known name settles which reading of the number was right", () => {
+  const p = parse(
+    { name: ["TFlareonVim ry"], number: ["078/203", "078/203", "018/203"] },
+    cards,
+  );
+  assert.equal(p.name, "Flareon VMAX");
+  assert.deepEqual(
+    p.numbers.map((n) => n.text),
+    ["018/203", "078/203"],
+  );
+});
+ok("a misread number does not outweigh a name that was read well", () => {
+  const p = parse({ name: ["Umbreon VMAX 310"], number: ["58/102"] }, cards);
+  assert.equal(p.name, "Umbreon VMAX");
+});
+ok("a typed number settles a name that was only half legible", () => {
+  const seen = { name: ["Lisia\n¢ Pikzcwu"], number: ["|"] };
+  const list = [c("x1-1", "Lisia"), ...cards];
+  assert.equal(parse(seen, list).name, "Lisia");
+  assert.equal(parse(seen, list, typedNumber("58/102")).name, "Pikachu");
+});
+ok("words every card prints do not make a name", () => {
+  const list = [
+    c("x1-1", "Pokémon Center"),
+    c("x1-2", "Ace Trainer"),
+    ...cards,
+  ];
+  assert.equal(named(["Basic Pokémon ce"], list), "");
+  assert.equal(named(["1e TRAINER"], list), "");
+  assert.equal(
+    named(
+      ["Infernape v.40 100"],
+      [c("x1-3", "Infernape V"), c("x1-4", "Infernape")],
+    ),
+    "Infernape",
+  );
 });
 ok("the whole photo is used when the bands say nothing", () => {
   const p = parse(
@@ -209,6 +264,7 @@ ok("same number and total, different name", () => {
 ok("a name nobody vouches for does not rule out a number and total", () => {
   const r = look("Xqzwv", "173/165", cards, false);
   assert.equal(r.best.card.id, "sv03.5-173");
+  assert.equal(r.kind, "loose");
   assert(r.best.evidence.some((e) => !e.ok && /Name differs/.test(e.text)));
 });
 ok("promo and gallery numbers", () => {
@@ -216,6 +272,8 @@ ok("promo and gallery numbers", () => {
   assert.equal(look("Eevee", "SWSH123").best.card.id, "swshp-SWSH123");
   assert.equal(look("Paradise Resort", "SVP 045").best.card.id, "svp-045");
   assert.equal(look("Slowpoke", "SVP 045").best, null);
+  // With no name at all, the letters still say which set.
+  assert.equal(look("", "SWSH123").best.card.id, "swshp-SWSH123");
 });
 ok("a name alone is ranked by name and says so", () => {
   const r = look("Pikachu", "");
@@ -240,6 +298,51 @@ ok("phone-game cards and broken records are never suggested", () => {
     { id: "x-94", name: 5, localId: "94" },
   ]);
   assert.equal(r.best, null);
+});
+
+ok("a set the index lacks has no total to go by", () => {
+  const next = c("zz01-7", "Pansage", "Next Set");
+  const r = look("Pansage", "7/114", [next]);
+  assert.equal(r.best.card.id, "zz01-7");
+  assert(
+    r.best.evidence.some((e) => !e.ok && /could not be checked/.test(e.text)),
+  );
+  assert.equal(
+    look("Pansage", "7/114", [next, ...cards]).best.card.id,
+    "bw1-7",
+  );
+});
+
+console.log("the real index");
+const raw = JSON.parse(
+  await readFile(new URL("../src/catalogue.json", import.meta.url), "utf8"),
+);
+const real = openIndex(raw);
+ok("it is whole and well formed", () => {
+  assert.equal(real.length, raw.cards);
+  assert(real.length > 20000 && real.length < 60000, "cards: " + real.length);
+  assert(raw.sets.length > 180, "sets: " + raw.sets.length);
+  assert.match(raw.date, /^\d{4}-\d\d-\d\d$/);
+  assert.equal(new Set(real.map((x) => x.id)).size, real.length);
+  for (const x of real) {
+    assert.match(x.id, /^[a-z0-9][A-Za-z0-9._!?-]{1,39}$/);
+    assert(x.name && x.set && x.localId, x.id);
+  }
+});
+ok("known printings resolve from a name and a typed number", () => {
+  for (const [name, number, id] of [
+    ["Pikachu", "173/165", "sv03.5-173"],
+    ["Pikachu", "58/102", "base1-58"],
+    ["Charizard", "4/102", "base1-4"],
+    ["Umbreon VMAX", "215/203", "swsh7-215"],
+    ["Pikachu ex", "238/191", "sv08-238"],
+    ["Pikachu", "SWSH020", "swshp-SWSH020"],
+    ["Paradise Resort", "SVP 045", "svp-045"],
+  ]) {
+    const r = look(name, number, real);
+    assert.equal(r.best?.card.id, id, name + " " + number);
+    assert.equal(r.tied, 1, name + " " + number + " tied " + r.tied);
+  }
 });
 
 console.log("finish");
