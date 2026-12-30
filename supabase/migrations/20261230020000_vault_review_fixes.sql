@@ -59,6 +59,17 @@ $$;
 -- ---------------------------------------------------------------------------
 -- Object names carry the epoch: <owner uid>/<epoch>/<photo id>
 -- ---------------------------------------------------------------------------
+-- Nothing was ever stored under the earlier <owner uid>/<photo id> names. That is checked,
+-- not assumed: such an object would be invisible to every function below and could never be
+-- cleared by a reset.
+do $$
+begin
+  if exists (select 1 from storage.objects o where o.bucket_id = 'vault') then
+    raise exception 'the vault bucket is not empty: remove objects stored under the earlier names first';
+  end if;
+end;
+$$;
+
 -- The account and the photo ids survive a reset, so without the epoch a phone one step
 -- behind could delete, by name, an object of the vault that replaced its own.
 -- Creating an object needs the current epoch, checked here and again by the guard trigger.
