@@ -4,6 +4,8 @@ import android.app.*;
 import android.app.job.*;
 import android.content.*;
 import android.hardware.biometrics.*;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
@@ -16,10 +18,12 @@ import android.webkit.*;
 import android.widget.Toast;
 import java.io.*;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.*;
 
 public class Main extends Activity {
@@ -30,29 +34,62 @@ public class Main extends Activity {
   ValueCallback<Uri[]> picker;
   File capture;
 
-  private static final int MAX_CHUNK = 1500000;
-  private static final int MAX_WATCH = 200000;
+  private static final int MAX_WATCH = 600000;
 
-  // Touched only on the io thread.
+  // Base64 characters in one chunk, and in a whole export message.
+  private static final int MAX_CHUNK = 1500000;
+  private static final int MAX_EXPORT = MAX_CHUNK + 100;
+  // JS waits for each acknowledgement, so more than one is already unusual.
+  private static final int MAX_QUEUED = 4;
+  private static final long MAX_TOTAL = 16L << 30;
+  // Header and authentication tag: the smallest file the format allows.
+  private static final int MIN_TOTAL = 56;
+  private static final int FIRST_DIALOG = 1000;
+
   private static class Export {
 
-    final Uri uri;
-    final OutputStream out;
+    final String id;
+    // The save dialog's request code while it is open, otherwise 0. UI thread.
+    int dialog;
+    // The end command has arrived, so only an abort may follow. UI thread.
+    boolean ending;
+    // Failed: nothing more is accepted, though the clean-up may be pending.
+    volatile boolean failed;
+    final AtomicInteger queued = new AtomicInteger();
+
+    // The rest is touched only on the io thread. uri is set once the document
+    // has been found empty, wrote just before the first byte goes in.
     final MessageDigest hash = sha256();
+    Uri uri;
+    OutputStream out;
+    boolean wrote, discarded, left;
     long next, bytes;
 
-    Export(Uri uri, OutputStream out) {
-      this.uri = uri;
-      this.out = new BufferedOutputStream(out);
+    Export(String id) {
+      this.id = id;
     }
   }
 
   private final ExecutorService io = Executors.newSingleThreadExecutor();
-  private Export export;
-  // Changed on the UI thread by begin, abort and destroy, so work queued for
-  // an earlier export can neither answer a later one nor keep its file.
-  private volatile int exportRun;
-  private boolean choosing, wanted;
+  // The current export. Changed only on the UI thread, so work queued for an
+  // earlier one can neither answer a later one nor touch its file.
+  private volatile Export export;
+  private int dialogs;
+
+  private final Set<String> hosts = new HashSet<>(
+    Arrays.asList("api.tcgdex.net", "assets.tcgdex.net", "api.frankfurter.dev")
+  );
+  private boolean online;
+  private final ConnectivityManager.NetworkCallback network =
+    new ConnectivityManager.NetworkCallback() {
+      public void onAvailable(Network n) {
+        setOnline(true);
+      }
+
+      public void onLost(Network n) {
+        setOnline(false);
+      }
+    };
 
   private static final int MAX_SECURITY = 200;
   private static final List<Integer> LOCKS = Arrays.asList(0, 60, 300, -1);
@@ -81,6 +118,14 @@ public class Main extends Activity {
     capture.delete();
     if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
     allowScreenshots(security().getBoolean("screenshots", false));
+    allowCloud();
+    ConnectivityManager net = getSystemService(ConnectivityManager.class);
+    // The callback says nothing when the app starts without a connection.
+    online = net.getActiveNetwork() != null;
+    net.registerDefaultNetworkCallback(
+      network,
+      new Handler(Looper.getMainLooper())
+    );
     cover = new View(this);
     cover.setBackgroundColor(0xff0c0e12);
     cover.setContentDescription("HoloVault is locked. Tap to unlock.");
@@ -97,6 +142,7 @@ public class Main extends Activity {
   // Decided before the first frame is drawn, so the vault never flashes up.
   protected void onStart() {
     super.onStart();
+    allowScreenshots(security().getBoolean("screenshots", false));
     long since = stoppedAt;
     stoppedAt = -1;
     int limit = lockAfter();
@@ -255,11 +301,7 @@ public class Main extends Activity {
           String path = u.getPath();
           if (
             "https".equals(u.getScheme()) &&
-            Arrays.asList(
-              "api.tcgdex.net",
-              "assets.tcgdex.net",
-              "api.frankfurter.dev"
-            ).contains(u.getHost())
+            hosts.contains(u.getHost())
           ) return null;
           if (
             u.toString().startsWith(ROOT + "/") &&
@@ -290,6 +332,9 @@ public class Main extends Activity {
 
         public void onPageFinished(WebView v, String url) {
           if (!url.equals(ROOT + "/index.html")) return;
+          // A reloaded page knows nothing of an export it had started.
+          cancelExport();
+          setOnline(online);
           WebMessagePort[] ports = v.createWebMessageChannel();
           channel = ports[0];
           channel.setWebMessageCallback(
@@ -445,13 +490,22 @@ public class Main extends Activity {
         return;
       }
       if (msg.startsWith("watch:")) {
-        if (msg.length() - 6 > MAX_WATCH) return;
-        JSONArray a = new JSONArray(msg.substring(6));
-        prefs().edit().putString("watch", a.toString()).apply();
+        prefs().edit().putString("watch", watchList(msg.substring(6))).apply();
       }
     } catch (Exception ex) {
       toast("Operation failed");
     }
+  }
+
+  // An unusable list is replaced by an empty one: keeping the old list would
+  // leave the background check watching a vault that is gone.
+  private static String watchList(String json) {
+    if (json.length() <= MAX_WATCH) try {
+      JSONTokener in = new JSONTokener(json);
+      Object o = in.nextValue();
+      if (o instanceof JSONArray && in.nextClean() == 0) return o.toString();
+    } catch (JSONException | StackOverflowError e) {}
+    return "[]";
   }
 
   // Protocol: see src/native.js. Always answers with the state in force.
@@ -480,6 +534,12 @@ public class Main extends Activity {
       JSONTokener in = new JSONTokener(json);
       Object o = in.nextValue();
       if (!(o instanceof JSONObject) || in.nextClean() != 0) return;
+      Iterator<String> keys = ((JSONObject) o).keys();
+      if (!keys.hasNext()) return;
+      while (keys.hasNext()) {
+        String key = keys.next();
+        if (!key.equals("lock") && !key.equals("screenshots")) return;
+      }
       lock = ((JSONObject) o).opt("lock");
       screenshots = ((JSONObject) o).opt("screenshots");
     } catch (JSONException e) {
@@ -513,205 +573,302 @@ public class Main extends Activity {
 
   // Protocol: see src/native.js.
   private void handleExport(String msg) {
-    if (msg.startsWith("export:begin:")) beginExport(msg.substring(13));
-    else if (msg.equals("export:abort")) {
-      exportRun++;
-      wanted = false;
-      io.execute(this::discardExport);
-    } else {
-      int run = exportRun;
-      io.execute(() -> exportStep(msg, run));
+    if (!msg.startsWith(":", 39)) return;
+    String id = msg.substring(7, 39);
+    Export s = export;
+    if (s == null || !s.id.equals(id)) {
+      if (
+        msg.length() <= MAX_EXPORT &&
+        msg.startsWith("begin:", 40) &&
+        id.matches("[0-9a-f]{32}")
+      ) beginExport(id, msg.substring(46));
+      return;
+    }
+    if (msg.startsWith("abort", 40) && msg.length() == 45) {
+      cancelExport();
+      return;
+    }
+    if (s.failed) return;
+    boolean chunk = msg.startsWith("chunk:", 40);
+    boolean end = msg.startsWith("end:", 40);
+    int split = chunk ? msg.indexOf(':', 46) : msg.length();
+    String number =
+      split < 0 || split > 65 ? "" : msg.substring(chunk ? 46 : 44, split);
+    if (msg.length() > MAX_EXPORT) refuse(s, "size");
+    else if (
+      s.ending ||
+      s.dialog != 0 ||
+      !(chunk || end) ||
+      !number.matches("[0-9]{1,15}")
+    ) refuse(s, "bad");
+    else if (chunk && s.queued.incrementAndGet() > MAX_QUEUED) refuse(
+      s,
+      "queue"
+    );
+    else {
+      s.ending = end;
+      long n = Long.parseLong(number);
+      io.execute(() -> exportStep(s, n, chunk ? msg.substring(split + 1) : null)
+      );
     }
   }
 
-  private void beginExport(String name) {
-    if (!name.matches("HoloVault-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.hvault")) {
-      reply(exportRun, "error:name");
+  // UI thread. Nothing queued behind the faulty message will run.
+  private void refuse(Export s, String reason) {
+    s.failed = true;
+    io.execute(() -> failExport(s, reason));
+  }
+
+  private boolean live(Export s) {
+    return s == export && !s.failed;
+  }
+
+  private void beginExport(String id, String name) {
+    if (export != null) {
+      send(id, "error:busy");
       return;
     }
-    exportRun++;
-    io.execute(this::discardExport);
-    wanted = true;
-    // Results carry only the request code, so a second dialog would be
-    // indistinguishable from one that is still open. Reuse the open one.
-    if (choosing) return;
+    if (!name.matches("HoloVault-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.hvault")) {
+      send(id, "error:name");
+      return;
+    }
+    // A fresh request code each time, so the result of a dialog that belongs
+    // to an earlier export can be told apart.
+    int request = FIRST_DIALOG + (dialogs++ % 10000);
     try {
       startActivityForResult(
         new Intent(Intent.ACTION_CREATE_DOCUMENT)
           .addCategory(Intent.CATEGORY_OPENABLE)
           .setType("application/octet-stream")
           .putExtra(Intent.EXTRA_TITLE, name),
-        3
+        request
       );
-      choosing = true;
     } catch (RuntimeException e) {
-      wanted = false;
-      reply(exportRun, "error:open");
+      send(id, "error:open");
+      return;
     }
+    Export s = new Export(id);
+    s.dialog = request;
+    export = s;
   }
 
-  private void exportChosen(Uri uri) {
-    int run = exportRun;
-    boolean live = wanted;
-    choosing = wanted = false;
+  private void exportChosen(int request, Uri uri) {
+    Export s = export;
+    if (s == null || s.dialog != request) {
+      // Chosen after the export was given up. The document may be an existing
+      // backup, so it is not even looked at.
+      if (uri != null) toast(
+        "Backup was cancelled. An empty file may remain where you chose to save it."
+      );
+      return;
+    }
+    s.dialog = 0;
+    if (s.failed) return;
     if (uri == null) {
-      if (live) reply(run, "cancelled");
+      export = null;
+      send(s.id, "cancelled");
     } else if (
       !"content".equals(uri.getScheme()) ||
       Photo.URI.getAuthority().equals(uri.getAuthority())
-    ) {
-      if (live) reply(run, "error:open");
-    } else if (live) io.execute(() -> openExport(uri, run));
-    else io.execute(() -> deleteIfEmpty(uri));
+    ) refuse(s, "open");
+    else io.execute(() -> openExport(s, uri));
   }
 
-  private void openExport(Uri uri, int run) {
+  private void openExport(Export s, Uri uri) {
+    if (!live(s)) return;
     try {
-      OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+      // The owner may have chosen to overwrite an existing backup.
+      try (InputStream in = getContentResolver().openInputStream(uri)) {
+        if (in == null) throw new IOException("No stream");
+        if (in.read() != -1) {
+          failExport(s, "exists");
+          return;
+        }
+      }
+      if (!live(s)) return;
+      s.uri = uri;
+      OutputStream out = getContentResolver().openOutputStream(uri, "w");
       if (out == null) throw new IOException("No stream");
-      export = new Export(uri, out);
-      reply(run, "ready");
+      if (!live(s)) {
+        out.close();
+        return;
+      }
+      s.out = new BufferedOutputStream(out);
+      reply(s, "ready");
     } catch (Exception e) {
-      deleteIfEmpty(uri);
-      reply(run, "error:open");
+      failExport(s, "open");
     }
   }
 
-  private void exportStep(String msg, int run) {
-    // Belongs to an export that has since been cancelled or replaced.
-    if (run != exportRun) return;
-    boolean chunk = msg.startsWith("export:chunk:");
-    int split = chunk ? msg.indexOf(':', 13) : -1;
-    long number;
+  // data is null for the end command.
+  private void exportStep(Export s, long number, String data) {
     try {
-      if (!chunk && !msg.startsWith("export:end:")) throw new IOException();
-      number = Long.parseLong(
-        chunk ? msg.substring(13, split) : msg.substring(11)
-      );
-      if (export == null) throw new IOException();
+      // Belongs to an export that has since failed or been cancelled.
+      if (!live(s)) return;
+      if (s.out == null) failExport(s, "bad");
+      else if (data != null) writeChunk(s, number, data);
+      else finishExport(s, number);
     } catch (Exception e) {
-      reply(run, "error:bad");
-      return;
-    }
-    try {
-      if (chunk) writeChunk(number, msg, split + 1, run);
-      else finishExport(number, run);
-    } catch (Exception e) {
-      failExport(run, outOfSpace(e) ? "space" : "io");
+      failExport(s, outOfSpace(e) ? "space" : "io");
+    } finally {
+      if (data != null) s.queued.decrementAndGet();
     }
   }
 
-  private void writeChunk(long n, String msg, int start, int run)
-    throws IOException {
-    int length = msg.length() - start;
-    if (n != export.next) {
-      failExport(run, "sequence");
+  private void writeChunk(Export s, long n, String text) throws IOException {
+    if (n != s.next) {
+      failExport(s, "sequence");
       return;
     }
+    int length = text.length();
     if (length > MAX_CHUNK) {
-      failExport(run, "size");
+      failExport(s, "size");
       return;
     }
     byte[] data = null;
     try {
-      data = Base64.decode(msg.substring(start), Base64.NO_WRAP);
+      data = Base64.decode(text, Base64.NO_WRAP);
     } catch (IllegalArgumentException e) {}
     // Android's decoder silently skips characters outside the alphabet, so
     // the decoded length has to be checked as well.
-    int padding = msg.endsWith("==") ? 2 : msg.endsWith("=") ? 1 : 0;
+    int padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
     if (
       data == null ||
+      data.length == 0 ||
       length % 4 != 0 ||
       data.length != (length / 4) * 3 - padding
     ) {
-      failExport(run, "data");
+      failExport(s, "data");
       return;
     }
-    export.out.write(data);
-    export.hash.update(data);
-    export.bytes += data.length;
-    export.next++;
-    reply(run, "ack:" + n);
+    if (s.bytes + data.length > MAX_TOTAL) {
+      failExport(s, "size");
+      return;
+    }
+    s.wrote = true;
+    s.out.write(data);
+    s.hash.update(data);
+    s.bytes += data.length;
+    s.next++;
+    reply(s, "ack:" + n);
   }
 
-  private void finishExport(long expected, int run) throws IOException {
-    Export s = export;
+  private void finishExport(Export s, long expected) throws IOException {
+    if (s.bytes != expected || expected < MIN_TOTAL) {
+      failExport(s, "size");
+      return;
+    }
     s.out.close();
     byte[] written = s.hash.digest();
     MessageDigest saved = sha256();
     long length = 0;
-    if (s.bytes == expected) try (
-      InputStream in = getContentResolver().openInputStream(s.uri)
-    ) {
+    try (InputStream in = getContentResolver().openInputStream(s.uri)) {
       if (in == null) throw new IOException("No stream");
       byte[] buffer = new byte[65536];
-      for (int n; run == exportRun && (n = in.read(buffer)) != -1; ) {
+      for (int n; length <= expected && (n = in.read(buffer)) != -1; ) {
+        // Cancelled: the clean-up is already queued behind this.
+        if (!live(s)) return;
         saved.update(buffer, 0, n);
         length += n;
       }
     }
-    if (
-      s.bytes != expected ||
-      length != expected ||
-      !Arrays.equals(written, saved.digest())
-    ) {
-      failExport(run, "verify");
+    if (length != expected || !Arrays.equals(written, saved.digest())) {
+      failExport(s, "verify");
       return;
     }
-    export = null;
     String hex = String.format(
       Locale.ROOT,
       "%064x",
       new BigInteger(1, written)
     );
     runOnUiThread(() -> {
-      // Cancelled while the last bytes were being checked.
-      if (run != exportRun && !isDestroyed()) io.execute(() -> delete(s.uri));
-      else reply(run, "done:" + expected + ":" + hex);
+      // Cancelled while the last bytes were being checked: the clean-up that
+      // the cancel queued deletes the file.
+      if (!live(s)) return;
+      export = null;
+      send(s.id, "done:" + expected + ":" + hex);
     });
   }
 
-  private void failExport(int run, String reason) {
-    discardExport();
-    reply(run, "error:" + reason);
+  private void failExport(Export s, String reason) {
+    s.failed = true;
+    boolean left = discardExport(s);
+    runOnUiThread(() -> {
+      // Otherwise it was cancelled meanwhile, and the abort is answered.
+      if (s != export) return;
+      export = null;
+      closeDialog(s);
+      send(s.id, "error:" + reason + (left ? ":left" : ""));
+    });
   }
 
-  private void discardExport() {
+  // UI thread.
+  private void cancelExport() {
     Export s = export;
-    export = null;
     if (s == null) return;
-    try {
+    export = null;
+    closeDialog(s);
+    io.execute(() -> {
+      boolean left = discardExport(s);
+      runOnUiThread(() -> send(s.id, left ? "aborted:left" : "aborted"));
+    });
+  }
+
+  private void closeDialog(Export s) {
+    if (s.dialog != 0) finishActivity(s.dialog);
+    s.dialog = 0;
+  }
+
+  // Deletes only what this export wrote into a document it found empty.
+  // Returns true if a file it created may still be there.
+  private boolean discardExport(Export s) {
+    if (s.discarded) return s.left;
+    s.discarded = true;
+    if (s.out != null) try {
       s.out.close();
     } catch (Exception e) {}
-    delete(s.uri);
+    s.left = s.uri != null && !(s.wrote && delete(s.uri));
+    return s.left;
   }
 
-  private void delete(Uri uri) {
+  private boolean delete(Uri uri) {
     try {
-      DocumentsContract.deleteDocument(getContentResolver(), uri);
-    } catch (Exception e) {}
-  }
-
-  // For a document that was never opened for writing: the owner may have
-  // picked an existing backup, which must survive.
-  private void deleteIfEmpty(Uri uri) {
-    try (
-      ParcelFileDescriptor f = getContentResolver().openFileDescriptor(uri, "r")
-    ) {
-      if (f == null || f.getStatSize() != 0) return;
+      return DocumentsContract.deleteDocument(getContentResolver(), uri);
     } catch (Exception e) {
-      return;
+      return false;
     }
-    delete(uri);
   }
 
-  private void reply(int run, String text) {
+  // Dropped if the export has ended by the time it would be sent.
+  private void reply(Export s, String text) {
     runOnUiThread(() -> {
-      if (
-        run != exportRun || channel == null || isFinishing() || isDestroyed()
-      ) return;
-      channel.postMessage(new WebMessage("export:" + text));
+      if (live(s)) send(s.id, text);
     });
+  }
+
+  // UI thread.
+  private void send(String id, String text) {
+    if (channel == null || isFinishing() || isDestroyed()) return;
+    channel.postMessage(new WebMessage("export:" + id + ":" + text));
+  }
+
+  // Reads the cloud host, if this build has one. Anything else is ignored.
+  private void allowCloud() {
+    try (InputStream in = getAssets().open("cloud.txt")) {
+      byte[] b = new byte[100];
+      int n = 0;
+      for (int k; n < b.length && (k = in.read(b, n, b.length - n)) > 0; ) n +=
+        k;
+      String host = new String(b, 0, n, StandardCharsets.US_ASCII).trim();
+      if (host.matches("[a-z0-9]{20}\\.supabase\\.co")) hosts.add(host);
+    } catch (IOException e) {}
+  }
+
+  // UI thread. The WebView does not exist until the first unlock, and is told
+  // the current state when its page has loaded.
+  private void setOnline(boolean now) {
+    online = now;
+    if (web != null && !isDestroyed()) web.setNetworkAvailable(now);
   }
 
   private static MessageDigest sha256() {
@@ -763,8 +920,11 @@ public class Main extends Activity {
       shooting = false;
       shotAt = SystemClock.elapsedRealtime();
     }
-    if (req == 3) {
-      exportChosen(result == RESULT_OK && data != null ? data.getData() : null);
+    if (req >= FIRST_DIALOG) {
+      exportChosen(
+        req,
+        result == RESULT_OK && data != null ? data.getData() : null
+      );
       return;
     }
     if (picker == null) return;
@@ -818,8 +978,10 @@ public class Main extends Activity {
     prompt = null;
     if (open != null) open.cancel();
     if (question != null) question.cancel();
-    exportRun++;
-    io.execute(this::discardExport);
+    getSystemService(ConnectivityManager.class).unregisterNetworkCallback(
+      network
+    );
+    cancelExport();
     io.shutdown();
     if (channel != null) channel.close();
     if (web != null) web.destroy();

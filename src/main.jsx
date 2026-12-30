@@ -229,7 +229,11 @@ function App() {
       .then(() => tend())
       .catch(() => {});
   }, []);
-  const watches = JSON.stringify(watch);
+  // Only what the background check reads. Android stores an empty list if this
+  // is ever refused.
+  const watches = JSON.stringify(
+    watch.slice(0, 2000).map(({ id, target, base }) => ({ id, target, base })),
+  );
   useEffect(() => {
     const send = () => {
       if (data) post("watch:" + watches);

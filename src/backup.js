@@ -127,13 +127,15 @@ async function readItem(id) {
   };
 }
 
-// sink: { write(bytes), close() -> receipt, abort() }
+// sink: { write(bytes), close() -> receipt, abort() -> { left }? }
+// Progress phases: "export" per item, then "verify" once. From "verify" on the
+// signal is no longer read, so a cancel can never be followed by a success.
+// An error carries left: true when an incomplete file may remain.
 export async function exportBackup(
   passphrase,
   sink,
   { signal, onProgress, iterations } = {},
 ) {
-  let finished = false;
   running++;
   try {
     const w = await encryptor(
@@ -206,17 +208,18 @@ export async function exportBackup(
     }
     await w.json({ t: "end", counts });
     await w.finish();
+    stop(signal);
+    onProgress?.({ phase: "verify", done, total: ids.length });
     const receipt = await sink.close();
-    finished = true;
     return { counts, missing, damaged, repaired, ...receipt };
   } catch (e) {
-    throw normalise(e);
+    const error = normalise(e);
+    try {
+      if ((await sink.abort?.())?.left) error.left = true;
+    } catch {}
+    throw error;
   } finally {
     running--;
-    if (!finished)
-      try {
-        await sink.abort?.();
-      } catch {}
   }
 }
 

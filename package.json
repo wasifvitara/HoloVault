@@ -3,7 +3,7 @@
   "version": "0.3.0",
   "description": "",
   "scripts": {
-    "test": "node test/codec.mjs && node test/synccrypto.mjs && node test/backup.mjs && node test/storage.mjs && node test.mjs",
+    "test": "node test/codec.mjs && node test/synccrypto.mjs && node test/native.mjs && node test/backup.mjs && node test/storage.mjs && node test.mjs",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
@@ -14,7 +14,8 @@
     "test:storage": "node test/storage.mjs",
     "test:ui": "node test.mjs",
     "test:scale": "node test/scale.mjs",
-    "test:synccrypto": "node test/synccrypto.mjs"
+    "test:synccrypto": "node test/synccrypto.mjs",
+    "test:native": "node test/native.mjs"
   },
   "keywords": [],
   "type": "module",

@@ -11,7 +11,7 @@ import {
   MIN_PASSPHRASE,
   BackupError,
 } from "./backup";
-import { hasNative, nativeSink } from "./native";
+import { hasNative, inApp, nativeSink } from "./native";
 import { tend } from "./media";
 import { db } from "./data";
 
@@ -24,6 +24,11 @@ const WHY = {
   invalid: "This backup contains data HoloVault cannot read.",
   "too-large": "This older backup is too large to read on this phone.",
   space: "Not enough free space on this phone.",
+  exists:
+    "That file already exists, so it was left as it is. Save this backup under a new name.",
+  unavailable:
+    "HoloVault cannot reach Android to save the file. Close the app fully, open it and try again.",
+  busy: "Another backup is still finishing. Wait a moment, then try again.",
   cancelled: "Cancelled.",
   failed: "Something went wrong.",
 };
@@ -95,8 +100,18 @@ export function Backup({ say, go }) {
     const signal = begin("exporting");
     try {
       const name = backupName();
-      const sink = hasNative() ? await nativeSink(name) : blobSink();
-      const r = await exportBackup(pass, sink, { signal, onProgress: setProgress });
+      // The browser download is only for the test harness. In the app a missing
+      // bridge is an error, never a silent change of destination.
+      const sink =
+        inApp() || hasNative() ? await nativeSink(name, { signal }) : blobSink();
+      const r = await exportBackup(pass, sink, {
+        signal,
+        onProgress: (p) => {
+          // Too late to cancel, even for a tap before the button disappears.
+          if (p.phase === "verify") abort.current = null;
+          setProgress(p);
+        },
+      });
       if (r.blob) {
         const a = document.createElement("a");
         a.download = name;
@@ -120,7 +135,10 @@ export function Backup({ say, go }) {
       setError(
         explain(err) +
           (err.code === "invalid" && err.message ? " " + err.message + "." : "") +
-          (err.code === "cancelled" ? "" : " No backup was saved."),
+          (err.code === "cancelled" ? "" : " No backup was saved.") +
+          (err.left
+            ? " An incomplete file may remain in the folder you chose. Delete it."
+            : ""),
       );
       setStep("form");
     }
@@ -188,8 +206,10 @@ export function Backup({ say, go }) {
     : 0;
   const working =
     step === "exporting" || step === "checking" || step === "replacing";
-  const status =
-    step === "exporting"
+  const verifying = step === "exporting" && progress?.phase === "verify";
+  const status = verifying
+    ? "Checking the saved file"
+    : step === "exporting"
       ? progress
         ? "Encrypting " + progress.done + " of " + plural(progress.total, "item")
         : "Preparing backup…"
@@ -223,7 +243,7 @@ export function Backup({ say, go }) {
             <i style={{ width: pct + "%" }} />
           </div>
           <p role="status">{status}</p>
-          {step !== "replacing" && (
+          {step !== "replacing" && !verifying && (
             <button className="wide" onClick={() => abort.current?.abort()}>
               Cancel
             </button>

@@ -1,11 +1,20 @@
 // Message channel to the Android shell. Absent in the browser test harness.
 //
-// Export protocol (strings only, every chunk numbered and acknowledged):
-//   -> export:begin:<file name>      <- export:ready | export:cancelled
-//   -> export:chunk:<n>:<base64>     <- export:ack:<n>
-//   -> export:end:<bytes>            <- export:done:<bytes>:<sha256>
-//   -> export:abort
-//   any step                         <- export:error:<reason>
+// Export protocol. Strings only. <sid> is 32 lowercase hex characters that JS
+// picks at random for each export; every command and reply carries it.
+//   -> export:<sid>:begin:<file name>    <- export:<sid>:ready
+//                                        <- export:<sid>:cancelled
+//   -> export:<sid>:chunk:<n>:<base64>   <- export:<sid>:ack:<n>
+//   -> export:<sid>:end:<bytes>          <- export:<sid>:done:<bytes>:<sha256>
+//   -> export:<sid>:abort                <- export:<sid>:aborted[:left]
+//   any step                             <- export:<sid>:error:<reason>[:left]
+// n counts from 0 and each chunk waits for its ack. cancelled, done, aborted
+// and error end the session. ":left" means a file this export created could not
+// be deleted, so an incomplete one may remain in the chosen folder.
+// Reasons: name, busy, open, exists (the chosen file already has content and
+// was not touched), bad, sequence, data, size, queue, space, io, verify.
+// Android ignores commands for a session that is not current, except a begin,
+// which it refuses with "busy" while another export is open.
 //
 // Security settings:
 //   -> security:get                  <- security:state:<json>
@@ -73,39 +82,6 @@ export function security(change, ms = 5000) {
   return answer;
 }
 
-// The next message that `match` accepts. match returns a value to resolve
-// with, or undefined to keep waiting.
-function reply(match, ms) {
-  return new Promise((resolve, reject) => {
-    const done = (fn, v) => {
-      clearTimeout(timer);
-      listeners.delete(listen);
-      fn(v);
-    };
-    const listen = (text) => {
-      if (text.startsWith("export:error:")) {
-        const why = text.slice(13);
-        return done(
-          reject,
-          new BackupError(why === "space" ? "space" : "failed", "Android: " + why),
-        );
-      }
-      let v;
-      try {
-        v = match(text);
-      } catch (e) {
-        return done(reject, e);
-      }
-      if (v !== undefined) done(resolve, v);
-    };
-    const timer = setTimeout(
-      () => done(reject, new BackupError("failed", "Android did not respond")),
-      ms,
-    );
-    listeners.add(listen);
-  });
-}
-
 function base64(bytes) {
   let s = "";
   for (let o = 0; o < bytes.length; o += 32768)
@@ -113,52 +89,167 @@ function base64(bytes) {
   return btoa(s);
 }
 
+// True on the app's own origin, where an export must go through Android.
+export const inApp = () =>
+  globalThis.location?.hostname === "appassets.androidplatform.net";
+
+const newSession = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+
+// The reply that ends a session early, as an error.
+function failure(text) {
+  if (text === "cancelled") return new BackupError("cancelled");
+  const [, reason, left] = /^error:([a-z]+)(:left)?$/.exec(text) || [];
+  const e = new BackupError(
+    reason === "space" || reason === "exists" ? reason : "failed",
+    "Android: " + (reason || text.slice(0, 40)),
+  );
+  if (left) e.left = true;
+  return e;
+}
+
+let exporting = false;
+
 // A backup sink that streams to a document the owner picks in the system
 // file dialog. Android re-reads the finished file and compares hashes.
-export async function nativeSink(name) {
-  if (!port) throw new BackupError("failed", "Android bridge unavailable");
-  const opened = reply((t) => {
-    if (t === "export:ready") return true;
-    if (t === "export:cancelled") throw new BackupError("cancelled");
-  }, 600000);
-  post("export:begin:" + name);
-  await opened;
-  let n = 0,
-    bytes = 0,
-    open = true;
+// abort() resolves with { left }, true when an incomplete file may remain.
+export async function nativeSink(
+  name,
+  { signal, openMs = 600000, ackMs = 60000, doneMs = 300000, abortMs = 10000 } = {},
+) {
+  if (!port) throw new BackupError("unavailable", "Android bridge unavailable");
+  if (exporting) throw new BackupError("busy", "Another export is still running");
+  if (signal?.aborted) throw new BackupError("cancelled");
+  exporting = true;
+  const head = "export:" + newSession() + ":";
+  let waiting = null, // the one reply expected next
+    fault = null, // a failure that arrived while nothing was waiting
+    over = false,
+    aborting = null,
+    answered = null,
+    n = 0,
+    bytes = 0;
+
+  const finish = () => {
+    over = true;
+    exporting = false;
+    stop();
+  };
+  const settle = (error, value) => {
+    const w = waiting;
+    waiting = null;
+    if (w) {
+      clearTimeout(w.timer);
+      if (error) w.reject(error);
+      else w.resolve(value);
+    } else if (error) fault ||= error;
+  };
+  const stop = subscribe((all) => {
+    if (over || !all.startsWith(head)) return;
+    const text = all.slice(head.length);
+    if (/^(cancelled$|aborted|error:)/.test(text)) {
+      finish();
+      if (answered) answered({ left: text.endsWith(":left") });
+      else settle(failure(text));
+    } else if (text.startsWith("done:")) {
+      // Android has let go of the file, so nothing can delete it any more.
+      finish();
+      if (answered) return answered({ left: true });
+      try {
+        if (!waiting) throw new BackupError("failed", "Android finished early");
+        settle(null, waiting.match(text));
+      } catch (e) {
+        e.left = true;
+        settle(e);
+      }
+    } else if (!answered)
+      try {
+        if (!waiting) throw new BackupError("failed", "Unexpected reply");
+        settle(null, waiting.match(text));
+      } catch (e) {
+        settle(e);
+      }
+  });
+
+  // Sends one command and waits for the reply that `match` accepts. match
+  // throws for any other: a repeated or stray reply never stands in for it.
+  const ask = (command, match, ms) =>
+    new Promise((resolve, reject) => {
+      if (fault) return reject(fault);
+      if (over || aborting || waiting)
+        return reject(new BackupError("failed", "Export is not ready"));
+      const timer = setTimeout(
+        () => settle(new BackupError("failed", "Android did not respond")),
+        ms,
+      );
+      waiting = { match, resolve, reject, timer };
+      post(head + command);
+    });
+
+  const abort = () => {
+    if (over) return aborting || Promise.resolve({ left: false });
+    return (aborting ||= new Promise((resolve) => {
+      settle(new BackupError("cancelled"));
+      const timer = setTimeout(() => {
+        finish();
+        // No answer, so nobody knows whether the file was deleted.
+        resolve({ left: true });
+      }, abortMs);
+      answered = (r) => {
+        clearTimeout(timer);
+        resolve(r);
+      };
+      post(head + "abort");
+    }));
+  };
+
+  const cancel = () => settle(new BackupError("cancelled"));
+  signal?.addEventListener("abort", cancel);
+  try {
+    await ask(
+      "begin:" + name,
+      (t) => {
+        if (t !== "ready") throw new BackupError("failed", "Unexpected reply");
+      },
+      openMs,
+    );
+  } catch (e) {
+    // Gave up on the save dialog: a late choice must not start an export.
+    if ((await abort()).left) e.left = true;
+    throw e;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
+
   return {
     async write(b) {
       const seq = n++;
-      const acked = reply((t) => {
-        if (!t.startsWith("export:ack:")) return;
-        // A repeated or stray acknowledgement must never stand in for this one.
-        if (t !== "export:ack:" + seq)
-          throw new BackupError("failed", "Android acknowledged out of order");
-        return true;
-      }, 60000);
-      post("export:chunk:" + seq + ":" + base64(b));
-      await acked;
+      await ask(
+        "chunk:" + seq + ":" + base64(b),
+        (t) => {
+          if (t !== "ack:" + seq)
+            throw new BackupError("failed", "Android acknowledged out of order");
+        },
+        ackMs,
+      );
       bytes += b.length;
     },
-    async close() {
-      const finished = reply((t) => {
-        if (!t.startsWith("export:done:")) return;
-        const [, size, hash] =
-          /^(\d+):([0-9a-f]{64})$/.exec(t.slice(12)) || [];
-        if (!hash)
-          throw new BackupError("failed", "Android sent no valid checksum");
-        if (+size !== bytes)
-          throw new BackupError("failed", "Saved size does not match");
-        return { bytes, sha256: hash, verified: true };
-      }, 300000);
-      post("export:end:" + bytes);
-      const receipt = await finished;
-      open = false;
-      return receipt;
+    close() {
+      return ask(
+        "end:" + bytes,
+        (t) => {
+          const [, size, hash] = /^done:(\d+):([0-9a-f]{64})$/.exec(t) || [];
+          if (!hash)
+            throw new BackupError("failed", "Android sent no valid checksum");
+          if (size !== String(bytes))
+            throw new BackupError("failed", "Saved size does not match");
+          return { bytes, sha256: hash, verified: true };
+        },
+        doneMs,
+      );
     },
-    async abort() {
-      if (open) post("export:abort");
-      open = false;
-    },
+    abort,
   };
 }
