@@ -132,15 +132,17 @@ function cardShape(corners, width, height) {
   return best;
 }
 
-// Starts at the top left of the upright card. A card lying on its side could be
-// read either way up; its left edge is then taken as the top.
+// Starts at the top left of the upright card: whichever short side is higher in
+// the picture is the top, until the card really lies on its side. Then it could
+// be read either way up, and the owner can turn it.
 function upright(corners, across) {
   const at = (k) => corners[(k + 4) % 4];
   const rise = (k) => {
     // How far "up" points up the picture if side k is the top of the card.
     const x = at(k)[0] + at(k + 1)[0] - at(k + 2)[0] - at(k + 3)[0],
       y = at(k)[1] + at(k + 1)[1] - at(k + 2)[1] - at(k + 3)[1];
-    return -y - 0.2 * x;
+    // The least lean to the left decides only for a card exactly on its side.
+    return -y - 1e-6 * x;
   };
   const first = across ? 1 : 0;
   const k = rise(first) >= rise(first + 2) ? first : first + 2;
@@ -456,7 +458,7 @@ export function findCard(image) {
     )
   )
     return null;
-  const settled = clearest(best, lines, w, h);
+  const settled = bordered(image, clearest(best, lines, w, h));
   // Several cards laid edge to edge, as in a binder page, are together the
   // shape of one card, but have lines right across them both ways.
   if (divided(settled.corners, lines)) return null;
@@ -464,6 +466,7 @@ export function findCard(image) {
     corners: upright(settled.corners, settled.across),
     score: +best.score.toFixed(3),
     fill: areaOf(settled.corners) / (w * h),
+    cut: runsOff(settled.corners, lines, w, h),
   };
 }
 // The same shape with each side moved to the clearest edge right beside it.
@@ -489,6 +492,87 @@ function clearest(shape, lines, w, h) {
   const fits = corners.every(Boolean) && cardShape(corners, w, h);
   return fits ? { corners, across: fits.across } : shape;
 }
+// The printed frame of a black-bordered card is far clearer than the edge of the
+// card on a dark table. If an even band of one colour runs all around the shape,
+// about as wide as a card's border, and ends in an edge on every side, the shape
+// was that frame, and the card reaches to the end of the band. Averaged along
+// each whole side, so an edge too faint to see at any one point still counts.
+const BAND = { from: 0.02, to: 0.085, step: 0.0025, contrast: 9, even: 9, same: 14, uneven: 0.028 };
+function bordered({ data, width: w, height: h }, shape) {
+  const top = upright(shape.corners, shape.across),
+    map = homography([[0, 0], [RATIO, 0], [RATIO, 1], [0, 1]], top);
+  if (!map) return shape;
+  // One line beside side k, `d` card heights out: its mean colour and how much
+  // the colour varies along it. null if it leaves the picture.
+  const line = (k, d) => {
+    const sum = [0, 0, 0],
+      parts = [];
+    for (let part = 0; part < 6; part++) {
+      const mean = [0, 0, 0];
+      for (let n = 0; n < 8; n++) {
+        const t = 0.06 + (0.88 * (8 * part + n + 0.5)) / 48;
+        const [x, y] = [[t * RATIO, -d], [RATIO + d, t], [t * RATIO, 1 + d], [-d, t]][k];
+        const [u, v] = project(map, x, y).map(Math.round);
+        if (u < 0 || v < 0 || u >= w || v >= h) return null;
+        for (let c = 0; c < 3; c++) mean[c] += data[4 * (v * w + u) + c] / 8;
+      }
+      parts.push(mean);
+      for (let c = 0; c < 3; c++) sum[c] += mean[c] / 6;
+    }
+    const spread = parts.map((p) => apart(p, sum)).sort((a, b) => a - b)[4];
+    return { mean: sum, spread };
+  };
+  const bands = [];
+  for (let k = 0; k < 4; k++) {
+    const rows = [];
+    for (let d = 0.01; d <= BAND.to + 0.02; d += BAND.step) {
+      const l = line(k, d);
+      if (!l) break;
+      rows.push({ d, ...l });
+    }
+    // The clearest step, comparing a little before with a little after.
+    let best = null;
+    for (let n = 3; n + 3 < rows.length; n++) {
+      if (rows[n].d < BAND.from || rows[n].d > BAND.to) continue;
+      const step = apart(rows[n - 2].mean, rows[n + 2].mean);
+      if (!best || step > best.step) best = { step, n, d: rows[n].d };
+    }
+    const inside = best ? rows.slice(1, best.n - 1) : [];
+    const mean = [0, 1, 2].map((c) => inside.reduce((s, l) => s + l.mean[c], 0) / inside.length);
+    const even = inside.length && inside.every((l) => l.spread < BAND.even && apart(l.mean, mean) < BAND.even);
+    bands.push(even && best.step >= BAND.contrast ? { d: best.d, mean } : null);
+  }
+  const found = bands.filter(Boolean);
+  if (!found.length) return shape;
+  const colour = found[0].mean,
+    wide = [];
+  for (const [k, band] of bands.entries()) {
+    if (band) {
+      if (apart(band.mean, colour) > BAND.same) return shape;
+      wide.push(band.d);
+      continue;
+    }
+    // No band outside this side: it must be the card's own edge already, with
+    // the border just inside it.
+    const rim = [-0.015, -0.02, -0.025].map((d) => line(k, d));
+    if (rim.some((l) => !l || l.spread > BAND.even || apart(l.mean, colour) > BAND.same)) return shape;
+    wide.push(0);
+  }
+  const real = found.map((b) => b.d);
+  if (Math.max(...real) - Math.min(...real) > BAND.uneven) return shape;
+  const [up, right, down, left] = wide;
+  const corners = [
+    [-left, -up],
+    [RATIO + right, -up],
+    [RATIO + right, 1 + down],
+    [-left, 1 + down],
+  ].map((p) => project(map, ...p));
+  if (corners.some(([x, y]) => x < 0 || y < 0 || x > w - 1 || y > h - 1)) return shape;
+  const fits = cardShape(corners, w, h);
+  return fits ? { corners, across: fits.across } : shape;
+}
+const apart = (a, b) => Math.max(...a.map((v, c) => Math.abs(v - b[c])));
+
 // Does the inner shape lie in the outer one as a printed box lies on a card:
 // square to it, and in the middle from left to right?
 function framed(outer, inner) {
@@ -527,6 +611,46 @@ function divided(c, lines) {
       if (cover(l, along(l, p), along(l, q)) > 0.88) seen[way] = true;
     }
   return seen[0] && seen[1];
+}
+// Whether the outline is only part of a card that is cut off by the edge of the
+// picture: then both edges of that card, along the outline's sides or a little
+// outside them, run on past one end of it and out of the picture, but not past
+// the other end as the joints of a table would.
+function runsOff(c, lines, w, h) {
+  // The distance from b, going on from a through b, to the border.
+  const room = (a, b) => {
+    const long = far(a, b),
+      [ux, uy] = [(b[0] - a[0]) / long, (b[1] - a[1]) / long];
+    return Math.min(
+      ux > 1e-6 ? (w - 4 - b[0]) / ux : ux < -1e-6 ? (3 - b[0]) / ux : Infinity,
+      uy > 1e-6 ? (h - 4 - b[1]) / uy : uy < -1e-6 ? (3 - b[1]) / uy : Infinity,
+    );
+  };
+  // Is there such an edge beside the side from a to b? p is the corner across.
+  const edge = (a, b, p) => {
+    const long = far(a, b),
+      rest = room(a, b),
+      behind = room(b, a);
+    // Too close to the border to follow anything: see `edge` in live.js.
+    if (rest < 2) return false;
+    return lines.some((l) => {
+      const at = ([x, y]) => x * l.c + y * l.s - l.r,
+        inner = Math.sign(at(p));
+      if (Math.abs(at(p)) < 20) return false;
+      // How far inside the line the side lies.
+      const [u, v] = [inner * at(a), inner * at(b)];
+      if (Math.min(u, v) < -3 - 0.03 * long || Math.max(u, v) > 0.16 * Math.abs(at(p)) + 3 || Math.abs(u - v) > 0.04 * long)
+        return false;
+      const s = along(l, a),
+        t = along(l, b),
+        way = Math.sign(t - s);
+      if (cover(l, t - way * 0.5 * long, t) < 0.7 || cover(l, t, t + way * rest) < 0.75) return false;
+      // The far end: nothing, unless there is no room to tell.
+      const past = 0.16 * long + 4;
+      return behind < past + 8 || cover(l, s - way * past, s - way * behind) < 0.4;
+    });
+  };
+  return c.some((p, k) => edge(c[(k + 3) % 4], p, c[(k + 1) % 4]) && edge(c[(k + 2) % 4], c[(k + 1) % 4], p));
 }
 function meets(l, a, b) {
   const u = a[0] * l.c + a[1] * l.s - l.r,
@@ -698,39 +822,88 @@ export function lookOf({ data, width: w, height: h }, corners) {
           i = 4 * (Math.min(h - 1, Math.max(0, Math.round(v))) * w + Math.min(w - 1, Math.max(0, Math.round(u))));
         for (let c = 0; c < 3; c++) out[3 * (y * COLS + x) + c] += data[i + c] / 16;
       }
+  // Patches washed out to white show the light and not the card: null.
+  const lost = Array.from({ length: COLS * ROWS }, (_, p) => Math.min(out[3 * p], out[3 * p + 1], out[3 * p + 2]) >= WASHED);
+  // Light falling from one side: the slope from edge to edge is taken out, the
+  // same for every colour in proportion to how bright the patch is.
+  // A reflection is not that light: patches off the slope count for less.
+  const spots = [];
+  for (let p = 0; p < lost.length; p++)
+    if (!lost[p])
+      spots.push([
+        ((p % COLS) + 0.5) / COLS - 0.5,
+        (Math.floor(p / COLS) + 0.5) / ROWS - 0.5,
+        Math.log(8 + out[3 * p] + out[3 * p + 1] + out[3 * p + 2]),
+      ]);
+  let [level, sx, sy] = [0, 0, 0];
+  for (let round = 0; round < 24 && spots.length > lost.length / 2; round++) {
+    const sum = [0, 0, 0, 0, 0, 0];
+    for (const [x, y, v] of spots) {
+      const off = v - level - sx * x - sy * y,
+        by = round ? 1 / (0.08 + Math.abs(off)) : 1;
+      [by, by * off, by * x * x, by * x * off, by * y * y, by * y * off].forEach((t, k) => (sum[k] += t));
+    }
+    level += sum[1] / sum[0];
+    sx += sum[3] / sum[2];
+    sy += sum[5] / sum[4];
+  }
+  // Kept both ways, as a reflection can still pass for a slope: see alike().
+  const evened = out.map((v, i) => {
+    const p = (i / 3) | 0;
+    return v * Math.exp(-sx * (((p % COLS) + 0.5) / COLS - 0.5) - sy * ((Math.floor(p / COLS) + 0.5) / ROWS - 0.5));
+  });
+  return [...normal(out, lost), ...normal(evened, lost)];
+}
+function normal(out, lost) {
   // Middle values rather than averages, so a reflection or a finger on part of
   // the card leaves the rest of its look as it was.
   const half = (list) => list.sort((p, q) => p - q)[list.length >> 1];
-  const centre = [0, 1, 2].map((c) => half(out.filter((_, i) => i % 3 === c)));
+  const centre = [0, 1, 2].map((c) => half(out.filter((_, i) => i % 3 === c && !lost[(i / 3) | 0])) ?? 0);
   // A blank area has no look: noise must not be blown up into one.
-  const spread = Math.max(6, 1.5 * half(out.map((v, i) => Math.abs(v - centre[i % 3]))));
-  return out.map((v, i) => +((v - centre[i % 3]) / spread).toFixed(2));
+  const spread = Math.max(6, 1.5 * (half(out.map((v, i) => Math.abs(v - centre[i % 3])).filter((_, i) => !lost[(i / 3) | 0])) ?? 0));
+  return out.map((v, i) => (lost[(i / 3) | 0] ? null : +((v - centre[i % 3]) / spread).toFixed(2)));
 }
 // The share of patches that agree in some rows.
-const AGREE = 0.55;
+const AGREE = 0.55,
+  WASHED = 246;
 function agree(a, b, from, to, flip) {
-  let same = 0;
+  let same = 0,
+    seen = 0;
   for (let p = from * COLS; p < to * COLS; p++) {
     const q = flip ? COLS * ROWS - 1 - p : p;
+    const gone = [a[3 * p], b[3 * q]].filter((v) => v === null).length;
+    if (gone === 1) continue;
+    seen++;
+    // White in both: a text box, or a blank card.
+    if (gone) {
+      same++;
+      continue;
+    }
     let d = 0;
     for (let c = 0; c < 3; c++) d += (a[3 * p + c] - b[3 * q + c]) ** 2;
     // Strong colours may differ by more before they count as different.
     const size = Math.abs(a[3 * p]) + Math.abs(a[3 * p + 1]) + Math.abs(a[3 * p + 2]);
     if (Math.sqrt(d / 3) < AGREE + 0.08 * size) same++;
   }
-  return same / ((to - from) * COLS);
+  // With too little left to compare, the rest counts as different.
+  return same / Math.max(seen, 0.4 * (to - from) * COLS);
 }
-// 1 for the same picture, much less for others, either way up. The upper half
-// decides as well as the whole: cards of one series share their frame and text
-// box, and differ in the art.
-export function alike(a, b) {
-  if (a?.length !== b?.length || !a?.length) return 0;
-  return Math.max(
-    ...[false, true].map((flip) =>
-      Math.min(agree(a, b, 0, ROWS, flip), agree(a, b, 2, 8, flip)),
-    ),
+// Both halves decide as well as the whole: cards of one series share their frame
+// and text box and differ in the art, and either may be upside down.
+const PATCHES = COLS * ROWS * 3;
+const likeness = (a, b, flip) =>
+  Math.max(
+    ...[0, PATCHES].map((from) => {
+      const [p, q] = [a, b].map((look) => look.slice(from, from + PATCHES));
+      return Math.min(...[[0, ROWS], [2, 8], [8, 14]].map(([y, z]) => agree(p, q, y, z, flip)));
+    }),
   );
-}
+const comparable = (a, b) => a?.length === 2 * PATCHES && b?.length === 2 * PATCHES;
+// 1 for the same picture, much less for others, either way up.
+export const alike = (a, b) =>
+  comparable(a, b) ? Math.max(likeness(a, b, false), likeness(a, b, true)) : 0;
+// Whether `b` is `a` the other way up, as far as they are alike at all.
+export const inverted = (a, b) => comparable(a, b) && likeness(a, b, true) > likeness(a, b, false);
 
 // The level that only the lightest twentieth of the picture is above.
 export function lightOf({ data }) {

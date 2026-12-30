@@ -342,4 +342,20 @@ await test("a late security reply does not answer the next request", async () =>
   assert.match((await failure(last)).message, /did not respond/);
 });
 
+await test("no page code can reopen a camera without asking the shell", async () => {
+  // The shell counts a camera as the page's own only when it opens just after
+  // a grant, and WebView asks for one on every getUserMedia. A track's
+  // applyConstraints can reopen the camera without asking, so a hung page could
+  // then hold one the shell does not know about.
+  const { readdir, readFile } = await import("node:fs/promises");
+  const dir = new URL("../src/", import.meta.url);
+  let read = 0;
+  for (const name of await readdir(dir)) {
+    if (!/\.jsx?$/.test(name)) continue;
+    read++;
+    assert.doesNotMatch(await readFile(new URL(name, dir), "utf8"), /applyConstraints/, name);
+  }
+  assert.ok(read > 20, "source files were read");
+});
+
 console.log("native bridge tests passed: " + passed);

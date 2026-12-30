@@ -90,6 +90,44 @@ function fakeCamera(art) {
       return c.convertToBlob({ type: "image/jpeg", quality: 0.95 });
     }
   };
+  // The worker as slow or as broken as a test wants: slow[type] in ms, or
+  // "hang"; fail[type] how many jobs to answer with an error; dead for all of it.
+  window.slow = {};
+  window.failing = {};
+  window.dead = false;
+  window.jobs = [];
+  window.workers = 0;
+  const Real = window.Worker;
+  window.Worker = class extends Real {
+    constructor(...args) {
+      super(...args);
+      this.scans = /live/.test(String(args[0]));
+      if (this.scans) window.workers++;
+    }
+    postMessage(m, t) {
+      if (!this.scans) return super.postMessage(m, t);
+      window.jobs.push(m.type);
+      window.onJob?.(m);
+      if (window.dead) return void setTimeout(() => this.onerror?.({}));
+      if (window.failing[m.type] > 0) {
+        window.failing[m.type]--;
+        return void setTimeout(() => this.onmessage?.({ data: { id: m.id, error: "simulated" } }));
+      }
+      const wait = window.slow[m.type];
+      if (wait === "hang") return;
+      if (wait) setTimeout(() => super.postMessage(m, t), wait);
+      else super.postMessage(m, t);
+    }
+  };
+  // Opening a stored photo waits until pass() while this is on.
+  const decode = window.createImageBitmap;
+  let held = null;
+  window.block = () => (held = []);
+  window.pass = () => (held?.forEach((go) => go()), (held = null));
+  window.createImageBitmap = async (what, ...rest) => {
+    if (held && what instanceof Blob) await new Promise((go) => held.push(go));
+    return decode.call(window, what, ...rest);
+  };
   window.hide = (on) => {
     Object.defineProperty(document, "hidden", { value: on, configurable: true });
     document.dispatchEvent(new Event("visibilitychange"));
@@ -139,7 +177,7 @@ try {
   const shoot = async (name) => {
     if (process.env.SHOTS) await p.screenshot({ path: join(process.env.SHOTS, "live-" + name + ".png") });
   };
-  const button = (name) => p.getByRole("button", { name, exact: true });
+  const button = (name) => p.getByRole("button", { name, exact: typeof name === "string" });
   const until = async (test, what, ms = 8000) => {
     for (const end = Date.now() + ms; Date.now() < end; await p.waitForTimeout(50)) if (await test()) return;
     await shoot("failure");
@@ -165,7 +203,10 @@ try {
   const camera = (c) => p.evaluate((c) => void Object.assign(window.camera, c), c);
   const running = () => p.evaluate(() => window.tracks.filter((t) => t.readyState === "live").length);
   const asked = () => p.evaluate(() => window.asked.length);
-  const line = p.locator(".liveLine");
+  const line = p.locator(".liveLine"),
+    card = p.locator(".liveCard"),
+    spoken = p.locator(".liveSpoken");
+  const focused = () => p.evaluate(() => document.activeElement?.getAttribute("aria-label") || document.activeElement?.innerText);
   const says = (text) =>
     line.filter({ hasText: text }).waitFor().catch(async (e) => {
       await shoot("failure");
@@ -174,6 +215,8 @@ try {
   const thumbs = p.locator(".liveTray li button");
   const has = (n) => until(async () => (await thumbs.count()) === n && (await tray()).length === n, n + " captures");
   const shutter = button("Take photo");
+  // Nothing being made any more: a sharper photo may still replace a stored one.
+  const settled = () => until(async () => !(await button(/^Save \d+ for review$/).isDisabled()), "the capture finished");
   const gone = () => p.locator(".sheet").waitFor({ state: "detached" });
   const back = async () => {
     await p.evaluate(() => window.closeVaultSheet());
@@ -245,14 +288,32 @@ try {
     assert.equal(await p.locator("video").evaluateAll((all) => all.filter((v) => v.srcObject).length), 0);
     await after();
     if (name === "hiding the page") {
-      // Coming back asks again by itself; that request is the next one's.
+      const count = await asked();
       await p.evaluate(() => window.hide(false));
+      await button("Start the camera").waitFor();
+      await p.waitForTimeout(200);
+      assert.equal(await asked(), count, "asked again without a tap");
     }
   }
   await camera({ hold: false });
   ok("a stream that arrives after a stop, after hiding or after closing is stopped at once");
 
   // ---- Refusals ----
+  // Refused while the page is hidden: showing it again does not ask again.
+  await camera({ hold: true, fail: "NotAllowedError" });
+  await enter();
+  await button("Turn on the camera").click();
+  await until(() => p.evaluate(() => !!window.camera.give), "a request on its way");
+  await p.evaluate(() => (window.hide(true), window.camera.give(), (window.camera.give = null)));
+  const once = await asked();
+  await p.waitForTimeout(100);
+  await p.evaluate(() => window.hide(false));
+  await button("Start the camera").waitFor();
+  await p.waitForTimeout(300);
+  assert.equal(await asked(), once, "asked a second time by itself");
+  await back();
+  await camera({ hold: false, fail: "" });
+  ok("a refusal that arrives while the page is hidden is not followed by another question");
   const other = async () => {
     await button("Add photos another way").click();
     const picker = p.locator(".sheet input[type=file]").last();
@@ -264,8 +325,11 @@ try {
   await camera({ fail: "NotAllowedError" });
   await enter();
   await button("Turn on the camera").click();
-  await p.getByText("Camera access is off for HoloVault").waitFor();
-  await p.getByText(/Android's app settings/).waitFor();
+  await card.getByText("Camera access is off for HoloVault").waitFor();
+  await card.getByText(/Android's app settings/).waitFor();
+  assert.match(await spoken.innerText(), /Camera access is off/);
+
+  assert.equal(await p.locator("video").getAttribute("aria-hidden"), "true");
   await shoot("refused");
   let before = await asked();
   await p.evaluate(() => (window.hide(true), window.hide(false)));
@@ -273,19 +337,19 @@ try {
   assert.equal(await asked(), before, "asked again by itself");
   await other();
   await enter();
-  await p.getByText("Camera access is off for HoloVault").waitFor();
+  await card.getByText("Camera access is off for HoloVault").waitFor();
   assert.equal(await asked(), before, "asked again on the next visit");
   await button("Try again").click();
   await until(async () => (await asked()) === before + 1, "asked after a tap");
   ok("a refusal is explained, is not asked about again unprompted, and photos can still be chosen");
   await camera({ fail: "NotFoundError" });
   await button("Try again").click();
-  await p.getByText("No camera found").waitFor();
+  await card.getByText("No camera found").waitFor();
   await other();
   await camera({ fail: "NotReadableError" });
   await enter();
   await button("Try again").click();
-  await p.getByText("The camera did not start").waitFor();
+  await card.getByText("The camera did not start").waitFor();
   assert.equal(await running(), 0);
   await camera({ fail: "" });
   await button("Try again").click();
@@ -379,12 +443,16 @@ try {
   await thumbs.nth(5).click();
   await button("Remove").click();
   await has(5);
+  assert.equal(await focused(), "Take photo");
   await thumbs.nth(0).click();
   await p.getByRole("img", { name: "Capture 1, straightened" }).waitFor();
   await shoot("one");
   await button("Use whole photo").click();
   await p.getByRole("img", { name: "Capture 1, whole photo" }).waitFor();
   assert.equal((await tray())[0].use, "frame");
+  await button("Back to the camera").click();
+  await until(async () => (await focused()) === "Capture 1", "focus back on the capture");
+  await thumbs.nth(0).click();
   await button("Use straightened").click();
   await p.getByRole("img", { name: "Capture 1, straightened" }).waitFor();
   ok("a capture can be removed, and its uncorrected photo used instead");
@@ -393,11 +461,25 @@ try {
   assert.equal((await tray()).length, 5, "captured behind an open capture");
   await button("Retake").click();
   await says("Retaking capture 1");
+  assert.equal(await focused(), "Retake capture 1");
   await p.waitForTimeout(1500);
   assert.equal((await tray())[0].taken, first[0].taken, "retaken without a tap");
   await shoot("retake");
+  // Cancelled before the shutter: nothing changes. After it, there is no cancel.
+  await button("Cancel retake").click();
+  await show({ card: null });
+  await p.waitForTimeout(800);
+  assert.equal((await tray())[0].taken, first[0].taken);
+  await thumbs.nth(0).click();
+  await button("Retake").click();
+  await show({ card: "C" });
+  await says("Retaking capture 1");
+  await p.evaluate(() => (window.slow.develop = 700));
   await button("Retake capture 1").click();
+  await until(() => button("Cancel retake").isDisabled(), "no cancelling once it has started");
+  assert(await thumbs.nth(1).isDisabled());
   await p.locator(".liveDone", { hasText: "Replaced 1" }).waitFor();
+  await p.evaluate(() => (window.slow = {}));
   const second = await tray();
   assert.equal(second.length, 5);
   assert.deepEqual(second.map((r) => r.id), [...first.slice(0, 3).map((r) => r.id), ...second.slice(3).map((r) => r.id)]);
@@ -410,7 +492,7 @@ try {
   assert.equal(await running(), 1);
   await p.evaluate(() => window.stopVaultCamera());
   assert.equal(await running(), 0);
-  await p.getByText("Camera paused").waitFor();
+  await card.getByText("Camera paused").waitFor();
   await shoot("paused");
   await button("Start the camera").click();
   await line.waitFor();
@@ -424,7 +506,7 @@ try {
   await until(async () => (await running()) === 1, "back on screen");
   await line.waitFor();
   await p.evaluate(() => window.tracks.at(-1).dispatchEvent(new Event("ended")));
-  await p.getByText("The camera did not start").waitFor();
+  await card.getByText("The camera did not start").waitFor();
   assert.equal(await running(), 0);
   await button("Try again").click();
   await until(async () => (await running()) === 1, "started after it was lost");
@@ -462,6 +544,7 @@ try {
   await p.waitForTimeout(1200);
   await show({ card: "A" });
   await has(6);
+  await settled();
   const large = await photo("captures", "part/" + (await tray())[5].id + "/card");
   assert(large.height > 1.7 * straight.height, large.height + " after " + straight.height);
   assert.equal(await p.evaluate(() => window.stillOptions.fillLightMode), "off");
@@ -471,6 +554,7 @@ try {
   await p.waitForTimeout(1200);
   await show({ card: "B" });
   await has(7);
+  await settled();
   near((await photo("captures", "part/" + (await tray())[6].id + "/card")).side, SILVER, "the card that was judged");
   assert.equal(await p.evaluate(() => window.stills > 1), true);
   await camera({ still: "never" });
@@ -478,6 +562,7 @@ try {
   await p.waitForTimeout(1200);
   await show({ card: "A" });
   await has(8);
+  await settled();
   ok("a larger still is used if it shows the same card, and never waited for long");
 
   // Closed right after a tap: the photo is still kept.
@@ -488,14 +573,216 @@ try {
   assert.equal(await running(), 0);
   await until(async () => (await tray()).length >= 9, "the photo taken as the scanner closed");
   await p.waitForTimeout(500);
-  const last = await tray();
+  let last = await tray();
   assert.equal(last.length, 9);
   ok("a photo taken just before closing is kept, once");
 
+  // Closed right after a tap and opened again over the same card, while the photo
+  // is still being made: one capture, and nothing asked of the new camera.
+  await camera({ still: {} });
+  await show({ card: null });
+  await enter();
+  await says("No card found");
+  await show({ card: "A" });
+  await p.evaluate(() => ((window.slow.develop = 1800), (window.stills = 0)));
+  // Until the camera has it in view.
+  await p.locator(".liveOutline polygon").waitFor();
+  await shutter.click();
+  await back();
+  await enter();
+  await says("Finishing the last photo");
+  assert(await button("Save 9 for review").isDisabled());
+  await until(async () => (await tray()).length === 10, "the photo of the closed scanner");
+  await p.evaluate(() => (window.slow = {}));
+  await p.waitForTimeout(3000);
+  await has(10);
+  assert.equal((await tray())[9].use, "card");
+  assert.equal(await p.evaluate(() => window.stills), 0, "an ended session used the new camera");
+  await thumbs.nth(9).click();
+  await button("Remove").click();
+  await has(9);
+  ok("a reopened scanner waits for the last photo and does not take the same card again");
+
+  // Swapped for a smaller card while the frame that was judged is analysed.
+  await camera({ still: null });
+  await show({ card: null });
+  await p.waitForTimeout(1200);
+  await p.evaluate(() => {
+    window.slow.look = 400;
+    let seen = 0;
+    window.onJob = ({ type, image }) => {
+      if (type === "develop") return void (window.onJob = null);
+      // The third frame with the card in it: steady for long enough by then.
+      const at = 4 * ((image.height >> 1) * image.width + (image.width >> 1));
+      const bare = [58, 62, 72].every((v, c) => Math.abs(image.data[at + c] - v) < 12);
+      if (!bare && ++seen === 3) Object.assign(window.scene, { card: "B", tall: 0.42 });
+    };
+    window.jobs = [];
+    window.scene.card = "C";
+  });
+  await until(() => p.evaluate(() => window.scene.card === "B"), "the swap");
+  await p.waitForTimeout(1600);
+  // The judged frame did lead to a photo, which was then turned down.
+  assert(await p.evaluate(() => window.jobs.includes("develop")));
+  await p.evaluate(() => ((window.slow = {}), (window.onJob = null)));
+  await says("Move closer");
+  await p.waitForTimeout(1000);
+  await has(9);
+  ok("a card swapped in during a slow analysis is not stored for the one that was judged");
+
+  // Running off the bottom of the frame.
+  await show({ card: null, y: 0.5 });
+  await p.waitForTimeout(1200);
+  await show({ card: "C", y: 0.655, turn: 0, tall: 0.72 });
+  await says("Move the whole card into view");
+  await p.waitForTimeout(1500);
+  await has(9);
+  await show({ card: null, y: 0.5 });
+  ok("a card that runs off the frame is not taken, and the scanner says why");
+
+  // ---- A worker in trouble ----
+  await p.waitForTimeout(600);
+  await p.evaluate(() => (window.slow.look = "hang"));
+  await p.waitForTimeout(400);
+  await shutter.click();
+  await p.evaluate(() => (window.slow = {}));
+  await has(10);
+  await p.evaluate(() => ((window.failing.develop = 1), (window.jobs = [])));
+  await p.waitForTimeout(300);
+  await shutter.click();
+  await has(11);
+  assert.equal(await p.evaluate(() => window.jobs.filter((t) => t === "develop").length), 2);
+  ok("a photo by hand survives a frame that hangs, and is tried again if it fails");
+  // Stored before the still that may improve it has arrived.
+  await camera({ still: "never" });
+  await p.evaluate(() => (window.hide(true), window.hide(false)));
+  await line.waitFor();
+  await show({ card: "C" });
+  await until(async () => (await tray()).length === 12, "stored without waiting for the still", 3000);
+  await says("Hold steady for a sharper photo");
+  const early = (await tray())[11].id;
+  await p.reload();
+  await p.locator("nav").waitFor();
+  assert.equal((await tray())[11].id, early);
+  ok("a photo is stored before a sharper one is waited for");
+  // The database refuses the photo at first.
+  await enter();
+  await line.waitFor();
+  await p.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    window.mend = () => (IDBObjectStore.prototype.put = put);
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === "captures") throw new DOMException("simulated", "QuotaExceededError");
+      return put.apply(this, args);
+    };
+  });
+  await says("No card found");
+  await shutter.click();
+  await card.getByText("The last photo is not stored yet").waitFor();
+  await shoot("unkept");
+  await back();
+  await enter();
+  await card.getByText("The last photo is not stored yet").waitFor();
+  assert.equal((await tray()).length, 12);
+  await p.evaluate(() => window.mend());
+  await button("Store the photo").click();
+  await has(13);
+  await card.waitFor({ state: "detached" });
+  ok("a photo that could not be stored is kept, also over closing, and stored once");
+  for (let n = 13; n > 9; n--) {
+    await thumbs.nth(n - 1).click();
+    await button("Remove").click();
+    await has(n - 1);
+  }
+  await back();
+  await p.evaluate(() => ((window.dead = true), (window.workers = 0)));
+  await enter();
+  await says("Automatic scanning is not available");
+  assert.equal(await p.evaluate(() => window.workers), 4);
+  await shoot("manual");
+  await show({ card: "A" });
+  await shutter.click();
+  await has(10);
+  assert.equal((await tray())[9].use, "frame");
+  assert.equal(await p.evaluate(() => window.workers), 4);
+  await p.evaluate(() => window.stopVaultCamera());
+  assert.equal(await running(), 0);
+  await thumbs.nth(9).click();
+  await button("Remove").click();
+  await has(9);
+  await back();
+  await p.evaluate(() => (window.dead = false));
+  ok("without a worker the scanner says so, keeps the shutter and starts no more of them");
+
   // ---- Saving ----
+  // Closed while saving, then the tray is discarded and something new captured.
   await show({ card: null });
   await enter();
   await button("Save 9 for review").waitFor();
+  await until(async () => !(await button("Save 9 for review").isDisabled()), "ready to save");
+  const keepers = await p.evaluate(
+    () =>
+      new Promise((done) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const db = e.target.result;
+          db.transaction("captures").objectStore("captures").getAll().onsuccess = (g) => {
+            window.kept = g.target.result;
+            db.close();
+            done(g.target.result.length);
+          };
+        };
+      }),
+  );
+  assert(keepers > 9);
+  await p.evaluate(() => window.block());
+  await button("Save 9 for review").click();
+  await p.waitForTimeout(200);
+  await back();
+  await enter();
+  p.once("dialog", (d) => d.accept());
+  await until(async () => !(await button("Discard all").isDisabled()), "ready to discard");
+  await button("Discard all").click();
+  await until(async () => (await tray()).length === 0, "discarded");
+  await says("No card found");
+  await shutter.click();
+  await has(1);
+  const fresh = (await tray())[0].id;
+  await p.evaluate(() => window.pass());
+  await p.waitForTimeout(1500);
+  assert.equal((await items()).length, 0, "a save went on with another tray");
+  assert.deepEqual((await tray()).map((r) => r.id), [fresh]);
+  await back();
+  // The nine again, as they were.
+  await p.evaluate(
+    () =>
+      new Promise((done) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const db = e.target.result,
+            tx = db.transaction("captures", "readwrite"),
+            store = tx.objectStore("captures");
+          store.clear();
+          for (const row of window.kept) store.put(row);
+          tx.oncomplete = () => (db.close(), done());
+        };
+      }),
+  );
+  ok("a save is only ever for the captures it began with");
+  // A quarter turn, which is what gets saved.
+  await enter();
+  await thumbs.nth(0).click();
+  const flat = await photo("captures", "part/" + last[0].id + "/card");
+  const big = p.getByRole("img", { name: "Capture 1, straightened" });
+  await big.waitFor();
+  await button("Turn a quarter turn").click();
+  await until(() => big.evaluate((el) => el.naturalWidth > el.naturalHeight), "shown turned");
+  await shoot("turned");
+  for (let k = 0; k < 4; k++) await button("Turn a quarter turn").click();
+  await until(async () => (await tray())[0].turn.card === 1, "four more turns make a whole one");
+  await back();
+  await show({ card: null });
+  await enter();
+  await button("Save 9 for review").waitFor();
+  last = await tray();
   const chosen = [];
   for (const r of last) chosen.push(await photo("captures", "part/" + r.id + "/" + r.use));
   assert.equal((await items()).length, 0);
@@ -508,7 +795,9 @@ try {
   const saved = await items();
   assert.deepEqual(saved.map((i) => i.name), last.map((_, i) => "Card " + (i + 1)));
   assert(saved.every((i) => i.auth === "Needs review" && i.photoIds.length === 1));
-  for (const [k, i] of saved.entries()) assert.deepEqual(await photo("photos", i.photoIds[0]), chosen[k], "photo " + (k + 1));
+  const sideways = await photo("photos", saved[0].photoIds[0]);
+  assert.deepEqual([sideways.width, sideways.height], [flat.height, flat.width], "saved as it was turned");
+  for (const [k, i] of saved.entries()) if (k) assert.deepEqual(await photo("photos", i.photoIds[0]), chosen[k], "photo " + (k + 1));
   assert.deepEqual(await rows("captures"), []);
   assert.equal((await rows("thumbs")).length, 9);
   await p.getByText("Card 1", { exact: true }).waitFor();
@@ -601,6 +890,81 @@ try {
   }
   await back();
   assert.equal(await running(), 0);
+
+  // ---- Inside the app ----
+  // With the shell's message channel in place, it says when to go on.
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.evaluate(() => {
+    const { port1, port2 } = new MessageChannel();
+    window.heard = [];
+    port1.onmessage = (e) => window.heard.push(String(e.data));
+    window.postMessage("vault", "*", [port2]);
+  });
+  await p.waitForTimeout(100);
+  let count = await asked();
+  const resumeAll = () => p.evaluate(() => (window.resumeVaultCamera(), window.resumeVaultCamera()));
+  const quiet = async (what) => {
+    await p.waitForTimeout(300);
+    assert.equal(await asked(), count, what);
+  };
+  await resumeAll();
+  await quiet("started with no scanner open");
+  await show({ card: null });
+  await enter();
+  await line.waitFor();
+  await until(async () => (await running()) === 1, "running in the app");
+  count = await asked();
+  await resumeAll();
+  await quiet("started again while it was running");
+  assert.equal(await running(), 1);
+  // Paused with the page still visible, as in the list of recent apps.
+  await p.evaluate(() => window.stopVaultCamera());
+  await card.getByText("Camera paused").waitFor();
+  assert.equal(await running(), 0);
+  await p.evaluate(() => (window.hide(true), window.hide(false)));
+  await quiet("started because the page became visible");
+  await resumeAll();
+  await line.waitFor();
+  await until(async () => (await running()) === 1, "resumed by the shell");
+  assert.equal(await asked(), count + 1, "started more than once");
+  // Refused by the shell while it started by itself: not the owner's refusal.
+  await p.evaluate(() => window.stopVaultCamera());
+  await card.waitFor();
+  await camera({ fail: "NotAllowedError" });
+  await resumeAll();
+  await card.getByText("Tap to start it").waitFor();
+  count = await asked();
+  await resumeAll();
+  await quiet("asked again by itself after a refusal");
+  assert.equal(await p.evaluate(() => localStorage.getItem("liveCamera")), "ok");
+  // Stopped while an automatic start was under way.
+  await camera({ fail: "", hold: true });
+  await button("Start the camera").click();
+  await until(() => p.evaluate(() => !!window.camera.give), "a request on its way");
+  await p.evaluate(() => window.stopVaultCamera());
+  await camera({ hold: false });
+  await p.evaluate(() => window.camera.give());
+  await card.waitFor();
+  await until(async () => !(await running()), "the late stream stopped");
+  await resumeAll();
+  await until(async () => (await running()) === 1, "a start cut short goes on");
+  // The owner's own refusal stays one.
+  await p.evaluate(() => window.stopVaultCamera());
+  await back();
+  await camera({ fail: "NotAllowedError" });
+  await enter();
+  await card.getByText("Camera access is off for HoloVault").waitFor();
+  count = await asked();
+  await resumeAll();
+  await quiet("asked again after the owner refused");
+  await camera({ fail: "" });
+  await button("Try again").click();
+  await line.waitFor();
+  await shutter.click();
+  await until(() => p.evaluate(() => window.heard.includes("haptic")), "the shell's haptic");
+  await back();
+  assert.equal(await running(), 0);
+  ok("in the app the camera goes on when the shell says so, and only then");
   ok("the controls fit small and large screens and are large enough to tap");
   assert.deepEqual(outside, []);
   assert.deepEqual(errors, []);

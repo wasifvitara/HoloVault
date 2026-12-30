@@ -1,7 +1,6 @@
 // The live scanner's heavy work: looking for a card in a small frame, and
-// making the photos of a capture. Runs in live.worker.js, or on the page itself
-// where a worker cannot start.
-import { FRAME, findCard, lightOf, lookOf, refine, sizeOf, warp } from "./detect.js";
+// making the photos of a capture. Runs in live.worker.js.
+import { FRAME, findCard, inverted, lightOf, lookOf, refine, sizeOf, warp } from "./detect.js";
 import { STORED, measureImage } from "./quality.js";
 
 // Longest side a frame is worked on at. A card that fills half of it still has
@@ -41,11 +40,10 @@ async function photo(canvas) {
 // Corners travel as shares of the frame, so they fit a copy of any size.
 const share = (corners, { width, height }) =>
   corners.map(([x, y]) => [(x + 0.5) / width, (y + 0.5) / height]);
-export const place = (corners, { width, height }) =>
+const place = (corners, { width, height }) =>
   corners.map(([x, y]) => [x * width - 0.5, y * height - 0.5]);
 
 const work = {
-  hello: () => true,
   // was: where the last photographed card was.
   look({ image, was }) {
     const begin = performance.now(),
@@ -54,6 +52,7 @@ const work = {
       found: found && {
         corners: share(found.corners, image),
         fill: found.fill,
+        cut: found.cut,
         look: lookOf(image, found.corners),
       },
       light: lightOf(image),
@@ -62,8 +61,9 @@ const work = {
       ms: performance.now() - begin,
     };
   },
-  // img: an ImageBitmap of a video frame, or a photo file.
-  async develop({ img }) {
+  // img: an ImageBitmap of a video frame, or a photo file. like: the look of the
+  // card it should show, which decides which way up it goes.
+  async develop({ img, like }) {
     const own = img instanceof Blob ? await createImageBitmap(img) : null;
     try {
       const whole = drawn(own || img, WORK),
@@ -77,6 +77,8 @@ const work = {
         scene: lookOf(image),
       };
       if (!found) return out;
+      if (like && inverted(like, lookOf(image, found.corners)))
+        found.corners = [2, 3, 0, 1].map((k) => found.corners[k]);
       const full = pixels(whole),
         k = whole.width / image.width,
         corners = refine(full, place(share(found.corners, image), full), 1.5 * k);
@@ -93,6 +95,7 @@ const work = {
         ...out,
         card: await photo(canvas),
         corners: share(corners, full),
+        cut: found.cut,
         look: lookOf(image, found.corners),
         ms,
       };

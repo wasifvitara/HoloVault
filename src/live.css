@@ -35,7 +35,16 @@
   object-fit: contain;
 }
 .liveView video.off {
-  opacity: 0;
+  visibility: hidden;
+}
+.sheet .liveSpoken {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .liveOutline {
   pointer-events: none;
@@ -129,6 +138,12 @@
 }
 .liveCard button + button {
   margin-top: 10px;
+}
+.liveCard.solid {
+  background: #0b111af2;
+}
+.liveCard.solid > svg {
+  color: var(--amber);
 }
 .liveOne {
   position: absolute;

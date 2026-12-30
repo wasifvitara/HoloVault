@@ -1,15 +1,15 @@
 // The camera, for as long as the live scanner shows it and not a moment longer.
 // Loaded with the page, so that the Android shell always finds
-// window.stopVaultCamera. The stream is only ever held together with the <video>
+// window.stopVaultCamera and window.resumeVaultCamera. The stream is only ever held together with the <video>
 // it plays in: the shell's own fallback looks for tracks there.
 let stream = null,
   screen = null,
-  shooter = null,
   // Raised by every start and stop. A stream that arrives for an older turn is
   // stopped at once and never shown.
   turn = 0,
   waiting = null;
-const told = new Set();
+const told = new Set(),
+  back = new Set();
 
 export class CameraError extends Error {
   // reason   "stopped"   told to stop before it had started
@@ -38,7 +38,7 @@ function release() {
   turn++;
   const s = stream,
     el = screen;
-  stream = screen = shooter = null;
+  stream = screen = null;
   if (s) end(s);
   if (el) el.srcObject = null;
   waiting?.();
@@ -46,10 +46,11 @@ function release() {
 }
 // Safe at any time, any number of times. Whoever shows the camera is told.
 export function stopCamera() {
+  const allowed = !!stream;
   release();
   for (const fn of [...told])
     try {
-      fn("stopped");
+      fn("stopped", allowed);
     } catch (e) {
       console.error(e);
     }
@@ -61,10 +62,26 @@ window.stopVaultCamera = () => {
     console.error(e);
   }
 };
+// The shell calls this whenever the app is on screen, unlocked and resumed, also
+// after the owner was in a file picker. Only an open scanner listens, and it
+// goes on only if its camera was stopped from outside.
+window.resumeVaultCamera = () => {
+  for (const fn of [...back])
+    try {
+      fn();
+    } catch (e) {
+      console.error(e);
+    }
+};
+export function onResume(fn) {
+  back.add(fn);
+  return () => back.delete(fn);
+}
 document.addEventListener("visibilitychange", () => document.hidden && stopCamera());
 window.addEventListener("pagehide", stopCamera);
 
-// fn("stopped") when the camera was told to stop, fn("failed") when it ended by
+// fn("stopped", allowed) when the camera was told to stop: allowed if there was a
+// stream already, and not only a request for one; fn("failed") when it ended by
 // itself. Returns a function that stops listening.
 export function onCamera(fn) {
   told.add(fn);
@@ -72,8 +89,11 @@ export function onCamera(fn) {
 }
 
 const FIRST = 8000;
-// Plays the rear camera in `el`, a muted <video> in the document. Resolves once
-// there is a picture, or rejects with a CameraError and nothing running.
+// Plays the rear camera in `el`, a muted <video> in the document. Rejects with a
+// CameraError and nothing running, or resolves once there is a picture, with
+// this session:
+//   running()   whether it still is
+//   still()     see below. Only ever asks this session's own camera
 export async function startCamera(el) {
   release();
   const mine = turn;
@@ -119,14 +139,40 @@ export async function startCamera(el) {
     release();
     throw new CameraError("failed");
   }
-  prepare(track, s);
+  let shooter = null;
+  prepare(track).then((found) => (shooter = found));
+  const running = () => stream === s;
+  return {
+    running,
+    // Whether still() is worth asking for.
+    sharper: () => !!shooter && running(),
+    // Resolves with a photo file, or null if there is none within a moment.
+    // After one failure the video frame is used for the rest of the session.
+    async still(ms = 2500) {
+      const mine = shooter;
+      if (!mine || !running()) return null;
+      let timer;
+      try {
+        const file = await Promise.race([
+          mine.capture.takePhoto(mine.options),
+          new Promise((_, no) => (timer = setTimeout(() => no(Error("slow")), ms))),
+        ]);
+        return running() ? file : null;
+      } catch {
+        shooter = null;
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
 }
 
 // A full-resolution still where the browser offers one: most phone cameras give
 // far more pixels that way than in the video.
 const LARGEST = 4096;
-async function prepare(track, s) {
-  if (typeof ImageCapture !== "function") return;
+async function prepare(track) {
+  if (typeof ImageCapture !== "function") return null;
   try {
     const capture = new ImageCapture(track),
       can = await capture.getPhotoCapabilities().catch(() => ({})),
@@ -140,24 +186,8 @@ async function prepare(track, s) {
       options.imageWidth = Math.round(w * k);
       options.imageHeight = Math.round(h * k);
     }
-    if (stream === s) shooter = { capture, options };
-  } catch {}
-}
-// Resolves with a photo file, or null if there is none within a moment. After
-// one failure the video frame is used for as long as this stream runs.
-export async function takeStill(ms = 2500) {
-  const mine = shooter;
-  if (!mine) return null;
-  let timer;
-  try {
-    return await Promise.race([
-      mine.capture.takePhoto(mine.options),
-      new Promise((_, no) => (timer = setTimeout(() => no(Error("slow")), ms))),
-    ]);
+    return { capture, options };
   } catch {
-    if (shooter === mine) shooter = null;
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }

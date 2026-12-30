@@ -2,9 +2,10 @@
 // known. SHOW=1 also prints every frame that was missed or wrong.
 import assert from "node:assert/strict";
 import {
-  FRAME, findCard, refine, warp, sizeOf, lookOf, alike, areaOf, homography, project,
+  FRAME, findCard, refine, warp, sizeOf, lookOf, alike, inverted, areaOf, homography, project,
 } from "../src/detect.js";
-import { RULES, SAY, watcher } from "../src/live.js";
+import { RULES, SAY, improves, mismatch, watcher, whole } from "../src/live.js";
+import { bench } from "../src/bench.js";
 import { picture, noisy, blurred, smaller, glared, crushed } from "./cards.js";
 import {
   rng, plain, felt, wood, clutter, tiles, cardArt, place, lay, shaded, hand, sheet, bar, polygon,
@@ -18,9 +19,10 @@ const W = 240,
 // of a card that fills three quarters of it. refine() then closes most of that.
 const NEAR = 3;
 const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
-// Which way up a card is cannot be told from its outline: both are right.
-const errorOf = (found, real) =>
-  Math.min(...[0, 2].map((t) => Math.max(...real.map((p, k) => far(p, found[(k + t) % 4])))));
+// Corner by corner, so a card found upside down is wrong. Only one lying on its
+// side may be read either way up.
+const errorOf = (found, real, either = false) =>
+  Math.min(...(either ? [0, 2] : [0]).map((t) => Math.max(...real.map((p, k) => far(p, found[(k + t) % 4])))));
 
 const TONES = [[62, 66, 74], [180, 176, 168], [40, 44, 50], [90, 120, 160]];
 // Drawn once each, then copied.
@@ -62,7 +64,7 @@ function trial(ground, pose, kind, s, change = (p) => p) {
     found = findCard(p);
   times.push(performance.now() - start);
   if (!found) return "missed";
-  const e = errorOf(found.corners, real);
+  const e = errorOf(found.corners, real, pose === "on its side");
   if (process.env.SHOW && e > NEAR) console.log("     ", ground, pose, kind, s, e.toFixed(1));
   if (e <= NEAR) return "found";
   return areaOf(found.corners) < areaOf(real) && e < 0.075 * far(real[0], real[3]) ? "inner" : "wrong";
@@ -96,6 +98,7 @@ const line = (name, t) =>
   console.log(line("black-bordered cards", dark));
   assert(clear.found / clear.n > 0.96, "found on ordinary backgrounds: " + clear.found + "/" + clear.n);
   assert(clear.wrong / clear.n < 0.02, "wrong outlines: " + clear.wrong);
+  assert(dark.found / dark.n > 0.68 && dark.wrong / dark.n < 0.05, "black borders");
   assert(all.found / all.n > 0.88 && all.wrong / all.n < 0.03);
   ok("a card's corners are found within " + NEAR + " px of a " + W + " × " + H + " frame");
 }
@@ -235,6 +238,40 @@ const line = (name, t) =>
   ok("a straight card comes through untouched, never enlarged, at most the stored size");
 }
 {
+  // Artwork with an unmistakable top, turned past the point where the picture
+  // could be read the other way up.
+  let seen = 0;
+  const lost = [];
+  const card = cardArt("yellow", 8);
+  for (const ground of ["plain", "wood"])
+    for (const turn of [-120, -100, -93, -88, -84, -79, -78, -60, -45, 0, 30, 45, 60, 70, 77, 78, 79, 80, 84, 88, 93, 100, 120, 150, 180]) {
+      const real = place(W, H, { tall: 0.5, turn }),
+        p = camera(lay(GROUNDS[ground](2), card, real), 4),
+        f = findCard(p);
+      if (!f) {
+        lost.push(ground + " " + turn);
+        continue;
+      }
+      seen++;
+      const upside = Math.abs(turn) > 90;
+      const want = upside ? [2, 3, 0, 1].map((k) => real[k]) : real;
+      assert(errorOf(f.corners, want) <= NEAR + 1, ground + ", turned by " + turn + ": wrong way up");
+      // Read off the straightened picture itself: the text box is at the foot.
+      const flat = warp(p, f.corners, { width: 126, height: 176 });
+      const white = (y) => {
+        let sum = 0;
+        for (let x = 20; x < 106; x++) sum += Math.min(...flat.data.subarray(4 * (y * 126 + x), 4 * (y * 126 + x) + 3));
+        return sum / 86;
+      };
+      const foot = [150, 155, 159].map(white).reduce((a, b) => a + b),
+        head = [17, 21, 26].map(white).reduce((a, b) => a + b);
+      assert.equal(foot > head, !upside, ground + ", turned by " + turn + ": artwork the wrong way up");
+    }
+  assert(lost.length <= 3, "missed: " + lost);
+  console.log("    the top stays the top until a card is on its side: " + seen + " of 50 found, none flipped");
+  ok("a card keeps its top up to 88 degrees either way");
+}
+{
   // Telling whether it is still the same card, from frames taken separately.
   const look = (kind, seed, s, pose, change = (p) => p) => {
     const real = place(W, H, pose),
@@ -251,13 +288,26 @@ const line = (name, t) =>
     const c = look(kind, s, s + 60, { tall: 0.6, turn: 180 });
     const d = look(kind, s, s, { tall: 0.7 }, (p) => glared(p, 0.16, 0.5, 0.42));
     // The same frame and text box with other art: another card of the series.
-    const e = look(kind, s + 100, s, { tall: 0.7 });
+    const e = look(kind, s + 100, s, { tall: 0.7 }),
+      // Upside down, where the text boxes lie where the art was: one of them, both.
+      g = look(kind, s + 100, s, { tall: 0.7, turn: 180 });
     least = Math.min(least, alike(a, b), alike(a, c));
     half = Math.min(half, alike(a, d));
-    most = Math.max(most, alike(a, e));
+    most = Math.max(most, alike(a, e), alike(a, g), alike(c, g));
+    assert(inverted(a, c) && !inverted(a, b), "which way up");
+    // Neither a photo of another card nor a sharper one may take its place.
+    const shot = (look, height, issues = []) => ({ look, card: { height, issues } });
+    for (const other of [e, g])
+      for (const one of [a, c]) {
+        assert(!improves(shot(one, 700), shot(other, 1400)), "a still of another card replaced it");
+        const corners = place(1, 1, { tall: 0.7 });
+        assert(mismatch({ look: one, corners }, { ...shot(other, 700), corners }), "another card stored for it");
+      }
+    assert(improves(shot(a, 700), shot(b, 1400)) && improves(shot(a, 700), shot(c, 1400)));
+    assert(!improves(shot(a, 700), shot(b, 600)) && !improves(shot(a, 700), shot(b, 1400, ["blur"])));
   }
   console.log("    the same card again: at least " + least.toFixed(2) + ", with a reflection on it " +
-    half.toFixed(2) + "; another card of its series: at most " + most.toFixed(2));
+    half.toFixed(2) + "; another card of its series, either way up: at most " + most.toFixed(2));
   assert(least > RULES.returns && half > RULES.stays && most < RULES.stays);
   const blank = lookOf(plain(W, H));
   assert.equal(alike(blank, blank), 1);
@@ -270,10 +320,13 @@ const line = (name, t) =>
   const like = (seed) => {
     const r = rng(seed * 991);
     r();
-    return Array.from({ length: 576 }, () => 4 * r() - 2);
+    const one = Array.from({ length: 576 }, () => 4 * r() - 2);
+    return [...one, ...one];
   };
   const bare = like(77),
-    square = (x = 60, y = 60, h = 200) => [[x, y], [x + 0.716 * h, y], [x + 0.716 * h, y + h], [x, y + h]];
+    // As shares of a frame 300 each way, or as given.
+    square = (x = 60, y = 60, h = 200) =>
+      [[x, y], [x + 0.716 * h, y], [x + 0.716 * h, y + h], [x, y + h]].map((p) => p.map((v) => (h < 1 ? v : v / 300)));
   const run = () => {
     const w = watcher();
     let time = 1000;
@@ -353,6 +406,53 @@ const line = (name, t) =>
     ok("a photo that is not good enough is tried again, not too often, and then kept once");
   }
   {
+    const { see, shots } = run();
+    see(1500, A);
+    assert.equal(shots.length, 1);
+    // A reflection passes over the card, which does not move. What is seen then is
+    // tried and turned down, and the card is clear again.
+    const glared = { look: like(9), there: like(9) };
+    for (const ms of [600, 750, 2500]) {
+      see(ms, glared, { issue: "glare" });
+      assert.equal(see(3000, A), "taken");
+    }
+    assert.equal(shots.filter(Array.isArray).length, 1, "taken again after a reflection");
+    see(1800, B);
+    assert.equal(shots.filter(Array.isArray).length, 2);
+    ok("a reflection passing over the card does not make it a new one");
+  }
+  {
+    const { w, see, shots } = run();
+    const one = (time) => w.step({ time, light: 200, scene: like(500), there: bare, found: { ...A, corners: square(), fill: 0.4 } });
+    // Seen once, then nobody looks for a while, then seen again.
+    assert.equal(one(50000).shoot, false);
+    assert.equal(one(50000 + RULES.gap + 1).shoot, false, "a gap counted as holding still");
+    w.pause();
+    assert.equal(one(51300).shoot, false);
+    assert.equal(one(51950).shoot, false, "two glimpses are not a card held still");
+    assert.equal(one(52050).shoot, true);
+    // The last card is remembered over any gap.
+    w.taken({ look: A.look, corners: square() });
+    w.pause();
+    for (let t = 90000; t < 95000; t += 125) assert.equal(one(t).shoot, false, "forgotten over a pause");
+    see(100);
+    assert.equal(shots.length, 0);
+    ok("time when nobody was looking does not count, and the last card is not forgotten");
+  }
+  {
+    const corners = square(0.2, 0.2, 0.6).map(([x, y]) => [x * 1.2, y]),
+      judged = { look: A.look, corners };
+    const shot = (more) => ({ look: A.look, corners, card: { issues: [] }, ...more });
+    assert.equal(mismatch(judged, shot()), null);
+    assert.equal(mismatch(judged, shot({ look: B.look })), "hold", "another card than was judged");
+    assert.equal(mismatch(judged, shot({ corners: corners.map(([x, y]) => [x + 0.2, y]) })), "hold");
+    assert.equal(mismatch(judged, shot({ card: null })), "hold");
+    assert.equal(mismatch(judged, shot({ card: { issues: ["blur"] } })), "blur");
+    const small = square(0.3, 0.3, 0.3);
+    assert.equal(mismatch({ look: A.look, corners: small }, shot({ corners: small })), "far");
+    ok("a photo taken by itself must show the card that was judged, large enough");
+  }
+  {
     const { w, see, shots } = run();
     // Taken by hand without an outline; then the outline appears after all.
     w.taken({ scene: like(500) });
@@ -366,6 +466,141 @@ const line = (name, t) =>
     see(1500, { ...A, scene: like(600) });
     assert.equal(shots.length, 2);
     ok("a photo taken by hand is not repeated by itself");
+  }
+}
+{
+  // A card running off the frame, by up to a quarter of its height on any side.
+  let taken = 0,
+    outlined = 0,
+    n = 0;
+  const kept = { n: 0, whole: 0 };
+  const show = (pose, s) => {
+    const p = camera(lay(GROUNDS[["plain", "wood", "felt"][s % 3]](s), cardArt(KINDS[s % 5], s), place(W, H, pose)), s),
+      f = findCard(p);
+    return f && { ...f, corners: f.corners.map(([x, y]) => [(x + 0.5) / W, (y + 0.5) / H]) };
+  };
+  for (let s = 0; s < 96; s++) {
+    const way = s % 4,
+      tall = 0.7,
+      wide = tall * (63 / 88) * (H / W),
+      // How much of the card is outside, as a share of its height or width.
+      off = 0.01 + (0.24 * ((s * 7) % 24)) / 24;
+    const pose = { tall, turn: 0, x: 0.5, y: 0.5 },
+      side = way < 2 ? "y" : "x",
+      size = way < 2 ? tall : wide,
+      sign = way % 2 ? -1 : 1;
+    pose[side] = 0.5 + sign * (0.5 - size / 2 + off * size);
+    n++;
+    const f = show(pose, s);
+    if (f) outlined++;
+    if (f && f.fill >= RULES.fill && whole(f)) {
+      taken++;
+      if (process.env.SHOW) console.log("      off the frame", s, KINDS[s % 5], ["bottom", "top", "right", "left"][way], off.toFixed(3));
+    }
+    // The same card wholly in view, close to that edge.
+    pose[side] = 0.5 + sign * (0.5 - size / 2 - 0.03);
+    const g = show(pose, s);
+    if (!g) continue;
+    kept.n++;
+    if (whole(g)) kept.whole++;
+  }
+  console.log("    cards partly outside the frame: " + outlined + "/" + n + " outlined, " + taken +
+    " of them passed as whole; wholly inside, near its edge: " + kept.whole + "/" + kept.n + " passed");
+  assert(taken <= 3, "a cut-off card passed as whole " + taken + " times");
+  assert(kept.whole / kept.n > 0.9, "a card near the edge is turned away");
+  const w = watcher();
+  let said;
+  const corners = [[0.2, 0.4], [0.8, 0.4], [0.8, 0.995], [0.2, 0.995]];
+  for (let time = 1000; time < 4000; time += 125) {
+    const out = w.step({ time, light: 200, scene: null, there: null, found: { corners, fill: 0.36, cut: false, look: lookOf(plain(W, H)) } });
+    assert.equal(out.shoot, false);
+    said = out.say;
+  }
+  assert.equal(said, "edge");
+  ok("a card running off the frame is not taken by itself");
+}
+{
+  // The worker's jobs, with a worker that does as it is told.
+  const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const lab = (behave, options) => {
+    const made = [];
+    let gone = 0,
+      most = 0;
+    const b = bench(
+      () => {
+        const n = made.length;
+        const w = {
+          open: 0,
+          dead: false,
+          terminate: () => (w.dead = true),
+          postMessage(m) {
+            if (m.bad) throw new DOMException("cannot be copied", "DataCloneError");
+            assert(!w.dead, "a job for a worker that was stopped");
+            most = Math.max(most, ++w.open);
+            const answer = behave(m, n);
+            if (answer === "never") return;
+            setTimeout(() => {
+              if (w.dead) return;
+              w.open--;
+              if (answer === "dies") w.onerror?.({});
+              else w.onmessage?.({ data: { id: m.id, result: answer } });
+            }, m.ms || 1);
+          },
+        };
+        made.push(w);
+        return w;
+      },
+      { patience: { look: 60, develop: 80 }, onGone: () => gone++, ...options },
+    );
+    return { b, made, gone: () => gone, most: () => most };
+  };
+  {
+    const { b, made, most } = lab((m) => m.name);
+    const first = b.look({ name: "frame", ms: 30 }),
+      photo = b.develop({ name: "photo" });
+    assert.equal(await b.look({ name: "late" }), null, "a frame queued behind a photo");
+    assert.equal(await first, "frame");
+    assert.equal(await photo, "photo");
+    assert.equal(most(), 1, "two jobs at once");
+    // A frame that hangs takes only itself along.
+    const hung = lab((m, n) => (n === 0 ? "never" : m.name));
+    const frame = hung.b.look({ name: "frame" }),
+      kept = hung.b.develop({ name: "photo" });
+    await assert.rejects(frame);
+    assert.equal(await kept, "photo");
+    assert.equal(hung.made.length, 2);
+    assert.equal(hung.made[0].dead, true);
+    assert.equal(made.length, 1);
+    ok("one job at a time, a photo before frames, and a frame that hangs does not lose it");
+  }
+  {
+    const { b, made, gone } = lab(() => "dies");
+    for (let k = 0; k < 6; k++) await assert.rejects(b.develop({ name: "photo" }));
+    assert.equal(made.length, 4, "workers started: " + made.length);
+    assert.equal(gone(), 1);
+    assert.equal(b.gone, true);
+    assert.equal(await b.look({}), null);
+    let starts = 0;
+    const none = bench(() => {
+      starts++;
+      throw Error("no workers here");
+    }, {});
+    await assert.rejects(none.develop({}));
+    assert.equal(starts, 4);
+    ok("a worker that keeps failing is replaced three times and then given up");
+  }
+  {
+    const { b, made } = lab((m) => m.name);
+    const bad = b.develop({ bad: true }),
+      good = b.develop({ name: "photo" });
+    await assert.rejects(bad, { name: "DataCloneError" });
+    assert.equal(await good, "photo");
+    await wait(120);
+    assert.equal(made.length, 1, "the worker was blamed for a job it never got");
+    assert.equal(b.busy, false);
+    b.close();
+    assert.equal(made[0].dead, true);
+    ok("a job that cannot be sent leaves nothing behind");
   }
 }
 {
