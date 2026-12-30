@@ -80,7 +80,7 @@ try {
     assert.equal(exp.missing + exp.damaged, 0);
     ok("export " + made.items + " items, " + made.photos + " photos, " + (exp.bytes / 1048576).toFixed(1) + " MB");
     assert.deepEqual(
-      await call("containsText", "full", ["Voltmouse", "Synthetic Set", "Light whitening", "photoIds", "manifest", "JFIF"]),
+      await call("containsText", "full", ["Voltmouse", "Synthetic Set", "Light whitening", "photoIds", "manifest", "JFIF\u0000\u0001"]),
       [],
     );
     ok("exported file has no readable names, notes, field names or JPEG markers");

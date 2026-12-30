@@ -77,7 +77,44 @@ const syncing = async () => (await db.syncstate.get("config"))?.enabled === true
 export const mark = (kind, key, op) =>
   db.outbox.put({ kind, key, op, stamp: uid() });
 
-async function put(row, rows, thumb, sync) {
+// Every stored item has a local revision `v`, raised by each write the owner
+// would notice. No `v` means 0: a new item, or one from 0.2 or a restore. It
+// is bookkeeping for this device only and never leaves it.
+export const revision = (row) => (Number.isInteger(row?.v) ? row.v : 0);
+
+// Thrown inside the transaction, so a refused write changes nothing.
+// reason   "changed" | "deleted" | "exists"
+export class StaleItemError extends Error {
+  constructor(reason, id) {
+    super("Item not written: " + reason);
+    this.name = "StaleItemError";
+    this.reason = reason;
+    this.id = id;
+  }
+}
+
+async function put({ row, rows = null, thumb, from, upkeep = false }, sync) {
+  const cur = await db.items.get(row.id);
+  if (from === "new") {
+    if (cur) throw new StaleItemError("exists", row.id);
+  } else if (from !== undefined || upkeep) {
+    if (!cur) throw new StaleItemError("deleted", row.id);
+    if (from !== undefined && revision(cur) !== from)
+      throw new StaleItemError("changed", row.id);
+  }
+  const { v, ...next } = row;
+  if (!upkeep) {
+    if (rows) {
+      delete next.photos;
+      next.photoIds = rows.map((r) => r.id);
+    } else if (cur)
+      // Fields only: photos stay as stored now, not as the caller last saw them.
+      for (const k of ["photos", "photoIds"])
+        if (k in cur) next[k] = cur[k];
+        else delete next[k];
+  }
+  const rev = cur ? revision(cur) + (upkeep ? 0 : 1) : 0;
+  if (rev) next.v = rev;
   if (rows) {
     const before = await db.photos.where("item").equals(row.id).primaryKeys();
     const keep = new Set(rows.map((r) => r.id)),
@@ -93,22 +130,24 @@ async function put(row, rows, thumb, sync) {
   }
   if (thumb === null) await db.thumbs.delete(row.id);
   else if (thumb) await db.thumbs.put({ id: row.id, ...thumb });
-  await db.items.put(row);
+  await db.items.put(next);
   if (sync) await mark("item", row.id, "put");
 }
 
-// row    the item, in the current layout (photoIds, no inline photos)
+// row    the item's fields
 // rows   the item's complete ordered photo rows, or null to leave photos alone
 // thumb  { photo, blob } to set, null to remove, undefined to leave
-export const writeItem = (row, rows = null, thumb) =>
-  db.transaction("rw", VAULT(), async () =>
-    put(row, rows, thumb, await syncing()),
-  );
+// from   the revision the caller started from, or "new" for an item that must
+//        not exist yet; a mismatch throws StaleItemError. Left out: no check.
+// upkeep true for housekeeping the owner does not see: `v` stays, and the row's
+//        own photo layout is written exactly as given
+export const writeItem = (row, rows = null, thumb, { from, upkeep } = {}) =>
+  writeItems([{ row, rows, thumb, from, upkeep }]);
 
 export const writeItems = (list) =>
   db.transaction("rw", VAULT(), async () => {
     const sync = await syncing();
-    for (const { row, rows, thumb } of list) await put(row, rows, thumb, sync);
+    for (const entry of list) await put(entry, sync);
   });
 
 export const removeItem = (id) =>
@@ -125,6 +164,10 @@ export const removeItem = (id) =>
   });
 
 // ---- Public catalogue and prices ----------------------------------------
+// encodeURIComponent throws on half of a surrogate pair, which a cut-off emoji
+// in a name can leave behind.
+export const urlText = (s) =>
+  encodeURIComponent(String(s ?? "").replace(/\p{Surrogate}/gu, "\uFFFD"));
 export async function json(url) {
   const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
   if (!res.ok) throw Error("No results available");
@@ -140,8 +183,8 @@ export async function search(q) {
   const a = await json(
     api +
       "?name=" +
-      encodeURIComponent(name) +
-      (num ? "&localId=" + encodeURIComponent(num) : ""),
+      urlText(name) +
+      (num ? "&localId=" + urlText(num) : ""),
   );
   return a.slice(-80).reverse();
 }

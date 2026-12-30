@@ -3,7 +3,7 @@
   "version": "0.3.0",
   "description": "",
   "scripts": {
-    "test": "node test/codec.mjs && node test/backup.mjs && node test.mjs",
+    "test": "node test/codec.mjs && node test/synccrypto.mjs && node test/backup.mjs && node test/storage.mjs && node test.mjs",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
@@ -11,8 +11,10 @@
     "apk": "bash android/build.sh",
     "test:codec": "node test/codec.mjs",
     "test:backup": "node test/backup.mjs",
+    "test:storage": "node test/storage.mjs",
     "test:ui": "node test.mjs",
-    "test:scale": "node test/scale.mjs"
+    "test:scale": "node test/scale.mjs",
+    "test:synccrypto": "node test/synccrypto.mjs"
   },
   "keywords": [],
   "type": "module",

@@ -47,10 +47,13 @@ import {
   readPhoto,
   hasPhoto,
   removeItem,
+  revision,
+  urlText,
 } from "./data";
 import {
   crops,
   saveItem,
+  saveCopy,
   addItems,
   photosOf,
   thumbUrls,
@@ -77,6 +80,10 @@ const blank = (c) => ({
   notes: "",
   created: Date.now(),
 });
+const updated = (c, fallback) =>
+  typeof cm(c)?.updated === "string" && cm(c).updated
+    ? cm(c).updated.slice(0, 10)
+    : fallback;
 const today = () => new Date().toISOString().slice(0, 10);
 function Tabs({ options, current, on }) {
   return (
@@ -168,10 +175,18 @@ function App() {
     }, 155);
     return () => clearTimeout(timer);
   }, [closing]);
+  // The open item editor reports unsaved edits here. Close, Escape and Android
+  // back all go through leave(); saving and deleting close the sheet directly.
+  const unsaved = React.useRef(false);
+  const leave = () => {
+    if (closing || (unsaved.current && !confirm("Discard unsaved changes?")))
+      return;
+    show(null);
+  };
   useEffect(() => {
     window.closeVaultSheet = () => {
       if (modal) {
-        show(null);
+        leave();
         return true;
       }
       if (page !== "Home") {
@@ -180,7 +195,7 @@ function App() {
       }
       return false;
     };
-  }, [modal, page]);
+  }, [modal, page, closing]);
   const data = useLiveQuery(async () =>
     Promise.all([
       db.items.orderBy("id").toArray(),
@@ -311,14 +326,14 @@ function App() {
     if (!modal) return;
     document.body.style.overflow = "hidden";
     const close = (e) => {
-      if (e.key === "Escape") show(null);
+      if (e.key === "Escape") leave();
     };
     window.addEventListener("keydown", close);
     return () => {
       document.body.style.overflow = "";
       window.removeEventListener("keydown", close);
     };
-  }, [!!modal]);
+  }, [!!modal, closing]);
   const movers = cards
     .filter((c) => change(c) != null)
     .sort((a, b) => change(b) - change(a));
@@ -536,7 +551,8 @@ function App() {
               <small>Cardmarket · 7-day vs 30-day average</small>
               <div className="panel quotes">{list(movers.slice(0, 5))}</div>
               <p>
-                Guide prices via TCGdex · {cm(movers[0])?.updated.slice(0, 10)}
+                Guide prices via TCGdex ·{" "}
+                {updated(movers[0], "Date unavailable")}
                 <br />
                 Converted from EUR. Australian sold prices may differ.
               </p>
@@ -716,7 +732,7 @@ function App() {
           <Sheet
             key={modal.type + (modal.i?.id || "")}
             kind={modal.type}
-            close={() => show(null)}
+            close={leave}
             title={
               {
                 settings: "Settings",
@@ -741,6 +757,7 @@ function App() {
                   money,
                   catalog,
                   fx,
+                  unsaved,
                 }}
               />
             )}
@@ -776,7 +793,7 @@ function Ebay({ name }) {
           key={s}
           href={
             "https://www.ebay.com.au/sch/i.html?_nkw=" +
-            encodeURIComponent(name) +
+            urlText(name) +
             (i ? "&LH_Sold=1&LH_Complete=1" : "&LH_BIN=1")
           }
         >
@@ -803,7 +820,8 @@ function Detail({ c, watch, edit, fx, money, say }) {
         <b>{money(price(c, fx))}</b>
       </div>
       <p>
-        Cardmarket via TCGdex · {cm(c)?.updated?.slice(0, 10) || "Unpriced"}{" "}
+        Cardmarket via TCGdex ·{" "}
+        {updated(c, price(c, fx) ? "Date unavailable" : "Unpriced")}{" "}
         {fresh(c, fx) ? "" : "· Check freshness"}
         <br />
         European guide across conditions. Confirm finish and condition before
@@ -977,7 +995,30 @@ function Scan({ edit, go, choose, say }) {
     </>
   );
 }
-function Item({ initial, captured, items, say, show, money, catalog, fx }) {
+// Fields that differ from the version the editor opened with. An empty field and
+// a missing one are the same to the owner; photos are compared separately.
+const LAYOUT = ["photos", "photoIds", "v"];
+const plain = (v) => JSON.stringify(v == null || v === false ? "" : v);
+const edited = (a, b) =>
+  [...new Set([...Object.keys(a), ...Object.keys(b)])].some(
+    (k) => !LAYOUT.includes(k) && plain(a[k]) !== plain(b[k]),
+  );
+const CLASH = {
+  changed: "This item changed while you were editing",
+  deleted: "This item was deleted while you were editing",
+  exists: "This item is already saved",
+};
+function Item({
+  initial,
+  captured,
+  items,
+  say,
+  show,
+  money,
+  catalog,
+  fx,
+  unsaved,
+}) {
   const [i, set] = state(initial),
     [amount, amt] = state(""),
     [date, day] = state(today()),
@@ -993,11 +1034,28 @@ function Item({ initial, captured, items, say, show, money, catalog, fx }) {
     return { ...p, url };
   };
   const [pics, setPics] = state(() => (captured ? captured.map(view) : null));
+  // Photo ids as stored. A fresh capture is stored nowhere yet, so it counts as
+  // unsaved from the start.
+  const [stored, setStored] = state("");
+  const dirty =
+    edited(initial, i) ||
+    amount !== "" ||
+    (!!pics && pics.map((p) => p.id).join() !== stored);
+  React.useLayoutEffect(() => {
+    unsaved.current = dirty;
+    return () => {
+      unsaved.current = false;
+    };
+  }, [dirty]);
   useEffect(() => {
     let live = true;
     if (!captured)
       photosOf(initial).then(
-        (list) => live && setPics(list.map(view)),
+        (list) => {
+          if (!live) return;
+          setStored(list.map((p) => p.id).join());
+          setPics(list.map(view));
+        },
         () => live && say("Photos could not be loaded"),
       );
     return () => {
@@ -1007,6 +1065,15 @@ function Item({ initial, captured, items, say, show, money, catalog, fx }) {
   }, []);
   const [matches, setMatches] = state([]);
   const saved = items.some((x) => x.id === i.id);
+  // Fixed at opening: an item deleted meanwhile must not turn into a new one.
+  const [existing] = state(saved);
+  const [clash, setClash] = state(null);
+  const writing = React.useRef(false);
+  // The refusal appears where Save was: bring both choices into view.
+  const choices = React.useRef(null);
+  useEffect(() => {
+    if (clash) choices.current?.scrollIntoView({ block: "nearest" });
+  }, [clash]);
   const linked = catalog.get(i.ref);
   const input = (label, key, num = false) => (
     <label>
@@ -1055,25 +1122,41 @@ function Item({ initial, captured, items, say, show, money, catalog, fx }) {
       return;
     if (i.manual < 0 || i.cost < 0) return say("Enter positive amounts");
     if (
-      !saved &&
+      !existing &&
       items.some((x) => x.name.toLowerCase() === i.name.toLowerCase()) &&
       !confirm("Already in your vault. Add another copy?")
     )
       return;
     if (
       i.sales.length &&
-      saved &&
+      existing &&
       initial.sales.length &&
       ["condition", "detail", "name"].some((k) => initial[k] !== i[k]) &&
       !confirm("Details changed. Are these sales still comparable?")
     )
       return;
+    await store(
+      () => saveItem(i, pics, { from: existing ? revision(initial) : "new" }),
+      "Saved to vault",
+    );
+  }
+  // Closes the sheet once written. `writing` stays set then, so a second tap
+  // while the sheet slides away cannot save twice.
+  async function store(write, done) {
+    if (writing.current) return;
+    writing.current = true;
     try {
-      await saveItem(i, pics);
+      await write();
+      unsaved.current = false;
       show(null);
-      say("Saved to vault");
-    } catch {
-      say("Save failed. Check device space.");
+      say(done);
+    } catch (e) {
+      writing.current = false;
+      if (e?.name === "StaleItemError") {
+        // An earlier "Saved" message must not sit on top of a refusal.
+        say("");
+        setClash(e.reason);
+      } else say("Save failed. Check device space.");
     }
   }
   const shots = pics || [];
@@ -1298,9 +1381,38 @@ function Item({ initial, captured, items, say, show, money, catalog, fx }) {
           </button>
         </div>
       )}
-      <button className="primary wide" onClick={save}>
-        Save item
-      </button>
+      {clash ? (
+        <>
+          <div className="panel row" role="alert">
+            <span className="grow">
+              <b>{CLASH[clash]}</b>
+              <small>Your edits are not saved yet.</small>
+            </span>
+          </div>
+          <button
+            className="primary wide"
+            onClick={() => {
+              if (!i.name.trim()) return say("Enter a name first");
+              if (i.manual < 0 || i.cost < 0)
+                return say("Enter positive amounts");
+              store(() => saveCopy(i, pics), "Saved as a copy to review");
+            }}
+          >
+            Save mine as a copy
+          </button>
+          <button
+            className="wide"
+            ref={choices}
+            onClick={() => show(null)}
+          >
+            Discard my edits
+          </button>
+        </>
+      ) : (
+        <button className="primary wide" onClick={save}>
+          Save item
+        </button>
+      )}
     </>
   );
 }

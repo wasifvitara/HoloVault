@@ -350,7 +350,14 @@ try {
   await toast.filter({ hasText: "Restored" }).waitFor();
   await total("61.25");
   await p.locator(".sheet").waitFor({ state: "detached" });
-  assert.deepEqual(await stored(), exported);
+  // The local revision `v` stays on the device, so a restored item has none.
+  const back = await stored();
+  assert(exported.items.some((i) => i.v > 0));
+  assert(!back.items.some((i) => "v" in i));
+  assert.deepEqual(back, {
+    ...exported,
+    items: exported.items.map(({ v, ...i }) => i),
+  });
   await click("Collection");
   await heading(exportedOwned);
   await p.locator(".grid").getByRole("button", { name: PROBE }).waitFor();
@@ -390,6 +397,196 @@ try {
     );
   assert.equal(downloads, 1);
   console.log("backup UI tests passed");
+
+  // ---- Editor: unsaved edits, stale saves and awkward data ----
+  // Writes one row behind the page's back, as another writer would.
+  const plant = (table, row) =>
+    p.evaluate(
+      async ([table, row]) => {
+        const done = (req) =>
+          new Promise((ok, no) => {
+            req.onsuccess = () => ok(req.result);
+            req.onerror = () => no(req.error);
+          });
+        const db = await done(indexedDB.open("HoloVault"));
+        const store = db.transaction(table, "readwrite").objectStore(table);
+        const cur = (await done(store.get(row.id))) || {};
+        // Half an emoji cannot travel through the test driver, so it is made here.
+        if (row.name) row.name = row.name.replace("<half>", String.fromCharCode(0xd83d));
+        await done(store.put({ ...cur, ...row }));
+        db.close();
+      },
+      [table, row],
+    );
+  const named = async (name) =>
+    (await stored()).items.filter((i) => i.name === name);
+  // Runs an action and returns the questions asked, answering each the same way.
+  const asked = async (answer, action) => {
+    const seen = [];
+    const on = (d) => {
+      seen.push(d.message());
+      return answer ? d.accept() : d.dismiss();
+    };
+    p.on("dialog", on);
+    const result = await action();
+    p.off("dialog", on);
+    return { seen, result };
+  };
+  const ASK = ["Discard unsaved changes?"];
+  const gone = () => p.locator(".sheet").waitFor({ state: "detached" });
+  const openItem = async (name) => {
+    await p.locator(".grid").getByRole("button", { name }).first().click();
+    await field("Name").waitFor();
+  };
+  const androidBack = () => p.evaluate(() => window.closeVaultSheet());
+
+  await plant("cards", {
+    id: "test-undated",
+    localId: "1",
+    name: "Undated mover",
+    set: "Test",
+    pricing: { cardmarket: { avg7: 900, avg30: 1 } },
+  });
+  const plainItem = {
+    category: "Other",
+    ref: "",
+    detail: "",
+    auth: "Accepted",
+    condition: "Unknown",
+    sales: [],
+    notes: "",
+    manual: 20,
+    photoIds: [],
+  };
+  await plant("items", {
+    ...plainItem,
+    id: "half",
+    name: "Half <half> emoji",
+    created: Date.now() + 1000,
+  });
+  await p.reload();
+  await p.locator(".quotes").getByText("Undated mover").waitFor();
+  await p.getByText("Date unavailable").waitFor();
+
+  await click("Collection");
+  await openItem(/^Half/);
+  await field("Wear, tests, missing parts or concerns").fill("still opens");
+  await click("Save item");
+  await gone();
+  const half = (await stored()).items.find((i) => i.id === "half");
+  assert.deepEqual([half.notes, half.v], ["still opens", 1]);
+
+  // An untouched item closes without a question, by every route.
+  for (const route of [
+    () => field("Close").click(),
+    () => p.keyboard.press("Escape"),
+    androidBack,
+  ]) {
+    await openItem(/^Half/);
+    const { seen } = await asked(true, async () => {
+      await route();
+      await gone();
+    });
+    assert.deepEqual(seen, []);
+  }
+  // With edits, each route asks; refusing keeps the sheet and the edits.
+  const notes = field("Wear, tests, missing parts or concerns");
+  for (const route of [
+    () => field("Close").click(),
+    () => p.keyboard.press("Escape"),
+    androidBack,
+  ]) {
+    await openItem(/^Half/);
+    await notes.fill("unsaved");
+    const kept = await asked(false, route);
+    assert.deepEqual(kept.seen, ASK);
+    if (route === androidBack) assert.equal(kept.result, true);
+    assert.equal(await p.locator(".shade.closing").count(), 0);
+    assert.equal(await notes.inputValue(), "unsaved");
+    const left = await asked(true, async () => {
+      const handled = await route();
+      await gone();
+      return handled;
+    });
+    assert.deepEqual(left.seen, ASK);
+    if (route === androidBack) assert.equal(left.result, true);
+  }
+  // Typing something and putting it back is not a change; a photo is.
+  await openItem(/^Half/);
+  await notes.fill("x");
+  await notes.fill("still opens");
+  await field("Paid (AUD)").fill("5");
+  await field("Paid (AUD)").fill("");
+  assert.deepEqual((await asked(false, closeSheet)).seen, []);
+  await openItem(/^Half/);
+  await p
+    .locator(".sheet input[type=file]")
+    .setInputFiles("public/cards/sv03.5-173.webp");
+  await p.locator(".sheet .strip img").waitFor();
+  assert.deepEqual((await asked(false, androidBack)).seen, ASK);
+  const saving = await asked(true, async () => {
+    await click("Save item");
+    await gone();
+  });
+  assert.deepEqual(saving.seen, []);
+
+  // The stored item changes while its editor is open.
+  await openItem(/^Half/);
+  await field("Name").fill("Mine");
+  await plant("items", { id: "half", name: "Theirs", v: 9 });
+  await click("Save item");
+  await alertBox.filter({ hasText: "changed while you were editing" }).waitFor();
+  await toast.waitFor({ state: "detached" });
+  // Both choices are on screen without scrolling.
+  for (const name of ["Save mine as a copy", "Discard my edits"]) {
+    const box = await button(name).boundingBox();
+    assert(box.y > 0 && box.y + box.height <= 844, name + " is off screen");
+  }
+  await capture("clash");
+  assert.equal(await field("Name").inputValue(), "Mine");
+  assert.equal((await named("Theirs")).length, 1);
+  assert.equal((await named("Mine")).length, 0);
+  await button("Save mine as a copy").click();
+  await gone();
+  const [copy] = await named("Mine (copy)");
+  const [theirs] = await named("Theirs");
+  assert.equal(copy.auth, "Needs review");
+  assert.notEqual(copy.id, theirs.id);
+  assert.deepEqual([theirs.v, theirs.auth], [9, "Accepted"]);
+  const shotOf = async (i) =>
+    (await stored()).photos
+      .filter((r) => r[1] === i.id)
+      .map((r) => [r[0], r[3]]);
+  const [mineShot, theirShot] = [await shotOf(copy), await shotOf(theirs)];
+  assert.equal(mineShot.length, 1);
+  assert.equal(mineShot[0][1], theirShot[0][1]);
+  assert.notEqual(mineShot[0][0], theirShot[0][0]);
+  await click("Review");
+  await p.locator(".grid").getByRole("button", { name: "Mine (copy)" }).waitFor();
+  await p.locator(".tabs").getByText("All", { exact: true }).click();
+
+  // Deleted while open, and the edits dropped.
+  await openItem("Theirs");
+  await notes.fill("too late");
+  await p.evaluate(
+    () =>
+      new Promise((ok) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const tx = e.target.result.transaction("items", "readwrite");
+          tx.objectStore("items").delete("half");
+          tx.oncomplete = () => (e.target.result.close(), ok());
+        };
+      }),
+  );
+  await click("Save item");
+  await alertBox.filter({ hasText: "deleted while you were editing" }).waitFor();
+  const dropped = await asked(true, async () => {
+    await button("Discard my edits").click();
+    await gone();
+  });
+  assert.deepEqual(dropped.seen, []);
+  assert.equal((await stored()).items.filter((i) => i.id === "half").length, 0);
+  console.log("editor tests passed");
   await click("Home");
   await p.setViewportSize({ width: 360, height: 780 });
   await p.getByLabel("Settings").click();

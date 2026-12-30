@@ -1,6 +1,6 @@
 // Photo handling: capture crops, thumbnails, and the move of 0.2 inline photos
 // into the photos table. Browser only (canvas).
-import { db, uid, writeItem, writeItems } from "./data";
+import { db, uid, revision, writeItem, writeItems } from "./data";
 import { sha256hex } from "./hvb.js";
 
 const encode = (canvas, quality) =>
@@ -80,9 +80,10 @@ export const photoRow = async (item, id, blob) => ({
 });
 
 // An item's photos in order, whichever layout it is stored in. A stored photo
-// carries its row; an inline 0.2 photo becomes a new unsaved Blob.
+// carries its row; an inline 0.2 photo becomes a new unsaved Blob. While inline
+// originals exist they are the truth, even if photoIds is already set.
 export async function photosOf(item) {
-  if (item.photoIds) {
+  if (item.photoIds && !Array.isArray(item.photos)) {
     const rows = await db.photos.bulkGet(item.photoIds);
     return rows
       .filter(Boolean)
@@ -112,19 +113,45 @@ async function prepare(item, pics) {
 
 // pics: the item's complete ordered photo list, [{ id, blob, row? }], or null
 // to save the fields only and leave its photos exactly as stored.
-export async function saveItem(item, pics) {
-  if (!pics) {
-    await writeItem(item);
-    return item;
-  }
+// from: the revision the edit started from (by default the one the item
+// carries), or "new". Throws StaleItemError if the stored item has moved on.
+export async function saveItem(item, pics, { from = revision(item) } = {}) {
+  if (!pics) return writeItem(item, null, undefined, { from });
   const { row, rows, thumb } = await prepare(item, pics);
-  await writeItem(row, rows, thumb);
-  return row;
+  await writeItem(row, rows, thumb, { from });
+}
+
+// The owner's version of an item that changed or was deleted underneath them,
+// stored beside it. "Needs review" keeps the copy out of portfolio totals.
+export async function saveCopy(item, pics) {
+  if (!pics) pics = await photosOf((await db.items.get(item.id)) || item);
+  const id = uid();
+  const copies = pics.map((p) => {
+    const photo = uid();
+    return {
+      id: photo,
+      blob: p.blob,
+      row: p.row && { ...p.row, id: photo, item: id },
+    };
+  });
+  await saveItem(
+    {
+      ...item,
+      id,
+      // Backups accept names up to 500 characters.
+      name: item.name.slice(0, 493) + " (copy)",
+      auth: "Needs review",
+    },
+    copies,
+    { from: "new" },
+  );
+  return id;
 }
 
 export async function addItems(list) {
   const ready = [];
-  for (const { item, pics } of list) ready.push(await prepare(item, pics));
+  for (const { item, pics } of list)
+    ready.push({ ...(await prepare(item, pics)), from: "new" });
   await writeItems(ready);
 }
 
@@ -156,7 +183,7 @@ export function thumbUrls(rows) {
 // copy stays the truth.
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-async function moveInline(id) {
+export async function moveInline(id) {
   const it = await db.items.get(id);
   if (!it || !Array.isArray(it.photos) || it.photoIds) return;
   const rows = [];
@@ -169,18 +196,21 @@ async function moveInline(id) {
     // Edited meanwhile: leave it for the next pass.
     if (!cur || cur.photoIds || !Array.isArray(cur.photos) || !same(cur.photos, it.photos))
       return;
-    await writeItem({ ...cur, photoIds: rows.map((r) => r.id) }, rows, thumb);
+    await writeItem({ ...cur, photoIds: rows.map((r) => r.id) }, rows, thumb, {
+      upkeep: true,
+    });
   });
 }
 
-async function confirmMove(id) {
+export async function confirmMove(id) {
   const it = await db.items.get(id);
   if (!it || !Array.isArray(it.photos) || !it.photoIds) return true;
   const stored = await db.photos.bulkGet(it.photoIds);
   let good = stored.length === it.photos.length && stored.every(Boolean);
   for (let k = 0; good && k < stored.length; k++) {
-    const kept = await sha256hex(await bytesOf(stored[k].blob));
     const original = await sha256hex(await bytesOf(dataBlob(it.photos[k])));
+    // A blob that cannot be read at all counts as a mismatch.
+    const kept = await bytesOf(stored[k].blob).then(sha256hex).catch(() => "");
     good = kept === original && kept === stored[k].sha256;
   }
   await db.transaction("rw", [db.items, db.photos, db.thumbs, db.outbox, db.syncstate], async () => {
@@ -189,10 +219,10 @@ async function confirmMove(id) {
     if (!same(cur.photoIds, it.photoIds) || !same(cur.photos, it.photos)) return;
     if (good) {
       const { photos, ...row } = cur;
-      await writeItem(row);
+      await writeItem(row, null, undefined, { upkeep: true });
     } else {
       const { photoIds, ...row } = cur;
-      await writeItem(row, [], null);
+      await writeItem(row, [], null, { upkeep: true });
     }
   });
   return good;
@@ -208,51 +238,70 @@ async function refreshThumb(it) {
   return { id: it.id, photo: first, blob: await thumbOf(row.blob) };
 }
 
-let tending = null;
-export function tend(onProgress) {
-  tending ||= (async () => {
-    // A cursor, so a vault still holding inline photos is never loaded whole.
-    const all = [];
-    await db.items.each((r) => {
-      all.push({ id: r.id, created: r.created || 0 });
-    });
-    all.sort((a, b) => b.created - a.created);
-    let done = 0,
-      failed = 0,
-      batch = [];
-    const flush = async () => {
-      const work = batch;
-      batch = [];
-      if (!work.length) return;
-      await db.transaction("rw", db.thumbs, db.items, async () => {
-        for (const t of work) {
-          // Skip anything that changed while the thumbnail was being drawn.
-          const cur = await db.items.get(t.id);
-          if (t.drop) {
-            if (!cur?.photoIds?.length) await db.thumbs.delete(t.id);
-          } else if (cur?.photoIds?.[0] === t.photo)
-            await db.thumbs.put({ id: t.id, photo: t.photo, blob: t.blob });
-        }
-      });
-    };
-    for (const { id } of all) {
-      try {
-        await moveInline(id);
-        if (!(await confirmMove(id))) failed++;
-        const it = await db.items.get(id);
-        const t = it && !Array.isArray(it.photos) && (await refreshThumb(it));
-        if (t) batch.push(t);
-        if (batch.length >= 16) await flush();
-      } catch (e) {
-        failed++;
-        console.error("Photo upkeep failed for one item", e?.name || e);
-      }
-      onProgress?.({ done: ++done, total: all.length });
-    }
-    await flush();
-    return { items: all.length, failed };
-  })().finally(() => {
-    tending = null;
+async function pass(onProgress) {
+  // A cursor, so a vault still holding inline photos is never loaded whole.
+  const all = [];
+  await db.items.each((r) => {
+    all.push({ id: r.id, created: r.created || 0 });
   });
-  return tending;
+  all.sort((a, b) => b.created - a.created);
+  let done = 0,
+    failed = 0,
+    batch = [];
+  const flush = async () => {
+    const work = batch;
+    batch = [];
+    if (!work.length) return;
+    await db.transaction("rw", db.thumbs, db.items, async () => {
+      for (const t of work) {
+        // Skip anything that changed while the thumbnail was being drawn.
+        const cur = await db.items.get(t.id);
+        if (t.drop) {
+          if (!cur?.photoIds?.length) await db.thumbs.delete(t.id);
+        } else if (cur?.photoIds?.[0] === t.photo)
+          await db.thumbs.put({ id: t.id, photo: t.photo, blob: t.blob });
+      }
+    });
+  };
+  for (const { id } of all) {
+    try {
+      await moveInline(id);
+      if (!(await confirmMove(id))) failed++;
+      const it = await db.items.get(id);
+      const t = it && !Array.isArray(it.photos) && (await refreshThumb(it));
+      if (t) batch.push(t);
+      if (batch.length >= 16) await flush();
+    } catch (e) {
+      failed++;
+      console.error("Photo upkeep failed for one item", e?.name || e);
+    }
+    onProgress?.({ done: ++done, total: all.length });
+  }
+  await flush();
+  return { items: all.length, failed };
+}
+
+let running = null,
+  queued = null,
+  waiting = [];
+// Called during a pass, this queues exactly one more: the running pass may have
+// listed the vault before the caller's items were in it. The promise resolves
+// when the pass that covers this call has finished.
+export function tend(onProgress) {
+  if (!running && !queued) {
+    running = pass(onProgress).finally(() => {
+      running = null;
+    });
+    return running;
+  }
+  if (onProgress) waiting.push(onProgress);
+  queued ||= running
+    .catch(() => {})
+    .then(() => {
+      const told = waiting;
+      waiting = [];
+      queued = null;
+      return tend((p) => told.forEach((fn) => fn(p)));
+    });
+  return queued;
 }

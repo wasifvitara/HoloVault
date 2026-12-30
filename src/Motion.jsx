@@ -90,9 +90,15 @@ export function Chart({ history, money }) {
   const list = history.filter(
     (h) => range === "All" || Date.now() - h.time < parseInt(range) * DAY,
   );
-  const a = list.map((h) => h.total),
-    min = Math.min(...a),
-    span = Math.max(...a) - min || 1;
+  const a = list.map((h) => h.total);
+  // A loop: spreading a very long history into Math.min overflows the stack.
+  let min = Infinity,
+    max = -Infinity;
+  for (const n of a) {
+    if (n < min) min = n;
+    if (n > max) max = n;
+  }
+  const span = max - min || 1;
   const last = a.length - 1,
     selected = Math.min(index ?? last, last);
   const x = (i) => 5 + (310 * i) / Math.max(1, last);
