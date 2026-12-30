@@ -1120,11 +1120,16 @@ function Item({
   const [i, set] = state(initial),
     [amount, amt] = state(""),
     [date, day] = state(today()),
-    [text, read] = state(""),
+    // Text read from a photo, and which one: { of, text }.
+    [text, read] = state(null),
     [busy, spin] = state(false),
     // The photo whose suggestions are showing, and the printing chosen here.
     [seek, look] = state(""),
     [chosen, choose] = state("");
+  // The item and first photo as they are right now, to compare after a wait.
+  const now = React.useRef(i);
+  now.current = i;
+  const spot = () => now.current.category + " " + latest.current?.[0]?.id;
   const patch = (o) => set((prev) => ({ ...prev, ...o }));
   // The item's photos in order: { id, blob, url, row? }. null until a saved
   // item's photos have loaded, and saving then leaves its photos untouched.
@@ -1203,7 +1208,8 @@ function Item({
       urls.current.forEach((u) => URL.revokeObjectURL(u));
     };
   }, []);
-  const [matches, setMatches] = state([]);
+  // Printings found online, and the name they were found for.
+  const [matches, setMatches] = state({ of: "", list: [] });
   const saved = items.some((x) => x.id === i.id);
   // Fixed at opening: an item deleted meanwhile must not turn into a new one.
   const [existing] = state(saved);
@@ -1471,11 +1477,17 @@ function Item({
             disabled={busy}
             onClick={async () => {
               spin(true);
+              const of = shots[0].id;
               try {
                 const t = await readPhoto(shots[0].blob);
-                if (open()) read(t.trim() ? t : "No text found");
-              } catch {
-                if (live.current) say("Text recognition failed");
+                if (open()) read({ of, text: t.trim() ? t : "No text found" });
+              } catch (e) {
+                if (live.current)
+                  say(
+                    e?.slow
+                      ? "Reading took longer than a minute, so it was stopped"
+                      : "Text recognition failed",
+                  );
               } finally {
                 spin(false);
               }
@@ -1492,9 +1504,10 @@ function Item({
           photo={shots[0]}
           name={i.name}
           catalog={catalog}
-          on={async (c, fetched) => {
+          on={async (c, fetched, asked) => {
+            const at = spot();
             if (fetched) await db.cards.put(c);
-            if (!open()) return;
+            if (!open() || !asked() || spot() !== at) return;
             patch({
               ref: c.id,
               name: c.name,
@@ -1502,7 +1515,7 @@ function Item({
               auth: "Needs review",
             });
             choose(c.id);
-            setMatches([]);
+            setMatches({ of: "", list: [] });
             look("");
             say("Filled in " + c.name + ". Check it, then save.");
           }}
@@ -1516,8 +1529,12 @@ function Item({
           on={(detail) => patch({ detail })}
         />
       )}
-      {text && i.category !== "Pokémon" && (
-        <textarea aria-label="Text read from the photo" value={text} readOnly />
+      {text && text.of === shots[0]?.id && i.category !== "Pokémon" && (
+        <textarea
+          aria-label="Text read from the photo"
+          value={text.text}
+          readOnly
+        />
       )}
       {input("Name", "name")}
       {i.category === "Pokémon" && (
@@ -1527,8 +1544,10 @@ function Item({
             onClick={async () => {
               if (!i.name.trim()) return say("Enter a card name");
               try {
-                const a = await search(i.name);
-                setMatches(a);
+                const of = i.name,
+                  a = await search(of);
+                if (now.current.name !== of) return;
+                setMatches({ of, list: a });
                 if (!a.length) say("No matching cards");
               } catch {
                 say("Could not search TCGdex");
@@ -1539,14 +1558,15 @@ function Item({
             Match printing online
           </button>
           <div className="strip">
-            {matches.map((c) => (
+            {(matches.of === i.name ? matches.list : []).map((c) => (
               <button
                 key={c.id}
                 onClick={async () => {
+                  const at = spot() + i.name;
                   try {
                     const full = await card(c.id);
                     await db.cards.put(full);
-                    if (!open()) return;
+                    if (!open() || spot() + now.current.name !== at) return;
                     patch({
                       ref: c.id,
                       name: c.name,
@@ -1554,7 +1574,7 @@ function Item({
                       auth: "Needs review",
                     });
                     choose(c.id);
-                    setMatches([]);
+                    setMatches({ of: "", list: [] });
                   } catch {
                     say("Card unavailable");
                   }

@@ -1,6 +1,15 @@
 // Turns noisy text read from a card into a name and a number, and ranks card
 // records by how well they fit. Pure: no browser, no storage, no network, so it
 // is tested in Node (test/identify.mjs).
+import { isCardId } from "./schema.js";
+
+// Text is cut to these lengths before any work on it, so nothing that was read,
+// typed or downloaded can keep the interface busy.
+export const NAME_MAX = 100,
+  NUMBER_MAX = 20;
+const TEXT_MAX = 2000,
+  STRIP_MAX = 400;
+const cut = (s, max) => String(s ?? "").slice(0, max);
 
 // ---- The index -----------------------------------------------------------
 // src/catalogue.json: every English card's set, number and name, written by
@@ -18,6 +27,7 @@ export function openIndex(raw) {
     for (const line of list.split("\n")) {
       const at = line.indexOf("|"),
         localId = line.slice(0, at);
+      if (at < 1 || !isCardId(id + "-" + localId)) continue;
       cards.push({
         id: id + "-" + localId,
         localId,
@@ -93,7 +103,7 @@ const mostly = (s) => {
 // { number, total, set, text }   number as the catalogue writes it, total and
 // set null when not printed or not readable, text as it reads on the card.
 export function numbersIn(text) {
-  const t = String(text ?? "").toUpperCase(),
+  const t = cut(text, TEXT_MAX).toUpperCase(),
     out = [];
   for (const line of t.split("\n")) {
     for (const [, p, a, b] of line.matchAll(SLASHED)) {
@@ -172,17 +182,32 @@ function plausible({ number, total, text }) {
   return known.has(total) && n <= total * (total < 100 ? 3 : 1.7);
 }
 
-// What the owner typed: everything above, and a bare "173" or "TG12".
+// What the owner typed, taken exactly as typed: nothing is corrected, so a total
+// that no set has stays as it is. Forms: 173, 173/165, TG12/TG30, SWSH123,
+// SVP 045 and SVP EN 045.
 export function typedNumber(text) {
   const t = String(text ?? "").trim();
-  const m = /^#?\s*([A-Z]{0,5})\s*(\d{1,3})([A-Z]?)$/i.exec(t);
-  const found = numbersIn(t)[0];
-  if (found) return found;
+  if (t.length > NUMBER_MAX) return null;
+  const m =
+    /^#? ?([A-Z]{0,5})[ -]?(\d{1,3})([A-Z]?)(?: ?\/ ?([A-Z]{0,5}) ?(\d{0,3}))?$/.exec(
+      t
+        .toUpperCase()
+        .replace(/\s+/g, " ")
+        .replace(/^(SVP|SVE|MEP|MEE) EN\b/, "$1"),
+    );
   if (!m || !+m[2]) return null;
-  const pre = m[1].toUpperCase(),
-    end = m[3].toUpperCase();
-  const number = (pre ? pad(pre, m[2]) : String(+m[2])) + end;
-  return { number, total: null, set: null, text: pre + m[2] + end };
+  const [, pre, n, end, ofPre, of] = m,
+    coded = /^(SVP|SVE|MEP|MEE)$/.test(pre);
+  if ((of && !+of) || (ofPre && ofPre !== pre)) return null;
+  return {
+    number: (pre && !coded ? pad(pre, n) : String(+n)) + end,
+    total: of ? +of : null,
+    set: coded ? pre.toLowerCase() : null,
+    text: coded
+      ? pre + " " + n + end
+      : pre + n + end + (of ? "/" + pre + of : ""),
+    typed: true,
+  };
 }
 
 const plainId = (s) => {
@@ -192,7 +217,7 @@ const plainId = (s) => {
 
 // ---- Names ---------------------------------------------------------------
 const letters = (s) =>
-  String(s ?? "")
+  cut(s, TEXT_MAX)
     .normalize("NFD")
     .toLowerCase()
     .replace(/♀/g, "f")
@@ -231,14 +256,19 @@ function edits(a, b, inside = false) {
   for (let j = 0; j <= n; j++) if (row[j] < best) best = row[j];
   return best;
 }
-const alike = (x, y) =>
-  x && y ? 1 - edits(x, y) / Math.max(x.length, y.length) : 0;
-export const likeness = (a, b) => alike(letters(a), letters(b));
+function alike(x, y) {
+  const long = Math.max(x.length, y.length);
+  // Too different in length to be the same name, whatever the letters are.
+  if (!x || !y || Math.abs(x.length - y.length) > long / 2) return 0;
+  return 1 - edits(x, y) / long;
+}
+export const likeness = (a, b) =>
+  alike(letters(cut(a, NAME_MAX)), letters(cut(b, NAME_MAX)));
 
 // The line under the name says what the card evolves from: not this card.
 const lines = (texts) =>
   texts.flatMap((t) =>
-    String(t ?? "")
+    cut(t, TEXT_MAX)
       .split("\n")
       .map((l) =>
         l
@@ -250,7 +280,32 @@ const lines = (texts) =>
       .filter(Boolean),
   );
 
-// The known name that best explains the text: { name, number }, or null. `cards`
+// Whether the name is there in the text letter for letter, as whole words.
+function spelled(n, line) {
+  const words = line
+    .split(/[^\p{L}\p{N}'’]+/u)
+    .map(letters)
+    .filter(Boolean);
+  for (let i = 0; i < words.length; i++)
+    for (let j = i, s = ""; j < words.length && s.length < n.length; j++)
+      if ((s += words[j]) === n) return true;
+  return false;
+}
+// The line a name was found in, as it was read, and whether it says exactly that.
+function sourceOf(n, all) {
+  const exact = all.find((l) => spelled(n, l));
+  if (exact) return { read: exact, exact: true };
+  let best = "",
+    least = Infinity;
+  for (const l of all) {
+    const d = edits(n, letters(l), true);
+    if (d < least) [best, least] = [l, d];
+  }
+  return { read: best, exact: false };
+}
+
+// The known name that best explains the text, or null: { name, number, read,
+// exact }, read being the line it was found in as it was read. `cards`
 // may be any mix of records. `numbers` are the readings of the number, any of
 // which may be wrong. A record that one of them points at needs less of its name
 // to be legible, and says which reading was right.
@@ -307,14 +362,18 @@ export function knownName(texts, cards, numbers = [], typed = false) {
           : 0.7;
     if (like >= need && beats(plainest)) plainest = it;
   }
-  // A misread number points at some card too. Unless the owner typed it, it must not outweigh a name that
-  // was read well.
+  // A misread number points at some card too. Unless the owner typed it,
+  // it must not outweigh a name that was read well.
   const best =
     pointed && (typed || !plainest || pointed.like >= plainest.like - 0.25)
       ? pointed
       : plainest;
   return (
-    best && { name: best.name, number: best === pointed ? best.number : null }
+    best && {
+      name: best.name,
+      number: best === pointed ? best.number : null,
+      ...sourceOf(best.n, all),
+    }
   );
 }
 
@@ -332,6 +391,12 @@ export function guessName(texts) {
       run = [];
     };
     for (const raw of line.replace(/[’‘`]/g, "'").split(/[^\p{L}'&♀♂-]+/u)) {
+      if (!raw) continue;
+      // No name has a word this long.
+      if (raw.length > 30) {
+        end();
+        continue;
+      }
       const w = raw.replace(/^['&-]+|['&-]+$/g, "");
       if (!w) continue;
       if (
@@ -350,25 +415,46 @@ export function guessName(texts) {
 }
 
 // What to put in the boxes for one reading { name: [text], number: [text],
-// whole }. from: "known" matched a card we have, "guess" is only what was read.
-// typed: a number the owner has entered, which replaces the ones that were read.
+// whole }: { name, from, read, exact, nameIn, numbers, numbersIn }.
+// from    "known" matched a card we have, "guess" is only what was read
+// read    the line the name came from, as it was read, and exact, whether that
+//         line really says the name
+// nameIn, numbersIn   "strip" or "whole", the part of the photo each came from
+// typed   a number the owner has entered, which replaces the ones that were read
 export function parse(reading, cards, typed = null) {
-  const read = typed ? [typed] : pickNumbers(reading.number || []);
-  const numbers = read.length ? read : pickNumbers([reading.whole]);
-  const tries = [reading.name || [], [reading.whole]];
-  for (const t of tries) {
-    const hit = knownName(t, cards, numbers, !!typed);
+  const strips = (texts) => (texts || []).map((t) => cut(t, STRIP_MAX));
+  const names = strips(reading.name);
+  const inStrip = typed ? [typed] : pickNumbers(strips(reading.number));
+  const numbers = inStrip.length ? inStrip : pickNumbers([reading.whole]);
+  const numbersIn = inStrip.length ? "strip" : numbers.length ? "whole" : "";
+  for (const [nameIn, texts] of [
+    ["strip", names],
+    ["whole", [reading.whole]],
+  ]) {
+    const hit = knownName(texts, cards, numbers, !!typed);
     if (hit)
       return {
         name: hit.name,
         from: "known",
+        read: hit.read,
+        exact: hit.exact,
+        nameIn,
         numbers: hit.number
           ? [hit.number, ...numbers.filter((n) => n !== hit.number)]
           : numbers,
+        numbersIn,
       };
   }
-  const name = guessName(tries[0]);
-  return { name, from: name ? "guess" : "", numbers };
+  const name = guessName(names);
+  return {
+    name,
+    from: name ? "guess" : "",
+    read: name,
+    exact: true,
+    nameIn: name ? "strip" : "",
+    numbers,
+    numbersIn,
+  };
 }
 
 // ---- Ranking -------------------------------------------------------------
@@ -390,11 +476,15 @@ function setFits(c, n) {
   if (!n.total || !total) return null;
   if (total === n.total) return true;
   // Gallery cards count separately from the set they came in, and a total that
-  // no set has was misread: neither rules a card out.
-  return /^[A-Z]/.test(n.number) || !known.has(n.total) ? null : false;
+  // was read and that no set has was misread: neither rules a card out.
+  return /^[A-Z]/.test(n.number) || !(n.typed || known.has(n.total))
+    ? null
+    : false;
 }
 
-// read   { name, sure, number }   sure: a different name rules a record out.
+// read   { name, sure, number, heard }
+//        heard: for a name matched to a noisy reading, what was really read
+//        sure: a different name rules a record out.
 //        Not so for a name taken from the photo once the owner has typed the
 //        number: then the number is the better evidence
 // Resolves to { best: candidate | null, others: [up to 4], kind, tied }.
@@ -405,7 +495,7 @@ function setFits(c, n) {
 // candidate: { card, evidence: [{ ok, text }], detail }, detail being what sets
 // it apart from the reading and from the other candidates.
 export function rank(read, cards) {
-  const name = (read.name || "").trim(),
+  const name = cut(read.name, NAME_MAX).trim(),
     n = read.number || null;
   const list = [],
     seen = new Set(),
@@ -417,8 +507,8 @@ export function rank(read, cards) {
     return x;
   };
   for (const c of cards) {
-    if (typeof c?.id !== "string" || typeof c.name !== "string") continue;
-    if (c.localId == null || digital(c) || seen.has(c.id)) continue;
+    if (typeof c?.name !== "string" || typeof c.localId !== "string") continue;
+    if (seen.has(c.id) || !isCardId(c.id) || digital(c)) continue;
     seen.add(c.id);
     const like = name ? liked(c.name) : 0,
       same = n ? numberFits(c, n) : null,
@@ -449,7 +539,7 @@ export function rank(read, cards) {
   const rest = list.slice(1, 5);
   const view = (x) => ({
     card: x.card,
-    evidence: evidence(x, name, n),
+    evidence: evidence(x, name, n, read.heard),
     detail: apart(x, n, top, list),
   });
   return {
@@ -460,10 +550,18 @@ export function rank(read, cards) {
   };
 }
 
-function evidence({ card, like, same, set }, name, n) {
+function evidence({ card, like, same, set }, name, n, heard) {
   const out = [];
   if (!name) out.push({ ok: false, text: "No name to compare" });
-  else if (like === 1) out.push({ ok: true, text: "Name matches" });
+  else if (like === 1)
+    out.push(
+      heard
+        ? {
+            ok: false,
+            text: "Name was read as “" + heard + "”; closest is " + card.name,
+          }
+        : { ok: true, text: "Name matches" },
+    );
   else if (like >= 0.7)
     out.push({ ok: true, text: "Name is close to “" + name + "”" });
   else out.push({ ok: false, text: "Name differs from “" + name + "”" });
@@ -494,7 +592,10 @@ function evidence({ card, like, same, set }, name, n) {
               ok: false,
               text: "Set total is " + totalOf(card) + ", not " + n.total,
             }
-          : { ok: false, text: "Set total could not be checked" },
+          : {
+              ok: false,
+              text: "Set total " + n.total + " could not be checked",
+            },
     );
   // A promo number such as SWSH020 names its set, and has no total to give.
   else if (!/^[A-Z]{2}/.test(n.number))
@@ -538,12 +639,21 @@ export const finishes = (c) =>
         .filter((k) => c.variants[k] === true)
         .map((k) => FINISH[k])
     : [];
-// Sets the finish at the end of the detail text, replacing an earlier answer.
+// Sets the finish at the end of the detail text, replacing every earlier answer,
+// including when the text is nothing but a finish.
 export function withFinish(detail, finish) {
-  let text = String(detail ?? "").trim();
-  for (const f of Object.values(FINISH))
-    if (text.endsWith(" · " + f)) text = text.slice(0, -(f.length + 3));
+  const parts = String(detail ?? "")
+    .trim()
+    .split(" · ");
+  while (parts.length && Object.values(FINISH).includes(parts.at(-1).trim()))
+    parts.pop();
+  const text = parts.join(" · ");
   return text ? text + " · " + finish : finish;
 }
-export const finishIn = (detail, list) =>
-  list.find((f) => String(detail ?? "").endsWith(" · " + f)) || "";
+export const finishIn = (detail, list) => {
+  const last = String(detail ?? "")
+    .split(" · ")
+    .at(-1)
+    .trim();
+  return list.includes(last) ? last : "";
+};

@@ -2,9 +2,9 @@
 // the suggestion rests on and fills nothing in: `on` runs only from "Use this
 // printing".
 import React, {
-  useDeferredValue,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,6 +14,8 @@ import { db, art, card, search, readCard, READING } from "./data";
 import {
   finishes,
   finishIn,
+  NAME_MAX,
+  NUMBER_MAX,
   openIndex,
   parse,
   pickNumbers,
@@ -42,8 +44,14 @@ const loadIndex = () =>
       return [];
     },
   ));
+// Readings under way, by photo: { done, users }. A photo is read once however
+// often the panel or the editor is closed and opened meanwhile.
+const running = new Map();
 // Readings of photos not saved yet, for as long as the photo is in memory.
 const held = new WeakMap();
+// A 0.2 photo shown from its inline original has no id of its own.
+const keyOf = (photo) =>
+  photo.id.startsWith("inline-") ? photo.blob : photo.id;
 // Kept only for a photo in the vault. Readings of deleted photos go at the same
 // time, so the text of a card does not outlive it for long.
 const keep = (photo, reading) =>
@@ -61,7 +69,9 @@ const keep = (photo, reading) =>
       await db.checks.put({ id: "t:" + photo, v: READING, ...reading });
     })
     .catch(() => {});
-async function readingOf(photo) {
+// user: a ref that is true while the panel that asked is still there. Nothing is
+// started for one that has gone.
+async function readingOf(photo, user) {
   const row = await db.checks.get("t:" + photo.id).catch(() => null);
   if (
     row?.v === READING &&
@@ -69,16 +79,37 @@ async function readingOf(photo) {
     Array.isArray(row.number)
   )
     return row;
-  let reading = held.get(photo.blob);
-  if (!reading) {
-    // One read per photo, even if the panel is closed and opened meanwhile.
-    reading = readCard(photo.blob, (r) => pickNumbers(r.number).length > 0);
-    held.set(photo.blob, reading);
-    reading.catch(() => held.delete(photo.blob));
+  const key = keyOf(photo);
+  for (;;) {
+    if (!user.current) throw Error("Closed");
+    let done = held.get(photo.blob);
+    if (!done) {
+      let run = running.get(key);
+      if (!run) {
+        const users = new Set();
+        run = {
+          users,
+          done: readCard(
+            photo.blob,
+            (r) => pickNumbers(r.number).length > 0,
+            () => [...users].some((u) => u.current),
+          ).finally(() => running.delete(key)),
+        };
+        running.set(key, run);
+      }
+      run.users.add(user);
+      try {
+        done = await run.done;
+      } catch (e) {
+        // Given up on because the panel before this one had closed.
+        if (e?.closed && user.current) continue;
+        throw e;
+      }
+      held.set(photo.blob, done);
+    }
+    await keep(photo.id, done);
+    return done;
   }
-  const done = await reading;
-  await keep(photo.id, done);
-  return done;
 }
 
 // Rendered for as long as the editor shows the photo. A new photo is usually
@@ -86,10 +117,9 @@ async function readingOf(photo) {
 export function Remember({ photo }) {
   useEffect(
     () => () => {
-      held.get(photo.blob)?.then(
-        (r) => keep(photo.id, r),
-        () => {},
-      );
+      Promise.resolve(held.get(photo.blob) || running.get(keyOf(photo))?.done)
+        .then((r) => r && keep(photo.id, r))
+        .catch(() => {});
     },
     [],
   );
@@ -145,10 +175,20 @@ export function Identify({ photo, name: typed, catalog, on }) {
     [found, setFound] = useState([]),
     [note, setNote] = useState(""),
     [asking, setAsking] = useState(false),
+    [filling, setFilling] = useState(false),
     [refused, refuse] = useState([]),
     [pick, setPick] = useState("");
   const live = useRef(true),
+    // Raised whenever the boxes change: an answer to earlier words is dropped.
+    question = useRef(0),
     hint = useId();
+  // A layout effect, so this is false before anything else can run.
+  useLayoutEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
   const [listed, setListed] = useState([]);
   const local = useMemo(
     () => [...catalog.values(), ...listed],
@@ -156,13 +196,14 @@ export function Identify({ photo, name: typed, catalog, on }) {
   );
 
   useEffect(() => {
-    live.current = true;
     // "Pocket 3" is what the binder scan calls a card it knows nothing about.
-    const own = /^(Pocket \d+)?$/.test(typed.trim()) ? "" : typed.trim();
+    const own = /^(Pocket \d+)?$/.test(typed.trim())
+      ? ""
+      : typed.trim().slice(0, NAME_MAX);
     const cards = loadIndex();
     // Its set totals help judge what was read, so it comes first.
     cards
-      .then(() => readingOf(photo))
+      .then(() => readingOf(photo, live))
       .then(
         async (r) => {
           const more = await cards;
@@ -175,36 +216,39 @@ export function Identify({ photo, name: typed, catalog, on }) {
           setOwnName(!!own);
           setNumber(p.numbers[0]?.text || "");
         },
-        async () => {
+        async (e) => {
           const more = await cards;
           if (!live.current) return;
           setListed(more);
           setError(
-            "This photo could not be read. Type the name and number instead.",
+            (e?.slow
+              ? "Reading took longer than a minute, so it was stopped."
+              : "This photo could not be read.") +
+              " Type the name and number instead.",
           );
-          setParsed({ name: "", from: "", numbers: [] });
+          setParsed(parse({}, []));
           setName_(own);
           setOwnName(!!own);
         },
       );
-    return () => {
-      live.current = false;
-    };
   }, []);
 
-  const n = typedNumber(number);
+  // As read until the owner touches the box, then exactly as typed.
+  const n = ownNumber ? typedNumber(number) : (parsed?.numbers[0] ?? null);
   const sure = ownName || (parsed?.from === "known" && !ownNumber);
-  const query = useDeferredValue(
-    JSON.stringify([name.replace(/#/g, " ").trim(), sure, number]),
-  );
+  const heard =
+    !ownName && parsed?.from === "known" && !parsed.exact
+      ? parsed.read.slice(0, 40)
+      : "";
+  // Worked out with every change and not a moment later, so what is shown always
+  // belongs to what is in the boxes.
   const result = useMemo(() => {
-    const [name, sure, number] = JSON.parse(query);
     const no = new Set(refused);
     return rank(
-      { name, sure, number: typedNumber(number) },
+      { name: name.replace(/#/g, " ").trim(), sure, number: n, heard },
       [...found, ...local].filter((c) => !no.has(c.id)),
     );
-  }, [query, refused, found, local]);
+  }, [name, sure, number, ownNumber, parsed, heard, refused, found, local]);
   const all = result.best ? [result.best, ...result.others] : [];
   const shown = all.find((x) => x.card.id === pick) || result.best;
 
@@ -218,6 +262,8 @@ export function Identify({ photo, name: typed, catalog, on }) {
 
   // Different words are a new question: earlier refusals no longer apply.
   const fresh = () => {
+    question.current++;
+    setAsking(false);
     setPick("");
     refuse([]);
     setNote("");
@@ -229,19 +275,26 @@ export function Identify({ photo, name: typed, catalog, on }) {
       return setNote(
         "You are offline, so nothing was sent. Cards on this phone can still be matched.",
       );
+    const mine = ++question.current;
+    const current = () => live.current && question.current === mine;
     setAsking(true);
     setNote("");
     try {
       const list = await search(asked + (n ? " #" + n.number : ""));
+      if (!current()) return;
       // Ranked on name, number and set first, so few full cards are needed.
       const r = rank({ name: asked, sure: true, number: n }, list);
       const want = r.best ? [r.best, ...r.others].slice(0, LOOKUPS) : [];
       const got = await Promise.allSettled(want.map((x) => card(x.card.id)));
-      if (!live.current) return;
+      if (!current()) return;
       const cards = got
         .filter((x) => x.status === "fulfilled")
         .map((x) => x.value);
-      if (want.length && !cards.length) throw Error("No cards");
+      if (want.length && !cards.length)
+        throw (
+          got.find((x) => x.reason.message === "Card unavailable")?.reason ||
+          Error("No cards")
+        );
       setFound((was) => [
         ...cards,
         ...was.filter((c) => !cards.some((x) => x.id === c.id)),
@@ -258,34 +311,51 @@ export function Identify({ photo, name: typed, catalog, on }) {
               "."
             : "",
       );
-    } catch {
-      if (live.current)
+    } catch (e) {
+      if (current())
         setNote(
-          "Could not reach TCGdex. Check your connection. Cards on this phone can still be matched.",
+          (e?.message === "Card unavailable"
+            ? "Card unavailable: TCGdex sent details this app cannot use."
+            : "Could not reach TCGdex. Check your connection.") +
+            " Cards on this phone can still be matched.",
         );
     } finally {
-      if (live.current) setAsking(false);
+      if (current()) setAsking(false);
     }
   }
+  // The boxes and the choice are held while this is stored.
   async function use() {
+    if (filling) return;
+    const mine = question.current;
+    setFilling(true);
     try {
-      await on(shown.card, found.includes(shown.card));
+      await on(
+        shown.card,
+        found.includes(shown.card),
+        () => live.current && question.current === mine,
+      );
     } catch {
       if (live.current) setNote("This printing could not be saved. Try again.");
+    } finally {
+      if (live.current) setFilling(false);
     }
   }
   const numbers = parsed.numbers;
+  // Nothing read: both corners, as the place to look. Read somewhere else in the
+  // photo: neither, since they are not where it came from.
   const side = !numbers.length
     ? [LEFT, RIGHT]
-    : [
-        (reading?.number || [])
-          .slice(-2)
-          .some((t) =>
-            pickNumbers([t, t]).some((x) => x.text === numbers[0].text),
-          )
-          ? RIGHT
-          : LEFT,
-      ];
+    : parsed.numbersIn === "whole"
+      ? []
+      : [
+          (reading?.number || [])
+            .slice(-2)
+            .some((t) =>
+              pickNumbers([t, t]).some((x) => x.text === numbers[0].text),
+            )
+            ? RIGHT
+            : LEFT,
+        ];
 
   return (
     <section className="panel idPanel" aria-label="Card match">
@@ -299,6 +369,8 @@ export function Identify({ photo, name: typed, catalog, on }) {
         <input
           type="text"
           value={name}
+          maxLength={NAME_MAX}
+          disabled={filling}
           autoCapitalize="words"
           onChange={(e) => {
             setName_(e.target.value);
@@ -307,26 +379,40 @@ export function Identify({ photo, name: typed, catalog, on }) {
           }}
         />
       </label>
+      {reading && parsed.nameIn !== "whole" && (
+        <Strip
+          url={photo.url}
+          size={reading}
+          box={NAME}
+          label={
+            "Top of your photo, where the name " +
+            (parsed.name ? "was read" : "is printed")
+          }
+        />
+      )}
       {reading && (
-        <>
-          <Strip
-            url={photo.url}
-            size={reading}
-            box={NAME}
-            label="Top of your photo, where the name was read"
-          />
-          <small>
-            {parsed.name
-              ? "Possibly “" + parsed.name + "”. Check it against the card."
-              : "No name could be read here."}
-          </small>
-        </>
+        <small>
+          {!parsed.name
+            ? "No name could be read. "
+            : parsed.exact
+              ? "Possibly “" + parsed.name + "”. "
+              : "Read as “" +
+                parsed.read.slice(0, 40) +
+                "”. The closest card name is " +
+                parsed.name +
+                ". "}
+          {parsed.nameIn === "whole" &&
+            "This came from the text of the whole photo, not the top of the card. "}
+          {parsed.name && "Check it against the card."}
+        </small>
       )}
       <label>
         Number on the card
         <input
           type="text"
           value={number}
+          maxLength={NUMBER_MAX}
+          disabled={filling}
           placeholder="173/165"
           autoComplete="off"
           autoCapitalize="characters"
@@ -335,13 +421,21 @@ export function Identify({ photo, name: typed, catalog, on }) {
             setNumber(e.target.value);
             setOwnNumber(true);
             // The right number can settle a name that was only half legible.
-            if (reading && !ownName)
-              setName_(parse(reading, local, typedNumber(e.target.value)).name);
+            if (reading && !ownName) {
+              const p = parse(reading, local, typedNumber(e.target.value));
+              setName_(p.name);
+              // Only the name is taken from this: the numbers stay as read.
+              setParsed({
+                ...p,
+                numbers: parsed.numbers,
+                numbersIn: parsed.numbersIn,
+              });
+            }
             fresh();
           }}
         />
       </label>
-      {reading && (
+      {reading && side.length > 0 && (
         <div className="idSides">
           {side.map((b) => (
             <Strip
@@ -371,6 +465,9 @@ export function Identify({ photo, name: typed, catalog, on }) {
             : numbers.length
               ? "Possibly " + numbers[0].text + ". Check it against the card. "
               : "No number could be read, so type it in. "}
+        {!badNumber &&
+          parsed.numbersIn === "whole" &&
+          "This came from the text of the whole photo. "}
         It is in small print at the bottom left, like 173/165, or bottom right
         on older cards.
       </small>
@@ -424,12 +521,18 @@ export function Identify({ photo, name: typed, catalog, on }) {
             A suggestion only. Compare the picture, set and number with your
             card. It says nothing about whether the card is genuine.
           </p>
-          <button type="button" className="primary wide" onClick={use}>
+          <button
+            type="button"
+            className="primary wide"
+            disabled={filling}
+            onClick={use}
+          >
             <Check /> Use this printing
           </button>
           <button
             type="button"
             className="wide"
+            disabled={filling}
             onClick={() => {
               refuse([...refused, shown.card.id]);
               setPick("");
@@ -447,6 +550,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
                     type="button"
                     key={x.card.id}
                     className="row idOther"
+                    disabled={filling}
                     onClick={() => setPick(x.card.id)}
                   >
                     <Picture c={x.card} online={found.includes(x.card)} />
@@ -466,7 +570,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
       <button
         type="button"
         className="soft wide"
-        disabled={!asked || badNumber || asking}
+        disabled={!asked || badNumber || asking || filling}
         onClick={online}
       >
         <Globe />

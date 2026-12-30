@@ -2,11 +2,13 @@
 // what the bundled OCR really returned for card pictures, not invented typos.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { checkRow, isCardId } from "../src/schema.js";
 import {
   finishes,
   finishIn,
   guessName,
   knownName,
+  likeness,
   numbersIn,
   openIndex,
   parse,
@@ -133,6 +135,23 @@ ok("typed numbers", () => {
     assert.equal(typedNumber(t), null);
 });
 
+ok("a typed number is taken as typed", () => {
+  const is = (t, number, total, set = null) => {
+    const n = typedNumber(t);
+    assert.deepEqual([n.number, n.total, n.set], [number, total, set], t);
+  };
+  is("5/999", "5", 999);
+  is("60/640", "60", 640);
+  is("173/", "173", null);
+  is("I73/165", "I73", 165);
+  is("tg12 / tg30", "TG12", 30);
+  is("SVP EN 045", "45", null, "svp");
+  for (const t of ["5M60", "173/l65", "5/0", "1/2/3", "4/1020"])
+    assert.equal(typedNumber(t), null, t);
+  // The same text read from a photo is still corrected.
+  assert.equal(first("60/640").total, 64);
+});
+
 console.log("names");
 ok("a known name is found inside noise", () => {
   const is = (t, name) => assert.equal(named([t]), name, t);
@@ -202,6 +221,20 @@ ok("a typed number settles a name that was only half legible", () => {
   assert.equal(parse(seen, list).name, "Lisia");
   assert.equal(parse(seen, list, typedNumber("58/102")).name, "Pikachu");
 });
+ok("what was read is kept apart from what it was matched to", () => {
+  const noisy = parse({ name: ["Pikachul@g 200%"], number: [] }, cards);
+  assert.deepEqual(
+    [noisy.name, noisy.read, noisy.exact, noisy.nameIn],
+    ["Pikachu", "Pikachul@g 200%", false, "strip"],
+  );
+  assert(parse({ name: ["Pikachu 60"], number: [] }, cards).exact);
+  assert(parse({ name: ["=Pikachu & Zekrom GX 2"], number: [] }, cards).exact);
+  const far = parse(
+    { name: ["~"], number: [""], whole: "Pikachu\n58/102" },
+    cards,
+  );
+  assert.deepEqual([far.nameIn, far.numbersIn], ["whole", "whole"]);
+});
 ok("words every card prints do not make a name", () => {
   const list = [
     c("x1-1", "Pokémon Center"),
@@ -267,6 +300,31 @@ ok("a name nobody vouches for does not rule out a number and total", () => {
   assert.equal(r.kind, "loose");
   assert(r.best.evidence.some((e) => !e.ok && /Name differs/.test(e.text)));
 });
+ok("a total no set has is never reported as a match", () => {
+  // Every set here is known to have another total, so none of them fits.
+  assert.equal(look("Pansage", "7/999").best, null);
+  const next = look("Pansage", "7/999", [c("zz01-7", "Pansage", "Next Set")]);
+  assert(
+    next.best.evidence.some(
+      (e) => !e.ok && /999 could not be checked/.test(e.text),
+    ),
+  );
+});
+ok("a name matched to a noisy reading is not called read", () => {
+  const r = rank(
+    {
+      name: "Pikachu",
+      sure: true,
+      number: typedNumber("173/165"),
+      heard: "Pikachul@g",
+    },
+    cards,
+  );
+  assert.deepEqual(r.best.evidence[0], {
+    ok: false,
+    text: "Name was read as “Pikachul@g”; closest is Pikachu",
+  });
+});
 ok("promo and gallery numbers", () => {
   assert.equal(look("Gengar", "TG12/TG30").best.card.id, "swsh9tg-TG12");
   assert.equal(look("Eevee", "SWSH123").best.card.id, "swshp-SWSH123");
@@ -325,7 +383,7 @@ ok("it is whole and well formed", () => {
   assert.match(raw.date, /^\d{4}-\d\d-\d\d$/);
   assert.equal(new Set(real.map((x) => x.id)).size, real.length);
   for (const x of real) {
-    assert.match(x.id, /^[a-z0-9][A-Za-z0-9._!?-]{1,39}$/);
+    assert(isCardId(x.id) && /^[a-z0-9]/.test(x.id), x.id);
     assert(x.name && x.set && x.localId, x.id);
   }
 });
@@ -343,6 +401,86 @@ ok("known printings resolve from a name and a typed number", () => {
     assert.equal(r.best?.card.id, id, name + " " + number);
     assert.equal(r.tied, 1, name + " " + number + " tied " + r.tied);
   }
+});
+
+ok("5/999 is not turned into the 99 of a set that has 99", () => {
+  const five = real.find((x) => x.id === "pl4-5");
+  assert.equal(look(five.name, "5/99", real).best.card.id, "pl4-5");
+  assert.equal(look(five.name, "5/999", real).best, null);
+});
+ok("one rule for catalogue ids", () => {
+  for (const id of ["sv03.5-173", "swsh12.5gg-GG35", "2011bw-1", "tk-ex-p-1"])
+    assert(isCardId(id), id);
+  for (const id of [
+    "exu-!",
+    "exu-?",
+    "exu-%3F",
+    "a..b",
+    "a/b",
+    "a:b",
+    "a",
+    "",
+    "x".repeat(41),
+    "a-1\n",
+    null,
+    7,
+  ])
+    assert(!isCardId(id), String(id));
+  const odd = { sets: [["exu", "Unown", 28, "!|Unown\n?|Unown\nA|Unown"]] };
+  assert.deepEqual(
+    openIndex(odd).map((x) => x.id),
+    ["exu-A"],
+  );
+  assert.throws(() =>
+    checkRow("cards", { id: "exu-!", name: "Unown", set: "x" }),
+  );
+  assert.equal(look("Unown", "", [c("exu-!", "Unown")]).best, null);
+  openIndex(raw);
+});
+ok("hostile text of 50,000 characters does not hold anything up", () => {
+  const n = 50000;
+  const texts = [
+    "#" + " ".repeat(n),
+    "#" + " ".repeat(n) + "x",
+    "A" + "-".repeat(n) + "b",
+    "-".repeat(n),
+    "Ev" + "ol ".repeat(n / 3),
+    "9 ".repeat(n / 2),
+    "1/".repeat(n / 2),
+    "x".repeat(n),
+    "Pikachu ".repeat(n / 8),
+    "\u0301".repeat(n),
+    "\n".repeat(n),
+  ];
+  const slow = [];
+  const time = (what, limit, run) => {
+    run();
+    const at = performance.now();
+    run();
+    const ms = performance.now() - at;
+    slow.push([ms, what]);
+    assert(ms < limit, what + " took " + ms.toFixed(1) + " ms");
+  };
+  texts.forEach((t, k) => {
+    time("typedNumber " + k, 10, () => typedNumber(t));
+    time("numbersIn " + k, 10, () => numbersIn(t));
+    time("guessName " + k, 10, () => guessName([t]));
+    time("likeness " + k, 10, () => likeness(t, t));
+    time("withFinish " + k, 10, () => withFinish(t, "Holo"));
+    // Against all 21,000 cards.
+    time("rank " + k, 60, () => rank({ name: t, number: null }, real));
+    time("parse " + k, 500, () =>
+      parse({ name: [t, t], number: [t, t, t, t, t], whole: t }, real),
+    );
+  });
+  slow.sort((a, b) => b[0] - a[0]);
+  const worst = (w) => slow.find((x) => x[1].startsWith(w))[0].toFixed(1);
+  console.log(
+    "     slowest, ms: " +
+      ["typedNumber", "numbersIn", "guessName", "likeness", "rank", "parse"]
+        .map((w) => w + " " + worst(w))
+        .join(", "),
+  );
 });
 
 console.log("finish");
@@ -363,6 +501,13 @@ ok("a second answer replaces the first", () => {
     b = withFinish(a, "Reverse holo");
   assert.equal(b, "151 #25 · Reverse holo");
   assert.equal(withFinish(b, "Holo"), "151 #25 · Holo");
+  // Any number of earlier ones, in any order, and text that is only a finish.
+  assert.equal(withFinish("151 #25 · Holo · Normal", "Reverse holo"), b);
+  assert.equal(withFinish("151 #25 · Normal · Holo", "Reverse holo"), b);
+  assert.equal(withFinish("Holo", "Normal"), "Normal");
+  assert.equal(withFinish("Holo · Normal", "Holo"), "Holo");
+  assert.equal(withFinish("", "Holo"), "Holo");
+  assert.equal(finishIn("Holo", ["Normal", "Holo"]), "Holo");
   assert.equal(finishIn(b, ["Holo", "Reverse holo"]), "Reverse holo");
   assert.equal(finishIn("151 #25", ["Holo"]), "");
 });

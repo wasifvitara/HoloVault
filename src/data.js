@@ -1,6 +1,7 @@
 import Dexie from "dexie";
 import seed from "./seed.json";
 import fx from "./fx.json";
+import { checkRow, isCardId } from "./schema.js";
 export const db = new Dexie("HoloVault");
 db.version(1).stores({
   items: "id",
@@ -286,29 +287,62 @@ export async function cloudDrop(id) {
 // in a name can leave behind.
 export const urlText = (s) =>
   encodeURIComponent(String(s ?? "").replace(/\p{Surrogate}/gu, "\uFFFD"));
-export async function json(url) {
+// max: refuse a longer answer, in bytes, without holding all of it.
+export async function json(url, max = 0) {
   const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
   if (!res.ok) throw Error("No results available");
-  return res.json();
+  if (!max) return res.json();
+  const reader = res.body.getReader(),
+    text = new TextDecoder();
+  let out = "",
+    size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return JSON.parse(out + text.decode());
+    size += value.length;
+    if (size > max) {
+      reader.cancel().catch(() => {});
+      throw Error("Answer too large");
+    }
+    out += text.decode(value, { stream: true });
+  }
 }
 const api = "https://api.tcgdex.net/v2/en/cards";
-// Only values shaped like a catalogue id are ever looked up. A reference that
-// arrived with a restored or synced item and is anything else stays here.
-const CARD_ID = /^[A-Za-z0-9._!?-]{2,40}$/;
+// A card as the backup accepts it, or an error: whatever is shown or cached can
+// then always be backed up and restored. Only values shaped like a catalogue id
+// are looked up. A reference that arrived with a restored or synced item and is
+// anything else stays here.
 export async function card(id) {
-  if (!CARD_ID.test(id)) throw Error("Not a catalogue id");
-  const c = await json(api + "/" + encodeURIComponent(id));
-  return { ...c, set: c.set.name };
+  if (!isCardId(id)) throw Error("Card unavailable");
+  const c = await json(api + "/" + encodeURIComponent(id), 262144);
+  try {
+    if (c.id !== id || !c.name || !c.localId) throw Error();
+    if (c.image != null && typeof c.image !== "string") throw Error();
+    return checkRow("cards", { ...c, set: c.set.name });
+  } catch {
+    throw Error("Card unavailable");
+  }
 }
+const short = (v, max) => typeof v === "string" && !!v && v.length <= max;
 export async function search(q) {
-  const [name, num] = q.trim().split(/\s*#/);
+  const [name, num = ""] = String(q).slice(0, 200).split("#");
   const a = await json(
     api +
       "?name=" +
-      urlText(name) +
-      (num ? "&localId=" + urlText(num) : ""),
+      urlText(name.trim()) +
+      (num.trim() ? "&localId=" + urlText(num.trim()) : ""),
   );
-  return a.slice(-80).reverse();
+  if (!Array.isArray(a)) throw Error("No results available");
+  return a
+    .filter((c) => isCardId(c?.id) && short(c.name, 200) && short(c.localId, 32))
+    .slice(-80)
+    .reverse()
+    .map(({ id, name, localId, image }) => ({
+      id,
+      name,
+      localId,
+      ...(short(image, 300) && { image }),
+    }));
 }
 export async function refresh(ids) {
   const r = await json(
@@ -317,7 +351,7 @@ export async function refresh(ids) {
   if (!r.rates.EUR || !r.rates.USD) throw Error();
   await db.meta.put({ ...r, id: "rates" });
   let count = 0;
-  const wanted = [...new Set(ids)].filter((id) => CARD_ID.test(id));
+  const wanted = [...new Set(ids)].filter(isCardId);
   const queue = [...wanted];
   await Promise.all(
     Array.from({ length: 3 }, async () => {
@@ -354,22 +388,62 @@ export async function refresh(ids) {
     await db.meta.put({ id: "checked", time: Date.now() });
   return count;
 }
-export async function readPhoto(photo) {
-  const { createWorker } = await import("tesseract.js");
-  const root = location.origin + "/ocr/";
-  const worker = await createWorker("eng", 1, {
-    workerPath: root + "worker.min.js",
-    corePath: root + "tesseract-core-lstm.wasm.js",
-    langPath: root.slice(0, -1),
-    workerBlobURL: false,
+// Runs `work(worker)` with one OCR worker and always ends that worker. After a
+// minute it is stopped, wherever it has got to, and `slow` is set on the error.
+// wanted: asked once more just before the worker starts.
+const LIMIT = 60000;
+async function ocr(work, wanted = () => true) {
+  let thread, timer;
+  const stopped = new Promise((_, no) => {
+    timer = setTimeout(
+      () => no(Object.assign(Error("Reading took too long"), { slow: true })),
+      LIMIT,
+    );
   });
+  let over = false;
+  const run = async () => {
+    const { createWorker } = await import("tesseract.js");
+    if (over || !wanted())
+      throw Object.assign(Error("No longer wanted"), { closed: true });
+    const root = location.origin + "/ocr/";
+    // The library hands its worker over only once everything is loaded, so one
+    // stuck while loading could not be ended. It is created before the call
+    // returns, which is when it is noted here.
+    const Real = globalThis.Worker;
+    globalThis.Worker = class extends Real {
+      constructor(...args) {
+        super(...args);
+        thread = this;
+      }
+    };
+    let ready, failed;
+    const broken = new Promise((_, no) => (failed = no));
+    try {
+      ready = createWorker("eng", 1, {
+        workerPath: root + "worker.min.js",
+        corePath: root + "tesseract-core-lstm.wasm.js",
+        langPath: root.slice(0, -1),
+        workerBlobURL: false,
+        errorHandler: (e) => failed(Error(String(e))),
+      });
+    } finally {
+      globalThis.Worker = Real;
+    }
+    return Promise.race([ready.then(work), broken]);
+  };
   try {
-    await worker.setParameters({ tessedit_pageseg_mode: "11" });
-    return (await worker.recognize(photo)).data.text;
+    return await Promise.race([run(), stopped]);
   } finally {
-    await worker.terminate();
+    over = true;
+    clearTimeout(timer);
+    thread?.terminate();
   }
 }
+export const readPhoto = (photo) =>
+  ocr(async (worker) => {
+    await worker.setParameters({ tessedit_pageseg_mode: "11" });
+    return (await worker.recognize(photo)).data.text;
+  });
 // ---- Reading a card -----------------------------------------------------
 // The bands that identify a Pokémon card, as fractions of a photo it fills, and
 // how each is prepared. All tuning is here: raise READING with any change, so
@@ -390,55 +464,47 @@ const BANDS = [
 // Resolves with { name: [text], number: [text], whole, width, height }, one text
 // per band. `enough(result)` says whether the bands gave something; if not, the
 // whole photo is read too, since the card may not fill the frame.
-export async function readCard(photo, enough) {
-  const { createWorker } = await import("tesseract.js");
-  const root = location.origin + "/ocr/";
+export async function readCard(photo, enough, wanted) {
   const img = await createImageBitmap(photo);
-  let worker;
   try {
-    worker = await createWorker("eng", 1, {
-      workerPath: root + "worker.min.js",
-      corePath: root + "tesseract-core-lstm.wasm.js",
-      langPath: root.slice(0, -1),
-      workerBlobURL: false,
-    });
-    const out = {
-      name: [],
-      number: [],
-      whole: "",
-      width: img.width,
-      height: img.height,
-    };
-    const canvas = document.createElement("canvas");
-    for (const { of, box, tall, contrast, mode } of BANDS) {
-      const [x, y, w, h] = box,
-        k = Math.min(8, Math.max(1, tall / img.height));
-      canvas.width = Math.max(1, Math.round(img.width * w * k));
-      canvas.height = Math.max(1, Math.round(img.height * h * k));
-      const g = canvas.getContext("2d");
-      g.imageSmoothingQuality = "high";
-      g.filter = "grayscale(1) contrast(" + contrast + ")";
-      g.drawImage(
-        img,
-        img.width * x,
-        img.height * y,
-        img.width * w,
-        img.height * h,
-        0,
-        0,
-        canvas.width,
-        canvas.height,
-      );
-      await worker.setParameters({ tessedit_pageseg_mode: mode });
-      out[of].push((await worker.recognize(canvas)).data.text);
-    }
-    if (!enough(out)) {
-      await worker.setParameters({ tessedit_pageseg_mode: "11" });
-      out.whole = (await worker.recognize(photo)).data.text;
-    }
-    return out;
+    return await ocr(async (worker) => {
+      const out = {
+        name: [],
+        number: [],
+        whole: "",
+        width: img.width,
+        height: img.height,
+      };
+      const canvas = document.createElement("canvas");
+      for (const { of, box, tall, contrast, mode } of BANDS) {
+        const [x, y, w, h] = box,
+          k = Math.min(8, Math.max(1, tall / img.height));
+        canvas.width = Math.max(1, Math.round(img.width * w * k));
+        canvas.height = Math.max(1, Math.round(img.height * h * k));
+        const g = canvas.getContext("2d");
+        g.imageSmoothingQuality = "high";
+        g.filter = "grayscale(1) contrast(" + contrast + ")";
+        g.drawImage(
+          img,
+          img.width * x,
+          img.height * y,
+          img.width * w,
+          img.height * h,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+        );
+        await worker.setParameters({ tessedit_pageseg_mode: mode });
+        out[of].push((await worker.recognize(canvas)).data.text);
+      }
+      if (!enough(out)) {
+        await worker.setParameters({ tessedit_pageseg_mode: "11" });
+        out.whole = (await worker.recognize(photo)).data.text;
+      }
+      return out;
+    }, wanted);
   } finally {
     img.close();
-    await worker?.terminate();
   }
 }

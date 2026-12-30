@@ -4,6 +4,7 @@
 import { chromium } from "playwright";
 import { preview } from "vite";
 import assert from "node:assert/strict";
+import { checkRow } from "../src/schema.js";
 
 const server = await preview({
   preview: { host: "127.0.0.1", port: 4192, strictPort: true },
@@ -76,6 +77,31 @@ const remote = {
   },
 };
 
+// Answers no card should be made from, by the name that finds each one.
+const broken = {
+  "zz10-1": ["Wrongid", { id: "zz10-2" }],
+  "zz11-1": ["Objectname", { name: { en: "Objectname" } }],
+  "zz12-1": ["Objectset", { set: { name: { en: "x" } } }],
+  "zz13-1": ["Numberpicture", { image: 5 }],
+  "zz14-1": ["Largecard", { description: "x".repeat(100000) }],
+  "zz15-1": ["Hugecard", { description: "x".repeat(3000000) }],
+  "zz16-1": ["Nullcard", null],
+};
+for (const [id, [name, change]] of Object.entries(broken))
+  remote[id] = {
+    name,
+    localId: "1",
+    set: { id: id.slice(0, 4), name: "Broken Set" },
+    variants: one,
+    answer: change && {
+      id,
+      name,
+      localId: "1",
+      set: { name: "Broken Set" },
+      ...change,
+    },
+  };
+
 const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
 const p = await ctx.newPage();
 p.setDefaultTimeout(8000);
@@ -87,17 +113,27 @@ p.on("request", (r) => {
   if (/\/catalogue-[^/]*\.js$/.test(r.url())) indexLoads++;
 });
 let reachable = true;
+// While set, answers from the catalogue wait for it.
+let gate = null;
+const hold = () => {
+  let open;
+  gate = new Promise((ok) => (open = ok));
+  return () => ((gate = null), open());
+};
 await ctx.route(
   (url) =>
     url.origin !== new URL(root).origin && /^https?:$/.test(url.protocol),
-  (route) => {
+  async (route) => {
     const url = new URL(route.request().url());
     calls.push(url.href);
+    await gate;
     if (!reachable || url.hostname !== "api.tcgdex.net") return route.abort();
     const id = decodeURIComponent(url.pathname.split("/cards/")[1] || "");
     const brief = ([id, c]) => ({ id, name: c.name, localId: c.localId });
     const body = id
-      ? remote[id] && { id, ...remote[id] }
+      ? remote[id] && "answer" in remote[id]
+        ? remote[id].answer
+        : remote[id] && { id, ...remote[id] }
       : Object.entries(remote)
           .filter(
             ([, c]) =>
@@ -108,21 +144,35 @@ await ctx.route(
           )
           .map(brief);
     return route.fulfill({
-      status: body ? 200 : 404,
+      status: body || remote[id] ? 200 : 404,
       headers: { "access-control-allow-origin": "*" },
       contentType: "application/json",
-      body: JSON.stringify(body || {}),
+      body: JSON.stringify(body ?? null),
     });
   },
 );
-// Each read of a photo starts one OCR worker.
-await p.addInitScript(() => {
-  window.workers = 0;
+// Each read of a photo starts one OCR worker. With window.stall set, it gets
+// nothing to do until window.resume() is called.
+await ctx.addInitScript(() => {
+  window.workers = window.ended = 0;
+  const waiting = [];
+  window.resume = () => {
+    window.stall = false;
+    waiting.splice(0).forEach((send) => send());
+  };
   const Real = window.Worker;
   window.Worker = class extends Real {
     constructor(...args) {
       super(...args);
       window.workers++;
+    }
+    postMessage(...args) {
+      if (window.stall) waiting.push(() => super.postMessage(...args));
+      else super.postMessage(...args);
+    }
+    terminate() {
+      window.ended++;
+      super.terminate();
     }
   };
 });
@@ -400,8 +450,55 @@ try {
   await capture("Pikachu", "025/165", { margin: 0.2 });
   await identify();
   assert.equal(await field("Name on the card").inputValue(), "Pikachu");
+  // The strips are not where it was read, so they are not shown as if they were.
+  await panel
+    .getByText(/came from the text of the whole photo, not the top/)
+    .waitFor();
+  assert.equal(
+    await panel.getByRole("img", { name: /^Top of your photo/ }).count(),
+    0,
+  );
   await close();
-  ok("the whole photo is read when the bands miss");
+  ok("the whole photo is read when the bands miss, and that is said");
+
+  // ---- A noisy reading matched to a real name ----
+  await capture("Pikachul", "025/165");
+  await identify();
+  assert.equal(await field("Name on the card").inputValue(), "Pikachu");
+  await panel
+    .getByText("Name was read as “Pikachul”; closest is Pikachu")
+    .waitFor();
+  assert.equal(
+    await panel.getByText("Name matches", { exact: true }).count(),
+    0,
+  );
+  // A name the owner types is theirs, and can match.
+  await field("Name on the card").fill("pikachu");
+  await panel.getByText("Name matches", { exact: true }).waitFor();
+  // The list never lags behind the boxes: checked before anything else can run.
+  const instant = await panel.evaluate((el) => {
+    const box = el.querySelector("input[placeholder]");
+    const put = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    ).set;
+    return ["58/102", "58/999", "025/165"].map((v) => {
+      put.call(box, v);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      return el.querySelector(".idName + small")?.textContent || "none";
+    });
+  });
+  assert.deepEqual(instant, ["Base Set · #58", "none", "151 · #025"]);
+  assert.equal(
+    await field("Name on the card").getAttribute("maxlength"),
+    "100",
+  );
+  assert.equal(
+    await field("Number on the card").getAttribute("maxlength"),
+    "20",
+  );
+  await close();
+  ok("evidence says what was read, and the list keeps up with the boxes");
 
   // ---- Online, only when asked ----
   calls.length = 0;
@@ -449,6 +546,99 @@ try {
   assert((await table("cards")).some((c) => c.id === "zz01-007"));
   await close();
   ok("the online step sends the name and number, after its button");
+
+  // ---- Answers that cannot be used ----
+  const cached = (await table("cards")).length;
+  await capture("Pikachu", "");
+  await identify();
+  for (const [name] of Object.values(broken)) {
+    await field("Name on the card").fill(name);
+    await field("Number on the card").fill("1");
+    await send().click();
+    await panel
+      .getByText(
+        name === "Hugecard"
+          ? /Could not reach TCGdex|Card unavailable/
+          : /^\s*Card unavailable/,
+      )
+      .waitFor();
+    assert.equal(await button("Use this printing").count(), 0, name);
+  }
+  await button("Hide card match").click();
+  await field("Name").fill("Wrongid");
+  await button("Match printing online").click();
+  await p.locator(".strip button", { hasText: "zz10-1" }).click();
+  await p
+    .locator("aside[role=status]", { hasText: "Card unavailable" })
+    .waitFor();
+  assert.equal((await values())[1], "");
+  assert.equal((await table("cards")).length, cached);
+  await close();
+  ok("a card with a wrong id, wrong types or a huge answer is unavailable");
+
+  // ---- Late answers ----
+  await capture("Zorblax", "007/250");
+  await identify();
+  let release = hold();
+  await send().click();
+  await panel.getByText("Looking online", { exact: true }).waitFor();
+  await field("Number on the card").fill("35");
+  await send().waitFor();
+  release();
+  await p.waitForTimeout(400);
+  assert.equal(await button("Use this printing").count(), 0);
+  await head("Nothing on this phone fits “Zorblax” 35");
+  // The answer to the question now asked does count.
+  await send().click();
+  await panel
+    .locator(".idName + small", { hasText: "Third New Set · #035" })
+    .waitFor();
+
+  // Accepting while the write is held up, then changing category.
+  const lock = () =>
+    p.evaluate(
+      () =>
+        new Promise((ready) => {
+          indexedDB.open("HoloVault").onsuccess = (e) => {
+            const db = e.target.result;
+            let on = true;
+            window.unlock = () => (on = false);
+            const store = db
+              .transaction("cards", "readwrite")
+              .objectStore("cards");
+            const spin = () => {
+              ready();
+              if (on) store.count().onsuccess = spin;
+              else db.close();
+            };
+            store.count().onsuccess = spin;
+          };
+        }),
+    );
+  await lock();
+  await button("Use this printing").click();
+  assert(await button("Use this printing").isDisabled());
+  assert(await field("Number on the card").isDisabled());
+  await p.getByLabel("Category").selectOption("Game");
+  await p.evaluate(() => window.unlock());
+  await p.waitForTimeout(400);
+  assert.deepEqual(await values(), ["", "", "Unchecked"]);
+  await close();
+
+  // The manual strip follows the same rules.
+  await capture("Zorblax", "");
+  await field("Name").fill("Zorblax");
+  release = hold();
+  await button("Match printing online").click();
+  await field("Name").fill("Zorb");
+  release();
+  await p.waitForTimeout(300);
+  assert.equal(
+    await p.locator(".strip button", { hasText: "zz01" }).count(),
+    0,
+  );
+  await close();
+  ok("an answer to earlier words, or for another category, is dropped");
 
   // ---- No connection ----
   for (const how of ["unreachable", "offline"]) {
@@ -526,8 +716,92 @@ try {
   await text.waitFor({ timeout: 60000 });
   assert.match(await text.inputValue(), /Pikachu/);
   assert.deepEqual(await values(), ["", "", "Unchecked"]);
+  p.once("dialog", (d) => d.accept());
+  await p.locator(".sheet .strip button", { hasText: "Remove" }).click();
+  await text.waitFor({ state: "detached" });
   await close();
-  ok("other categories read text only");
+  ok("other categories read text only, and it goes with its photo");
+
+  // ---- The life of a reading ----
+  await p.reload();
+  let openIndexFile;
+  const waiting = new Promise((ok) => (openIndexFile = ok));
+  const chunk = /\/catalogue-[^/]*\.js$/;
+  await p.route(chunk, async (route) => {
+    await waiting;
+    await route.continue();
+  });
+  await capture("Pikachu", "025/165");
+  await button("Identify card").click();
+  await p.getByText("Reading the card", { exact: true }).waitFor();
+  await close();
+  openIndexFile();
+  await p.waitForTimeout(500);
+  assert.equal(await p.evaluate(() => window.workers), 0);
+  await p.unroute(chunk);
+  ok("nothing is read for an editor that has closed");
+
+  await capture("Pikachu", "025/165");
+  await field("Name").fill("Read twice");
+  await button("Save item").click();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  const reopen = async () => {
+    await button("Collection").click();
+    await p.locator(".grid button", { hasText: "Read twice" }).click();
+    await button("Identify card").click();
+    await p.getByText("Reading the card", { exact: true }).waitFor();
+  };
+  await p.evaluate(() => (window.stall = true));
+  await reopen();
+  await p.waitForFunction(() => window.workers === 1);
+  await button("Hide card match").click();
+  await button("Identify card").click();
+  await field("Close").click();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  await reopen();
+  await p.waitForTimeout(300);
+  assert.equal(await p.evaluate(() => window.workers), 1);
+  await p.evaluate(() => window.resume());
+  await panel.waitFor({ timeout: 60000 });
+  assert.equal(await field("Number on the card").inputValue(), "025/165");
+  assert.deepEqual(
+    await p.evaluate(() => [window.workers, window.ended]),
+    [1, 1],
+  );
+  await field("Close").click();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  ok("a photo being read is not read a second time");
+
+  await p.clock.install();
+  await p.reload();
+  await p.locator("nav").waitFor();
+  await p.evaluate(() => (window.stall = true));
+  await capture("Pikachu", "025/165");
+  await button("Identify card").click();
+  await p.waitForFunction(() => window.workers === 1);
+  await p.clock.fastForward(55000);
+  assert.equal(await panel.count(), 0);
+  await p.clock.fastForward(6000);
+  await panel
+    .getByText(/took longer than a minute, so it was stopped/)
+    .waitFor();
+  assert.deepEqual(
+    await p.evaluate(() => [window.workers, window.ended]),
+    [1, 1],
+  );
+  // Typing still works, and asking again starts afresh.
+  await field("Name on the card").fill("Pikachu");
+  await field("Number on the card").fill("025/165");
+  await head("Possible match");
+  await p.evaluate(() => (window.stall = false));
+  await button("Hide card match").click();
+  await identify();
+  assert.equal(await field("Number on the card").inputValue(), "025/165");
+  await close();
+  ok("a reading is stopped after a minute and that is said");
+
+  // Whatever was cached in all of this can be backed up.
+  for (const c of await table("cards")) checkRow("cards", c);
 
   assert.deepEqual(errors, []);
   console.log("identify UI tests passed: " + passed);

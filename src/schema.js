@@ -12,8 +12,12 @@ export const MAX_PHOTOS = 24;
 const bad = (path) => {
   throw new BackupError("invalid", path);
 };
-// Cards and watch rules use catalogue ids, which contain dots.
-const ID = /^[A-Za-z0-9._:-]{1,64}$/;
+// Cards and watch rules use catalogue ids, which contain dots. The one rule for
+// them: what is looked up, listed in the index, cached, watched or restored. The
+// Android shell applies the same characters, and refuses "..", to its watch list.
+const CARD_ID = /^[A-Za-z0-9._-]{2,40}$/;
+export const isCardId = (v) =>
+  typeof v === "string" && CARD_ID.test(v) && !v.includes("..");
 // Items and photos: the cloud's own rule, so whatever restores can also sync.
 const ROW_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -35,7 +39,7 @@ const num = (v, p, min = -1e15, max = 1e15) =>
   typeof v === "number" && Number.isFinite(v) && v >= min && v <= max
     ? v
     : bad(p);
-const id = (v, p) => (typeof v === "string" && ID.test(v) ? v : bad(p));
+const id = (v, p) => (isCardId(v) ? v : bad(p));
 const rowId = (v, p) =>
   typeof v === "string" && ROW_ID.test(v) ? v : bad(p);
 // A real calendar date: 2026-11-31 rolls over to December and so differs.
