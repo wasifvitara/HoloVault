@@ -2,6 +2,14 @@
 
 A local-first Android collection tracker. See [the product requirements and current scope](PRD.md) and [the engineering handoff](CLAUDE.md).
 
+## What changed in 0.5
+
+Scanning got more trustworthy. Everything here runs on the phone and needs no new permission.
+
+- **Photo checks.** Each photo is measured for blur, glare, darkness and size. A photo that would make a card hard to judge gets a labelled badge and one line offering to retake or replace just that photo, or to keep it. The limits are deliberately cautious and still provisional: they were set with generated pictures, not yet with a real collection.
+- **Binder pages you can come back to.** A page is saved as a draft the moment you choose it. You can close the sheet or the app and resume it from Scan, replace a single pocket with a new photo, and adjust the cut (the margin around each pocket and the position of the whole grid). Saving creates one draft item per selected pocket, in order, and cannot lose or duplicate them if it is interrupted.
+- **Identify card.** For a Pokémon card, the app reads the name and collector number from the front, shows what it read with the strips it read from, and proposes the exact printing with its reasons. Nothing is filled in until you tap "Use this printing". The small number is often not read, so the number box is always there to type into: with a read name and a typed number, the right printing came first in 24 or 25 of 25 test pictures. Matching uses an index of about 21,400 English cards bundled with the app, so it works with no connection. A catalogue search happens only from a button that says what it sends (the name and number, never the photo). A printing with several finishes asks which one you have.
+
 ## What changed in 0.4
 
 Install over 0.2 with the same signing identity. Your collection stays in place. The first start after the update shows "Preparing your collection" while photos move out of item records into their own storage, one item at a time. It happens once, and if you close the app part-way it carries on from where it stopped. On the test emulator a vault of 150 items and 217 photos took about ten seconds.
@@ -51,13 +59,15 @@ npm test
 
 The first build downloads public starter thumbnails and copies the local OCR worker, WASM and English data from npm. Tests need Google Chrome and use temporary browser profiles. The browser preview is a test harness. Android camera, system prompts, notifications, the app lock and document export require the APK.
 
-`npm test` builds without cloud settings and runs the backup container tests, the sync encryption tests, the Android bridge tests, the database-level backup and storage tests and the interface suite. `npm run test:scale` measures a 1,000 item vault and takes longer. `npm run test:sync` runs two simulated phones against a local Supabase stack and needs Docker; the server's own tests are described in [supabase/README.md](supabase/README.md). `node test/inspect.mjs` decrypts a backup on a computer and prints a content digest, which is how two backups are compared exactly.
+`npm test` builds without cloud settings and runs the backup container tests, the sync encryption tests, the Android bridge tests, the photo measurement and card matching tests, the database-level backup and storage tests, the interface suite and the scanning and card identification suites. `npm run test:scale` measures a 1,000 item vault and takes longer. `npm run test:sync` runs two simulated phones against a local Supabase stack and needs Docker; the server's own tests are described in [supabase/README.md](supabase/README.md). `node test/inspect.mjs` decrypts a backup on a computer and prints a content digest, which is how two backups are compared exactly.
+
+`node catalogue.mjs` refreshes `src/catalogue.json`, the bundled index of English cards and sets, from the public TCGdex catalogue in two requests. Run it by hand when new sets come out. It is never run by a build or a test.
 
 Builds create an ignored signing keystore and password under .local on the first run. Preserve both securely, separate from the repository. Use the same signing key for updates and increment versionCode. Every fresh clone produces a different key unless you restore the private files. Never publish those files. The build verifies the APK signature.
 
 ## Privacy and data
 
-Inventory and photos use private WebView IndexedDB on the device. Camera scratch space is private and cleared after use. No advertising, analytics or developer keys. Public lookups disclose search terms, card IDs and IP addresses to their respective services. Only values shaped like a catalogue ID are ever looked up. eBay links open the external browser with the search terms.
+Inventory and photos use private WebView IndexedDB on the device. Camera scratch space is private and cleared after use. No advertising, analytics or developer keys. Photos are measured and read on the device and are never sent anywhere. Public lookups disclose search terms, card IDs and IP addresses to their respective services. Only values shaped like a catalogue ID are ever looked up. eBay links open the external browser with the search terms.
 
 Backups are encrypted on the device with AES-256-GCM under a key derived from your passphrase with PBKDF2-HMAC-SHA256 at 600,000 iterations. The file is authenticated in chunks, so a truncated, reordered or altered backup is rejected. The strength of a backup is the strength of its passphrase. There is no recovery path for a forgotten one.
 
@@ -66,6 +76,10 @@ Cloud sync, when on, uses the same primitives: a random vault key is wrapped und
 Android cloud backup and device-to-device transfer are switched off for this app. The collection moves only through its own encrypted backups and, if you turn it on, its own encrypted sync. There is no separate database encryption key: the local database is protected by Android's app sandbox, the device lock and the app lock, so keep a device lock enabled.
 
 ## Known limits
+
+- Reading a card's printed text is unreliable for the small collector number: on 25 clean catalogue pictures it was read 17 times, and far less often with tilt, blur or a card that does not fill the frame. Typing the number is the expected path. Full-art cards are the hardest.
+- Photo checks have not been tuned on real photos. If good photos get a badge, the limits in `src/quality.js` need loosening.
+- The bundled card index is as new as its last refresh. Newer sets are found through the online step until `node catalogue.mjs` is run again.
 
 - Fingerprint unlock, camera capture, long background runs and TalkBack have been exercised on an Android 16 emulator, not on a physical phone. Sync was exercised on the emulator against the hosted project and between two simulated phones, not between two physical phones.
 - Passphrases are typed into a web field. While Android's "Show passwords" setting is on (the default), an accessibility service you have enabled can read what you type there, as it can on web pages.
