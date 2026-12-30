@@ -80,9 +80,13 @@ export function value(i) {
 
 // ---- Vault writes -------------------------------------------------------
 // Every item and photo change goes through these, so the change and its
-// outbox entry commit together or not at all. With sync off nothing is queued.
+// outbox entry commit together or not at all. With sync off nothing is queued,
+// unless it was only paused: then the queue is what lets it pick up again.
 const VAULT = () => [db.items, db.photos, db.thumbs, db.outbox, db.syncstate];
-const syncing = async () => (await db.syncstate.get("config"))?.enabled === true;
+async function syncing() {
+  const c = await db.syncstate.get("config");
+  return c?.enabled === true || c?.paused === true;
+}
 // One entry per row: a later change replaces the earlier mark. The stamp lets
 // the sync loop clear an entry only if the row has not changed again since.
 // `at` orders the queue; `item` lets a photo wait for the item that owns it.
@@ -90,8 +94,18 @@ let marked = null;
 export const onMark = (fn) => {
   marked = fn;
 };
-export const mark = (kind, key, op, item) => {
+// Stops a sync run, if the sync code is loaded and one is going. Resolves once
+// nothing more will be sent.
+let halted = null;
+export const onHalt = (fn) => {
+  halted = fn;
+};
+export const haltSync = async () => halted?.();
+export const mark = async (kind, key, op, item) => {
   marked?.();
+  // `unsent`: this phone deleted a photo it had not finished sending, so the
+  // cloud may never have had it.
+  const was = op === "del" && kind === "photo" && (await db.outbox.get([kind, key]));
   return db.outbox.put({
     kind,
     key,
@@ -99,6 +113,7 @@ export const mark = (kind, key, op, item) => {
     stamp: uid(),
     at: Date.now(),
     ...(item && { item }),
+    ...((was?.op === "put" || was?.unsent) && { unsent: true }),
   });
 };
 
@@ -237,7 +252,7 @@ export async function cloudPut(row, shas, floor = 0) {
     const r = have.get(id);
     if (r?.sha256 !== shas[id]) {
       if (!r && (await db.photos.get(id)))
-        throw new Error("Photo belongs to another item");
+        throw new PhotoListError("owned", row.id);
       await db.photos.put({ id, item: row.id, bytes: 0, sha256: shas[id] });
     } else if (r.blob) continue;
     wanted.push(id);

@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import { existsSync, readFileSync } from "node:fs";
+import { cloudSettings } from "./cloud-settings.mjs";
 import pkg from "./package.json" with { type: "json" };
 
 // The optional cloud copy: { url, key } from .local/cloud.json (never tracked),
@@ -7,28 +8,11 @@ import pkg from "./package.json" with { type: "json" };
 function cloudConfig() {
   if (process.env.HOLO_CLOUD === "off") return null;
   const file = new URL("./.local/cloud.json", import.meta.url);
-  const { url, key } = existsSync(file)
-    ? JSON.parse(readFileSync(file, "utf8"))
-    : { url: process.env.HOLO_CLOUD_URL, key: process.env.HOLO_CLOUD_KEY };
-  if (!url && !key) return null;
-  if (
-    typeof url !== "string" ||
-    !/^(https:\/\/[a-z0-9]{20}\.supabase\.co|http:\/\/127\.0\.0\.1:\d{1,5})$/.test(url)
-  )
-    throw new Error("Cloud address refused: expected https://<project>.supabase.co");
-  if (typeof key !== "string" || !key || !isPublic(key))
-    throw new Error("Cloud key refused: only the publishable key may be built in");
-  return { url, key };
-}
-// The secret key would give anyone holding the APK the whole project.
-function isPublic(key) {
-  if (/^sb_publishable_[\w-]+$/.test(key)) return true;
-  try {
-    const claims = JSON.parse(Buffer.from(key.split(".")[1], "base64url").toString());
-    return claims.role === "anon";
-  } catch {
-    return false;
-  }
+  return cloudSettings(
+    existsSync(file)
+      ? JSON.parse(readFileSync(file, "utf8"))
+      : { url: process.env.HOLO_CLOUD_URL, key: process.env.HOLO_CLOUD_KEY },
+  );
 }
 const cloud = cloudConfig();
 

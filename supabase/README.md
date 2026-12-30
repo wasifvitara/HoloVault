@@ -65,6 +65,24 @@ use random ones.
 budgeting hint and is not authenticated. Put the real deletion state, and the item id, inside what
 the encryption authenticates, and trust only that.
 
+**Item payload.** What the phone seals inside `data`. The server never sees it, so this is an agreement
+between versions of the app:
+
+```json
+{ "v": 1, "r": 7, "t": 1767052800000, "d": { "id": "...", "photoIds": ["..."] }, "p": { "<photo id>": "<sha256>" } }
+```
+
+- `v`: format number, now 1. Raise it for any change an older app must not write over.
+- `r`: the item's own revision, raised by the phone on every change. It is what detects a rollback,
+  because the server's `rev` is not authenticated.
+- `t`: when it was sealed, in milliseconds.
+- `d`: the item, or null for a deletion. `d.id` must be the row's id.
+- `p`: the SHA-256 of each unencrypted photo, with exactly the ids in `d.photoIds`. Empty for a deletion.
+
+A reader leaves the row alone, as "needs a newer version", if `v` is higher than it knows, if there is
+any field it does not know at any level, or if a photo id is listed twice. Dropping an unknown field
+instead would erase it for every phone the next time the item was written back.
+
 **Size of an envelope.** Limits count the UTF-8 bytes of PostgreSQL's JSON text, which has a space
 after each `:` and `,`. For ASCII base64 values that need no escaping, that is the length of compact
 JSON plus 5.
@@ -257,6 +275,9 @@ and register cycle.
 
 1. Encrypt. Keep the exact bytes until step 4 succeeds, so a retry sends the same thing.
 2. `push_photo(id, bytes, sha256, false, epoch)`. If it answers `uploaded: true`, stop: it is done.
+   - `conflict` with `uploaded: false`: an attempt nobody finished. Delete, tombstone and register again.
+   - `conflict` with `uploaded: true`: a different photo is stored under this id, and an item may rely
+     on it. Do not delete it. Keep this one on the phone and tell the owner.
 3. `POST` the bytes with `Content-Type: application/octet-stream`. Do not send `x-upsert`.
    - 409 `KeyAlreadyExists`: an earlier attempt landed. Go to step 4.
    - 403: no live pending row. Another request may have confirmed or tombstoned it. Check `photo_status`.
@@ -275,6 +296,12 @@ After a crash, start again from step 2. Every step can be repeated.
 
 If you stop between 2 and 3, the row still counts towards the budget and refuses new uploads until
 step 3 is done. A tombstoned id can be registered again.
+
+The app waits 30 days between steps 1 and 2. Another phone may have edited the item before it had
+received the photo: then the item comes back, and the object is still there to download. If the item
+returns within that time the photo's deletion is dropped. It does not wait when the photo budget is
+full. A phone that disconnects forgets its waiting deletions, so those photos stay until a reset or
+until another phone removes them.
 
 ### Reset
 
@@ -361,10 +388,14 @@ Use `statusCode` from the body when it is present, otherwise the HTTP status. Do
 Body: `{"code","error_code","msg"}`. Wrong password: 400 `invalid_credentials`. Signup: 422
 `signup_disabled`. Anonymous sign-in: 422 `anonymous_provider_disabled`.
 
+Read `error_code` first: `code` can be just the HTTP status. When a refresh fails, only
+`refresh_token_not_found`, `refresh_token_already_used`, `session_not_found`, `session_expired` and
+`user_banned` end the session. Keep it after anything else, and try again later.
+
 ### Retrying
 
 Network failures, 429 and 5xx: retry the same request with exponential backoff. Every sequence above
-is safe to repeat.
+is safe to repeat. Honour `Retry-After`, in seconds or as a date, up to an hour.
 
 ## 7. Local stack and hosted Supabase
 

@@ -574,3 +574,6 @@ await test("content hash", async () => {
 });
 
 console.log("sync crypto tests passed: " + passed);
+
+// Run here so that `npm test` covers what may be built into the app.
+await import("./cloud/settings.mjs");

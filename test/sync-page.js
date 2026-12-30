@@ -22,13 +22,14 @@ const attempt = async (fn) => {
 };
 
 export const connect = (email, password) => attempt(() => sync.connect(email, password));
-export const adoptSession = (s) => db.syncstate.put({ id: "auth:session", ...s });
+export const adoptSession = (s) => db.syncstate.put({ id: "auth:session", origin: cloud.origin, ...s });
 export const session = async () => !!(await cloud.currentSession());
 export const expire = () => db.syncstate.update("auth:session", { expires_at: 0 });
 export const join = (passphrase, create) =>
   attempt(async () => {
     const r = await sync.resume();
     if (!r) throw Error("no session");
+    if (r.vault === "bound") return r;
     await (r.vault === "new" ? sync.createVault : sync.openVault)(passphrase);
     return { vault: r.vault, preview: await sync.preview() };
   });
@@ -41,7 +42,14 @@ export async function syncNow() {
   return status();
 }
 export const start = () => void sync.start();
+// A run nobody asked for, as the timer and the app coming into view cause.
+export async function auto() {
+  await sync.start();
+  return status();
+}
 export const turnOff = () => sync.turnOff();
+export const disconnect = () => sync.disconnect();
+export const retryAfter = (list, now) => list.map((t) => cloud.retryAfter(t, now));
 // As the panel does: the epoch is fixed when the owner asks, and kept for retries.
 export async function shown() {
   const config = await db.syncstate.get("config");
@@ -57,7 +65,9 @@ export const setEgress = (bytes) =>
 
 export async function status() {
   const s = (await db.syncstate.get("status")) || {};
-  return { state: s.state, reason: s.reason, limits: s.limits, tries: s.tries, next: s.next, queued: await db.outbox.count() };
+  // Photo deletions wait for weeks, and are not changes waiting to be sent.
+  const held = await db.outbox.filter((e) => e.kind === "photo" && e.op === "del").count();
+  return { state: s.state, reason: s.reason, limits: s.limits, tries: s.tries, next: s.next, queued: (await db.outbox.count()) - held, held };
 }
 
 // ---- Vault edits, through the app's own write helpers
@@ -128,16 +138,22 @@ export async function backupRoundTrip(passphrase) {
   await backup.commitRestore({ session: s.session });
 }
 
-// A row sealed with the real keys, as another app version might write it.
-export async function forge(id, change) {
+// A row sealed with the real keys, as another phone or app version might write
+// it: `change` to the item's fields, `more` to the payload around them.
+export async function sealAs(id, change = {}, more = {}) {
   const { enc, mac } = await db.syncstate.get("keys");
-  const { epoch } = await db.syncstate.get("config");
   const sr = await db.syncrow.get(["item", id]);
   const { v, ...d } = await db.items.get(id);
-  const payload = { r: sr.r + 1, t: Date.now(), d: { ...d, ...change }, p: {} };
-  const p_data = await sealRow({ enc, mac }, "item", id, payload);
+  const payload = { v: 1, r: sr.r + 1, t: Date.now(), d: { ...d, ...change }, p: sr.p, ...more };
+  return sealRow({ enc, mac }, "item", id, payload);
+}
+export async function forge(id, change) {
+  const { epoch } = await db.syncstate.get("config");
+  const sr = await db.syncrow.get(["item", id]);
+  const p_data = await sealAs(id, change);
   return cloud.rpc("push_item", { p_id: id, p_base_rev: sr.rev, p_data, p_deleted: false, p_epoch: epoch });
 }
+export const updated = () => db.syncstate.update("cursor", { app: "an older version" });
 // Notes of every item with an unsent change: none of these may be lost.
 export async function unsent() {
   const out = [];
@@ -146,6 +162,49 @@ export async function unsent() {
   return out;
 }
 export const fire = () => void sync.syncNow();
+// Rows that disappear behind the app's back.
+export const vanish = (id) => db.items.delete(id);
+export const losePhoto = (id) => db.photos.delete(id);
+export const photoRows = async () =>
+  (await db.photos.toArray()).map((r) => ({ id: r.id, item: r.item, size: r.blob?.size || 0, sha256: r.sha256 }));
+export const needs = async () =>
+  (await db.syncrow.toArray()).filter((r) => r.kind === "photo").map(({ key, why, tries, next }) => ({ key, why, tries, next }));
+// Everything sync keeps about this phone's place in the cloud.
+export const kept = async () => ({
+  outbox: await db.outbox.count(),
+  syncrow: await db.syncrow.count(),
+  state: (await db.syncstate.toCollection().primaryKeys()).filter((k) => ["keys", "cursor", "audit", "usage"].includes(k)),
+});
+export const notes = (n) =>
+  db.synclog.bulkAdd(Array.from({ length: n }, (_, i) => ({ time: i + 1, text: "Note " + i, code: "x", seen: false })));
+export const unseen = () => db.synclog.filter((r) => !r.seen).count();
+
+// A large vault: n items, every fourth with a second photo.
+export async function fill(n) {
+  const shots = await pics(40);
+  for (let o = 0; o < n; o += 50)
+    await addItems(
+      Array.from({ length: 50 }, (_, k) => ({
+        item: {
+          id: uid(), name: "Item " + (o + k), category: "Other", ref: "", detail: "", auth: "Accepted",
+          condition: "Unknown", sales: [], notes: "n".repeat(400), created: o + k, manual: 1,
+        },
+        pics: Array.from({ length: (o + k) % 4 ? 1 : 2 }, (_, i) => ({ id: uid(), blob: shots[(o + k + i) % 40].blob })),
+      })),
+    );
+  return db.photos.count();
+}
+// The next sync, with the highest JS heap seen while it ran.
+export async function measured() {
+  const used = () => performance.memory.usedJSHeapSize;
+  const before = used();
+  let peak = before;
+  const timer = setInterval(() => (peak = Math.max(peak, used())), 20);
+  const from = performance.now();
+  const s = await syncNow();
+  clearInterval(timer);
+  return { ...s, before, peak, ms: performance.now() - from };
+}
 // The item vanishes without the owner deleting it, with a change queued.
 export async function lose(id) {
   await edit(id, { notes: "about to vanish" });

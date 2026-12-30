@@ -6,7 +6,7 @@
 // Restore never touches the live vault until the whole file has been
 // authenticated, validated and copied into the `staged` table. The swap is then
 // a single transaction: it either replaces everything or changes nothing.
-import { db, uid } from "./data";
+import { db, uid, haltSync } from "./data";
 import { dataBlob } from "./media";
 import {
   encryptor,
@@ -458,11 +458,13 @@ async function checkStaged(session) {
 }
 
 // Replace the vault with the staged backup, all or nothing. Sync bookkeeping
-// belongs to the old vault, so it is cleared and sync is left switched off.
+// belongs to the old vault, so it is cleared and sync is left switched off,
+// with no place to come back to even if it was only paused.
 export async function commitRestore({ session, onProgress } = {}) {
   running++;
   try {
     if (typeof session !== "string" || !session) invalid("no restore session");
+    await haltSync();
     let total = 0;
     await db.transaction(
       "rw",
@@ -489,7 +491,12 @@ export async function commitRestore({ session, onProgress } = {}) {
             await db.syncstate.delete(key);
         const config = await db.syncstate.get("config");
         if (config)
-          await db.syncstate.put({ ...config, enabled: false, restored: Date.now() });
+          await db.syncstate.put({
+            id: "config",
+            enabled: false,
+            email: config.email,
+            restored: Date.now(),
+          });
         let done = 0;
         await eachStaged(async (batch) => {
           for (const s of batch) {

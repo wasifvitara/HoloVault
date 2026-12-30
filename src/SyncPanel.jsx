@@ -4,12 +4,17 @@ import { Cloud, CloudOff, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { db } from "./data";
 
 const READY = typeof __CLOUD__ !== "undefined" && !!__CLOUD__;
-// The sync code is fetched only when it is on, or being set up.
+// The sync code is fetched only when it is on, or being set up. A place kept
+// with another project has to be cleared away, which it also does.
 const load = () => import("./sync");
 if (READY)
   db.syncstate
     .get("config")
-    .then((c) => c?.enabled && load().then((s) => s.start()))
+    .then(
+      (c) =>
+        (c?.enabled || (c?.paused && c.origin !== __CLOUD__.url)) &&
+        load().then((s) => s.start()),
+    )
     .catch((e) => console.error("Sync could not start", e?.name));
 
 const WHY = {
@@ -18,7 +23,7 @@ const WHY = {
   credentials: "That email and password were not accepted.",
   "not-owner": "This account does not own the vault, so it was not used.",
   "other-account":
-    "That is a different account from the one this phone syncs with. Sign in with the original account, or turn sync off.",
+    "That is a different account from the one this phone syncs with. Sign in with the original account, or disconnect this phone.",
   "rate-limited": "The cloud asked HoloVault to slow down. It will try again shortly.",
   asleep:
     "The cloud project is paused. Wake it from the Supabase website. HoloVault will keep checking.",
@@ -26,9 +31,9 @@ const WHY = {
     "The cloud plan has reached its limit. Check the project on the Supabase website, then choose Sync now.",
   server: "The cloud had a problem. HoloVault will try again.",
   "cloud-reset":
-    "The cloud copy was reset or replaced. Nothing on this phone was changed. Turn sync off, then set it up again if you still want it.",
+    "The cloud copy was reset or replaced. Nothing on this phone was changed. Turn sync off, then on again to compare this phone with what is there now.",
   "cloud-changed":
-    "The cloud copy’s passphrase details changed unexpectedly. Sync has stopped and nothing on this phone was changed. Turn sync off to start again.",
+    "The cloud copy’s passphrase details changed unexpectedly. Sync has stopped and nothing on this phone was changed. Turn sync off, then on again to start over.",
   "needs-passphrase": "Enter your sync passphrase to continue on this phone.",
   "phone-full": "This phone is out of space. Free some space to continue.",
   passphrase: "Wrong passphrase. Nothing was sent.",
@@ -52,6 +57,32 @@ const STEPS = {
   download: "Receiving photos",
 };
 const plural = (n, word, words = word + "s") => n + " " + (n === 1 ? word : words);
+// What is outstanding, from this phone's own records.
+async function outstanding(brief) {
+  const n = { waiting: 0, items: 0, photos: 0, removing: 0, coming: 0, away: 0 };
+  // While a run is going the line shows its progress, and the tables change
+  // too quickly to be worth reading through each time.
+  if (brief) return n;
+  await db.outbox.each((e) => {
+    if (e.kind === "photo" && e.op === "del") n.removing++;
+    else if (!e.aside) n.waiting++;
+    else if (e.kind === "item") n.items++;
+    else n.photos++;
+  });
+  await db.syncrow
+    .where("[kind+key]")
+    .between(["photo", ""], ["photo", "\uffff"])
+    .each((e) => n[e.why === "away" ? "away" : "coming"]++);
+  return n;
+}
+const inWords = (n) =>
+  [
+    n.waiting && plural(n.waiting, "change") + " waiting",
+    n.items && plural(n.items, "item") + " with changes only on this phone",
+    n.photos && plural(n.photos, "photo") + " only on this phone",
+    n.coming && plural(n.coming, "photo") + " still to arrive",
+    n.away && plural(n.away, "photo") + " waiting for another phone to send " + (n.away === 1 ? "it" : "them"),
+  ].filter(Boolean);
 const size = (n) =>
   n >= 1073741824
     ? (n / 1073741824).toFixed(1) + " GB"
@@ -110,6 +141,7 @@ function Panel({ say }) {
     [stored, setStored] = useState(false),
     [plan, setPlan] = useState(null),
     [typed, setTyped] = useState(""),
+    [shown, setShown] = useState(50),
     // The cloud vault on show when a reset was asked for.
     [doomed, setDoomed] = useState(null);
   const live = useLiveQuery(async () => {
@@ -120,8 +152,8 @@ function Panel({ say }) {
       "egress",
     ]);
     const notes = await db.synclog.filter((r) => !r.seen).toArray();
-    const queued = await db.outbox.count();
-    return { config, status, usage, egress, notes: notes.reverse(), queued };
+    const left = await outstanding(!config?.enabled || status?.state === "syncing");
+    return { config, status, usage, egress, notes: notes.reverse(), left };
   });
   useEffect(() => {
     if (step === "signin" && live?.config?.email)
@@ -151,7 +183,7 @@ function Panel({ say }) {
     }
   }
   if (!live) return null;
-  const { config, status, usage, egress, notes, queued } = live;
+  const { config, status, usage, egress, notes, left } = live;
   const on = config?.enabled === true;
   const reason = on && status?.state === "blocked" ? status.reason : null;
   const ended = reason === "cloud-reset" || reason === "cloud-changed";
@@ -395,22 +427,89 @@ function Panel({ say }) {
       </form>
     );
 
+  if (step === "disconnect")
+    return (
+      <>
+        {alert}
+        <p>
+          This signs out and removes the encryption keys and everything this
+          phone remembers about the cloud copy. Your collection stays on this
+          phone and the cloud copy stays as it is. Changes not sent yet will not
+          be sent.
+        </p>
+        <p>
+          If you join again later, this phone is compared with the cloud as a new
+          phone would be: items you deleted here may come back, and items changed
+          on both sides are kept twice. Photos deleted in the last 30 days may
+          stay in the cloud copy until it is reset or another phone removes them.
+        </p>
+        <div className="links">
+          <button
+            className="down"
+            onClick={() =>
+              act("Disconnecting…", async (s) => {
+                await s.disconnect();
+                setEmail("");
+                go(null);
+                say("This phone is disconnected from the cloud copy");
+              })
+            }
+          >
+            Disconnect
+          </button>
+          {cancel}
+        </div>
+      </>
+    );
+
+  const listed = notes.slice(0, shown);
   const review = notes.length > 0 && (
     <details className="notes">
       <summary>{plural(notes.length, "sync note")} to look at</summary>
       <ul>
-        {notes.slice(0, 50).map((r) => (
+        {listed.map((r) => (
           <li key={r.n}>
             {r.text} <small>{when(r.time)}</small>
           </li>
         ))}
       </ul>
-      <button className="wide" onClick={() => act("Saving…", (s) => s.markSeen())}>
-        Mark all as seen
+      {notes.length > shown && (
+        <button className="wide" onClick={() => setShown(shown + 50)}>
+          Show more
+        </button>
+      )}
+      <button
+        className="wide"
+        onClick={() => act("Saving…", (s) => s.markSeen(listed.map((r) => r.n)))}
+      >
+        {notes.length > shown ? "Mark these as seen" : "Mark all as seen"}
       </button>
     </details>
   );
+  const leave = (
+    <button className="wide" onClick={() => go("disconnect")}>
+      Disconnect this phone
+    </button>
+  );
 
+  if (!on && config?.paused)
+    return (
+      <>
+        {alert}
+        <p>
+          Off. Nothing is sent or received. HoloVault remembers what changes
+          here, and sends it when you turn sync on again with the same account.
+        </p>
+        <button
+          className="soft wide"
+          onClick={() => act("Connecting…", async (s) => found(await s.resume()))}
+        >
+          <Cloud /> Turn sync on
+        </button>
+        {leave}
+        {review}
+      </>
+    );
   if (!on)
     return (
       <>
@@ -434,6 +533,7 @@ function Panel({ say }) {
 
   const working = status?.state === "syncing";
   const paused = status?.state === "blocked" || status?.state === "waiting";
+  const words = inWords(left);
   const line = working
     ? (STEPS[status.step] || "Syncing") +
       (status.total
@@ -443,8 +543,8 @@ function Panel({ say }) {
           : "…")
     : paused
       ? "Paused"
-      : queued
-        ? plural(queued, "change") + " waiting"
+      : words.length
+        ? words[0]
         : status?.at
           ? "Up to date"
           : "Starting…";
@@ -457,8 +557,10 @@ function Panel({ say }) {
           <b>{line}</b>
           <small>
             {status?.at ? "Last synced " + when(status.at) : "First sync not finished"}
-            {paused && queued ? " · " + plural(queued, "change") + " waiting" : ""}
           </small>
+          {words.slice(paused ? 0 : 1).map((w) => (
+            <small key={w}>{w}</small>
+          ))}
         </span>
       </div>
       {paused && (
@@ -482,6 +584,12 @@ function Panel({ say }) {
           Enter passphrase
         </button>
       )}
+      {left.removing > 0 && (
+        <p>
+          {plural(left.removing, "deleted photo")} will be removed from the cloud
+          copy about 30 days after deletion, or sooner if space runs out.
+        </p>
+      )}
       {review}
       {usage && (
         <p>
@@ -502,7 +610,11 @@ function Panel({ say }) {
           <button
             className="soft"
             disabled={working}
-            onClick={() => load().then((s) => s.syncNow())}
+            onClick={() =>
+              status?.hold > Date.now()
+                ? say("The cloud asked HoloVault to wait until " + when(status.hold))
+                : load().then((s) => s.syncNow())
+            }
           >
             <RefreshCw /> Sync now
           </button>
@@ -513,7 +625,7 @@ function Panel({ say }) {
               const n = await s.turnOff();
               say(
                 "Sync is off" +
-                  (n ? " · " + plural(n, "change") + " not sent, kept on this phone" : ""),
+                  (n ? " · " + plural(n, "change") + " will be sent when it is on again" : ""),
               );
             })
           }
@@ -521,6 +633,7 @@ function Panel({ say }) {
           Turn sync off
         </button>
       </div>
+      {leave}
       {!ended && !["not-owner", "other-account"].includes(reason) && (
         <button className="wide down" onClick={() => askReset(config.epoch)}>
           Reset cloud copy

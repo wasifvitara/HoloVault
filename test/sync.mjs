@@ -100,7 +100,11 @@ const server = await createServer({
 // .local/cloud.json would win over the environment, and names a real project.
 assert.equal(JSON.parse(server.config.define.__CLOUD__)?.url, API, "refusing to run: this checkout is configured for another cloud");
 await server.listen();
-const browser = await chromium.launch({ channel: "chrome", headless: true });
+const browser = await chromium.launch({
+  channel: "chrome",
+  headless: true,
+  args: ["--enable-precise-memory-info", "--js-flags=--expose-gc"],
+});
 
 let owner, stranger, shared;
 const open = new Set();
@@ -108,13 +112,15 @@ async function phone(path = "/test/harness.html") {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   open.add(ctx);
   const p = await ctx.newPage();
-  const seen = [];
+  const seen = [],
+    said = [];
   p.on("request", (r) => seen.push(r.method() + " " + r.url()));
   p.on("pageerror", (e) => console.log("  page error:", String(e).slice(0, 300)));
   p.on("console", (m) => m.type() === "error" && /Sync/.test(m.text()) && console.log("  page:", m.text().slice(0, 200)));
+  p.on("console", (m) => said.push(m.text()));
   await p.goto(home + path);
   const f = new Proxy(
-    { ctx, p, seen, cloudCalls: () => seen.filter((u) => u.includes(API) && !u.startsWith("OPTIONS")) },
+    { ctx, p, seen, said, cloudCalls: () => seen.filter((u) => u.includes(API) && !u.startsWith("OPTIONS")) },
     {
       get: (t, name) =>
         name in t || name === "then"
@@ -143,7 +149,15 @@ const go = async (...phones) => {
 async function agree(a, b) {
   const [x, y] = [await a.vault(), await b.vault()];
   assert.deepEqual(x, y);
-  assert(!JSON.stringify(x).includes("null"), "a photo is missing");
+  if (JSON.stringify(x).includes("null")) {
+    const story = [];
+    for (const i of Object.values(x.items))
+      for (const [n, k] of i.photoIds.entries())
+        if (!i.shots[n])
+          story.push([i.name, sql(`select concat_ws(' ', 'uploaded', uploaded, 'deleted', deleted) from vault_photos where id='${k}'`) || "never registered"]);
+    const [la, lb] = [await a.log(), await b.log()];
+    assert.fail("a photo is missing: " + JSON.stringify({ story, a: la.map((l) => l.text), b: lb.map((l) => l.text) }));
+  }
   return x;
 }
 async function until(f, good) {
@@ -154,11 +168,24 @@ async function until(f, good) {
   }
   assert.fail("still " + JSON.stringify(s));
 }
+// Deleted photos leave the cloud at once instead of after 30 days.
+const purge = async (...phones) => {
+  for (const f of phones) await f.tune({ linger: 0 });
+};
+const where = (k) => `where owner='${owner.id}' and id='${k}'`;
+const sealed = (k) => sql(`select data from vault_items ${where(k)}`);
+const putRow = (k, d, deleted = false) =>
+  sql(`update vault_items set data='${typeof d === "string" ? d : JSON.stringify(d)}', deleted=${deleted}, rev=nextval('private.rev') ${where(k)}`);
 const codes = async (f) => (await f.log()).map((l) => l.code);
 const names = (v) => Object.values(v.items).map((i) => i.name).sort();
 
 let passed = 0,
   failed = 0;
+// A fault in a request handler belongs to no test, so it is reported by itself.
+process.on("unhandledRejection", (e) => {
+  failed++;
+  console.log("  FAIL outside a test\n   ", String(e?.stack || e).slice(0, 1500));
+});
 async function test(name, run) {
   if (only && !name.includes(only)) return;
   try {
@@ -264,9 +291,10 @@ try {
     await b.tended();
     assert.equal(await b.thumbs(), 3);
     assert.deepEqual([await codes(a), await codes(b)], [[], []]);
-    // Off and on again merges from scratch without duplicates.
+    // Leaving and joining again merges from scratch without duplicates.
     await b.edit(Object.keys(v.items)[0], { notes: "waiting" });
-    assert.equal(await b.turnOff(), 1);
+    assert.equal(await b.disconnect(), 1);
+    assert.equal((await b.connect(owner.email, owner.password)).value.vault, "exists");
     const again = await b.join(PASS);
     assert.deepEqual(again.value.preview.items, { phone: 0, cloud: 0, same: 3, different: 1 });
     settled(await b.enable());
@@ -297,6 +325,7 @@ try {
     await a.start();
     await a.p.evaluate(() => window.dispatchEvent(new Event("online")));
     await a.p.waitForTimeout(300);
+    await purge(a);
     await go(a);
     assert.deepEqual(cloudCounts(), counts(2, 3, 3));
     await agree(a, await synced());
@@ -414,6 +443,7 @@ try {
     const w = await a.add("Reverse", 1);
     await go(a);
     const b = await synced();
+    await purge(a, b);
     await a.drop(x);
     await a.drop(y);
     await a.drop(z);
@@ -428,7 +458,11 @@ try {
     assert.equal(v.items[w].notes, "edited on A");
     assert.equal(v.photos, 2);
     assert.deepEqual(cloudCounts(), counts(2, 4, 2));
-    assert.deepEqual((await codes(b)).sort(), ["both-deleted", "kept", "restored"]);
+    assert.deepEqual((await codes(b)).sort(), ["both-deleted", "deleted", "kept", "restored"]);
+    assert.deepEqual(await codes(a), ["returned"]);
+    const said = [...(await a.log()), ...(await b.log())].map((l) => l.text);
+    assert(said.includes("“Plain” was deleted on another phone."));
+    assert(said.includes("“Edited” had been deleted and was brought back by another phone."));
   });
 
   await test("photos: add, remove, reorder; an interrupted upload resumes; oversize is set aside", async () => {
@@ -436,6 +470,7 @@ try {
     const id = await a.add("Album", 3);
     await go(a);
     const b = await synced();
+    await purge(a);
     await a.rephoto(id, [2, 0], 1);
     await go(a, b);
     let v = await agree(a, b);
@@ -491,6 +526,7 @@ try {
     await go(b);
     await agree(a, b);
     // Deleting is judged by the server's answers, whatever a download returns.
+    await purge(a);
     await a.drop(id);
     await go(a, b);
     assert.deepEqual(cloudCounts(), counts(0, 1, 0));
@@ -541,7 +577,29 @@ try {
     await a.lose(id);
     await go(a);
     assert.equal(cloudCounts().items, 1);
-    assert.deepEqual(names(await (await synced()).vault()), ["Vanished"]);
+    assert.deepEqual(names(await a.vault()), ["Vanished"]);
+    const b = await synced();
+    assert.deepEqual(names(await b.vault()), ["Vanished"]);
+    // Missing with nothing queued, and the cloud's version moves on.
+    await a.vanish(id);
+    await b.edit(id, { notes: "from B" });
+    await go(b, a);
+    await agree(a, b);
+    // Missing after a push of ours whose answer was lost.
+    let hits = 0;
+    const lose = async (r) => {
+      if (!isCall(r.request(), "rpc/push_item") || hits++) return r.fallback();
+      await r.fetch();
+      await r.abort();
+    };
+    await a.ctx.route(API + "/**", lose);
+    await a.edit(id, { notes: "sent, unanswered" });
+    assert.equal((await a.syncNow()).reason, "offline");
+    await a.vanish(id);
+    await go(a, b);
+    assert.equal((await agree(a, b)).items[id].notes, "sent, unanswered");
+    assert.deepEqual(await codes(a), ["back", "back", "back"]);
+    assert.equal(sql("select count(*) from vault_items where deleted"), "0");
   });
 
   await test("tampering and rollback are refused, logged and healed", async () => {
@@ -666,6 +724,7 @@ try {
       await go(a);
       assert.deepEqual(cloudCounts(), counts(1, 2, 1));
       sql(`update private.limits set ${LIMITS}, max_items=1`.replace("max_items=5000, ", ""));
+      await purge(a);
       const third = await a.add("Third");
       await a.edit(second, { notes: "edits still go" });
       s = await a.syncNow();
@@ -785,6 +844,7 @@ try {
     const id = await a.add("Same ids", 1);
     await go(a);
     const b = await synced();
+    await purge(b);
     await b.drop(id);
     // Replaced once B has checked everything and is about to delete the object.
     let hits = 0;
@@ -986,6 +1046,682 @@ try {
     assert.equal((await b.syncNow()).reason, "cloud-changed");
   });
 
+  // ---- Second round: places, forks, sealed manifests, limits ------------------
+  const GET = "object/authenticated/";
+  const answer = (name, make) => (r) => (isCall(r.request(), name) ? r.fulfill(make()) : r.fallback());
+  const gone = answer(GET, () => reply(400, { statusCode: "404", code: "NoSuchKey" }));
+  // A phone whose photo downloads are answered "not found" until told otherwise.
+  async function blind() {
+    const f = await phone();
+    await f.ctx.route(API + "/**", gone);
+    await f.adoptSession(shared);
+    assert((await f.join(PASS)).ok);
+    assert.equal((await f.enable()).state, "idle");
+    return f;
+  }
+  const sees = (f) => f.ctx.unroute(API + "/**", gone);
+
+  await test("a photo deleted before the other phone had it is still there when that phone's edit wins", async () => {
+    const a = await synced();
+    const id = await a.add("Wanted", 1);
+    await go(a);
+    const b = await blind();
+    assert.deepEqual((await b.vault()).items[id].shots, [null]);
+    await a.drop(id);
+    await go(a);
+    assert.equal((await a.vault()).photos, 0, "the phone lets go at once");
+    assert.deepEqual(cloudCounts(), { items: 0, rows: 1, photos: 1, live: 1, objects: 1 });
+    assert.equal((await a.status()).held, 1);
+    await b.edit(id, { notes: "still wanted" });
+    await sees(b);
+    await go(b, a);
+    assert((await agree(a, b)).items[id].shots[0]);
+    assert.equal((await a.status()).held, 0);
+    assert.deepEqual(await codes(b), ["kept"]);
+    assert.deepEqual(cloudCounts(), counts(1, 1, 1));
+    assert.deepEqual(a.seen.filter((u) => u.startsWith("DELETE ")), []);
+    // Waiting deletions start no runs of their own.
+    await a.drop(id);
+    await a.tune({ settle: 50 });
+    await go(a);
+    const calls = a.cloudCalls().length;
+    await a.p.waitForTimeout(600);
+    assert.equal(a.cloudCalls().length, calls);
+  });
+
+  await test("off and on again keeps its place", async () => {
+    const a = await synced();
+    const [x, y] = [await a.add("Edited", 1), await a.add("Deleted", 1)];
+    await go(a);
+    const b = await synced();
+    const calls = a.cloudCalls().length;
+    assert.equal(await a.turnOff(), 0);
+    await a.edit(x, { notes: "while off" });
+    await a.drop(y);
+    await a.syncNow();
+    await a.p.reload();
+    await a.auto();
+    await a.p.waitForTimeout(300);
+    assert.equal(a.cloudCalls().length, calls, "a request while off");
+    assert.equal((await a.config()).paused, true);
+    await b.add("From B");
+    await go(b);
+    assert.equal((await a.join("not even asked for")).value.vault, "bound");
+    await go(a, b);
+    const v = await agree(a, b);
+    assert.deepEqual(names(v), ["Edited", "From B"]);
+    assert.equal(v.items[x].notes, "while off");
+    assert.deepEqual([await codes(a), await codes(b)], [[], ["deleted"]]);
+  });
+
+  await test("a kept place is dropped when the vault was replaced meanwhile", async () => {
+    const a = await synced();
+    const [x, y] = [await a.add("One", 1), await a.add("Two", 1)];
+    await go(a);
+    const b = await synced();
+    await a.turnOff();
+    await a.edit(x, { notes: "while off" });
+    await a.drop(y);
+    await replace(b);
+    const j = await a.join(OTHER);
+    assert.equal(j.value.vault, "exists");
+    assert.deepEqual(j.value.preview.items, { phone: 0, cloud: 1, same: 0, different: 1 });
+    assert.deepEqual(await codes(a), ["place"]);
+    settled(await a.enable());
+    await go(b);
+    assert.deepEqual(names(await agree(a, b)), ["One", "One (conflict copy)", "Two"]);
+  });
+
+  await test("disconnecting forgets everything but the collection", async () => {
+    const a = await synced();
+    const id = await a.add("Mine", 1);
+    await go(a);
+    await a.edit(id, { notes: "not sent" });
+    const before = await a.vault();
+    assert.equal(await a.disconnect(), 1);
+    assert.deepEqual(await a.kept(), { outbox: 0, syncrow: 0, state: [] });
+    assert.deepEqual([await a.session(), await a.config()], [false, undefined]);
+    assert.deepEqual(await a.vault(), before);
+    const calls = a.cloudCalls().length;
+    await a.edit(id, { notes: "after leaving" });
+    await a.syncNow();
+    assert.equal(a.cloudCalls().length, calls);
+    assert.equal((await a.kept()).outbox, 0);
+    assert.equal((await a.connect(owner.email, owner.password)).value.vault, "exists");
+    assert.deepEqual((await a.join(PASS)).value.preview.items, { phone: 0, cloud: 0, same: 0, different: 1 });
+    shared = await session(owner);
+  });
+
+  await test("restoring a backup while paused drops the place", async () => {
+    const a = await synced();
+    const id = await a.add("In backup", 1);
+    await go(a);
+    await a.turnOff();
+    await a.edit(id, { notes: "queued" });
+    assert.equal((await a.kept()).outbox, 1);
+    await a.backupRoundTrip("backup passphrase");
+    assert.deepEqual(await a.kept(), { outbox: 0, syncrow: 0, state: [] });
+    const { paused, epoch } = await a.config();
+    assert.deepEqual([paused, epoch], [undefined, undefined]);
+    await a.edit(id, { notes: "changed since" });
+    assert.equal((await a.kept()).outbox, 0);
+    assert.equal((await a.join(PASS)).value.preview.items.different, 1);
+  });
+
+  await test("switching off stops a run in the middle of an upload", async () => {
+    for (const how of ["turnOff", "disconnect", "backupRoundTrip"]) {
+      const a = await synced();
+      await a.add("Slow", 3);
+      let started;
+      const upload = new Promise((ok) => (started = ok));
+      await a.ctx.route(API + "/**", async (r) => {
+        if (!isCall(r.request(), "object/vault/") || r.request().method() !== "POST") return r.fallback();
+        started();
+        await new Promise((ok) => setTimeout(ok, 1200));
+        await r.fallback().catch(() => {});
+      });
+      await a.fire();
+      await upload;
+      const from = Date.now();
+      await a[how]("backup passphrase");
+      if (how !== "backupRoundTrip") assert(Date.now() - from < 1000, "waited for the upload");
+      const calls = a.cloudCalls().length;
+      await a.p.waitForTimeout(1800);
+      assert.equal(a.cloudCalls().length, calls, how);
+      assert.equal((await a.vault()).photos, 3);
+      if (how === "disconnect") shared = await session(owner);
+      await a.ctx.close();
+      await wipeCloud();
+    }
+  });
+
+  await test("a photo id already taken in the cloud: finished ones are left alone, unfinished ones cleared", async () => {
+    const a = await synced();
+    const id = await a.add("Taken", 3);
+    const rows = await a.photoRows();
+    const reg = (r, uploaded) =>
+      sql(`insert into vault_photos (owner, id, rev, bytes, sha256, uploaded) values ('${owner.id}', '${r.id}', nextval('private.rev'), ${r.size + 28}, '${"b".repeat(64)}', ${uploaded})`);
+    // Same size, confirmed, different content: only the hash can tell.
+    reg(rows[0], true);
+    reg(rows[1], false);
+    // An object with no live registration.
+    reg(rows[2], false);
+    const up = await fetch(API + "/storage/v1/object/vault/" + owner.id + "/" + sql("select epoch from vault_meta") + "/" + rows[2].id, {
+      method: "POST",
+      headers: { apikey: PUB, authorization: "Bearer " + shared.access_token, "content-type": "application/octet-stream" },
+      body: new Uint8Array(9),
+    });
+    assert(up.ok);
+    sql(`delete from vault_photos ${where(rows[2].id)}`);
+    const s = await a.syncNow();
+    assert.deepEqual([s.state, s.queued, await codes(a)], ["idle", 1, ["photo-differs"]]);
+    assert.equal(sql(`select sha256 from vault_photos ${where(rows[0].id)}`), "b".repeat(64));
+    assert(!a.seen.some((u) => u.startsWith("DELETE ") && u.includes(rows[0].id)));
+    assert.deepEqual(cloudCounts(), { items: 1, rows: 1, photos: 3, live: 3, objects: 2 });
+    await a.syncNow();
+    assert.deepEqual(await codes(a), ["photo-differs"], "said once");
+    assert.equal((await a.vault()).items[id].shots.filter(Boolean).length, 3);
+  });
+
+  await test("a photo row lost here does not leave the cloud's manifest", async () => {
+    const a = await synced();
+    const id = await a.add("Whole", 2);
+    await go(a);
+    const b = await synced();
+    const before = await b.vault();
+    await a.losePhoto(before.items[id].photoIds[1]);
+    await a.edit(id, { notes: "unrelated" });
+    await go(a);
+    assert.deepEqual(await codes(a), ["photo-back"]);
+    await go(b, a);
+    const v = await agree(a, b);
+    assert.deepEqual(v.items[id].shots, before.items[id].shots);
+    assert.deepEqual([await codes(a), await codes(b)], [["photo-back"], []]);
+    assert.deepEqual(cloudCounts(), counts(1, 1, 2));
+  });
+
+  await test("the same revision written by two phones is a fork, not a replay", async () => {
+    const a = await synced();
+    const [x, y] = [await a.add("Edit"), await a.add("Delete")];
+    await go(a);
+    const b = await synced();
+    const old = { [x]: sealed(x), [y]: sealed(y) };
+    await a.edit(x, { name: "A's edit" });
+    await a.drop(y);
+    await go(a);
+    // The cloud loses those writes, and B builds on what is left.
+    for (const k of [x, y]) putRow(k, old[k]);
+    await b.edit(x, { name: "B's edit" });
+    await b.edit(y, { notes: "B's edit" });
+    await go(b, a, b, a);
+    const v = await agree(a, b);
+    assert.deepEqual(names(v), ["A's edit (conflict copy)", "B's edit", "Delete"]);
+    assert.equal(v.items[y].notes, "B's edit");
+    assert.deepEqual((await codes(a)).sort(), ["conflict", "restored"]);
+  });
+
+  await test("a deletion answered with 'never had it' is still remembered", async () => {
+    const a = await synced();
+    const id = await a.add("Buried");
+    await go(a);
+    const old = sealed(id);
+    const never = answer("rpc/push_item", () => reply(200, { status: "ok", rev: null }));
+    await a.ctx.route(API + "/**", never);
+    await a.drop(id);
+    await go(a);
+    assert.equal((await a.row(id)).dead, true);
+    assert.equal(cloudCounts().items, 1);
+    await a.ctx.unroute(API + "/**", never);
+    putRow(id, old);
+    await go(a);
+    assert.deepEqual(names(await a.vault()), []);
+    assert.deepEqual(await codes(a), ["stale"]);
+    assert.deepEqual([cloudCounts().items, cloudCounts().rows], [0, 1], "the tombstone was sent again");
+    assert.deepEqual(names(await (await synced()).vault()), []);
+  });
+
+  await test("in a conflict, a photo never received goes with the version that lists it", async () => {
+    const a = await synced();
+    const [x, y] = [await a.add("Dropped", 1), await a.add("Listed", 1)];
+    await go(a);
+    const b = await blind();
+    const [px, py] = [x, y].map((k) => a.get(k).then((i) => i.photoIds[0]));
+    await a.rephoto(x, []);
+    await a.edit(y, { name: "Listed by A" });
+    await go(a);
+    await b.edit(x, { name: "Dropped on B" });
+    await b.edit(y, { name: "Listed by B" });
+    await b.syncNow();
+    let v = await b.vault();
+    const copyOf = (k) => Object.values(v.items).find((i) => i.conflictOf === k);
+    assert.deepEqual(copyOf(x).photoIds, [await px]);
+    assert.deepEqual(copyOf(y).photoIds, []);
+    assert.deepEqual(v.items[y].photoIds, [await py]);
+    assert.equal((await b.status()).held, 0);
+    const notes = (await b.log()).map((l) => l.text);
+    assert.equal(notes.filter((t) => t.includes("1 photo could not be copied because this phone never received it.")).length, 1);
+    await sees(b);
+    await go(b, a, b);
+    v = await agree(a, b);
+    assert(copyOf(x).shots[0]);
+    assert.equal((await a.status()).held, 0);
+    assert.deepEqual(cloudCounts(), counts(4, 4, 2));
+  });
+
+  await test("photos deleted for good are dropped from the item that was kept, and the owner is told", async () => {
+    const a = await synced();
+    const id = await a.add("Kept", 2);
+    await go(a);
+    const b = await blind();
+    await purge(a);
+    await a.drop(id);
+    await go(a);
+    assert.equal(cloudCounts().objects, 0);
+    await sees(b);
+    await b.edit(id, { notes: "still wanted" });
+    await go(b, a);
+    const v = await agree(a, b);
+    assert.deepEqual(v.items[id].photoIds, []);
+    assert.deepEqual((await b.log()).map((l) => l.text), [
+      "2 photos of “Kept” were deleted on another phone before this phone received them and could not be recovered.",
+      "“Kept” was deleted on another phone but edited on this one. It was kept and will be sent again.",
+    ]);
+  });
+
+  await test("a photo that never reached the cloud is given up by those waiting, but not by the phone that has it", async () => {
+    // First the phone that took it deletes the item; then a third one does.
+    for (const third of [false, true]) {
+      const a = await synced();
+      const block = (r) => (isCall(r.request(), "object/vault/") ? r.abort() : r.fallback());
+      await a.ctx.route(API + "/**", block);
+      const id = await a.add("Unsent", 1);
+      await a.syncNow();
+      await a.syncNow();
+      assert.deepEqual(cloudCounts(), { items: 1, rows: 1, photos: 0, live: 1, objects: 0 });
+      const b = await synced();
+      const c = third ? await synced() : a;
+      await c.drop(id);
+      if (third) await go(c);
+      else assert.equal((await a.syncNow()).state, "idle");
+      await b.edit(id, { notes: "still wanted" });
+      await go(b);
+      assert.deepEqual((await b.vault()).items[id].photoIds, []);
+      assert.deepEqual(await codes(b), ["photo-gone", "kept"]);
+      await a.ctx.unroute(API + "/**", block);
+      await go(a, b, a);
+      const v = await agree(a, b);
+      assert.equal(v.photos, third ? 1 : 0);
+      assert.deepEqual(names(v), third ? ["Unsent", "Unsent (conflict copy)"] : ["Unsent"]);
+      for (const f of [a, b, c]) await f.ctx.close();
+      await wipeCloud();
+    }
+  });
+
+  await test("an item brought back does not list photos this phone deleted before sending them", async () => {
+    const a = await synced();
+    const block = (r) => (isCall(r.request(), "object/vault/") ? r.abort() : r.fallback());
+    await a.ctx.route(API + "/**", block);
+    const [x, y] = [await a.add("Dropped", 1), await a.add("Retaken", 1)];
+    await a.syncNow();
+    await a.syncNow();
+    const b = await synced();
+    await b.edit(x, { notes: "from B" });
+    await b.edit(y, { notes: "from B" });
+    await go(b);
+    await a.drop(x);
+    await a.rephoto(y, []);
+    await a.ctx.unroute(API + "/**", block);
+    await go(a, b, a);
+    const v = await agree(a, b);
+    assert.deepEqual(names(v), ["Dropped", "Retaken", "Retaken (conflict copy)"]);
+    assert.equal(v.photos, 0);
+    assert.deepEqual((await codes(a)).sort(), ["conflict", "photo-gone", "photo-gone", "restored"]);
+    await purge(a);
+    await go(a);
+    assert.deepEqual(cloudCounts(), counts(3, 3, 0));
+    await go(b);
+    // One that did arrive, though nobody could confirm it, is not given up.
+    const unconfirmed = (r) => (isCall(r.request(), "rpc/mark_photo_uploaded") ? r.abort() : r.fallback());
+    await a.ctx.route(API + "/**", block);
+    const z = await a.add("Landed", 1);
+    await a.syncNow();
+    await a.syncNow();
+    await a.ctx.unroute(API + "/**", block);
+    await a.ctx.route(API + "/**", unconfirmed);
+    await a.syncNow();
+    assert.deepEqual([cloudCounts().objects, cloudCounts().photos], [1, 0]);
+    await go(b);
+    await b.edit(z, { notes: "from B" });
+    await go(b);
+    await a.ctx.unroute(API + "/**", unconfirmed);
+    await a.drop(z);
+    await go(a, b);
+    assert((await agree(a, b)).items[z].shots[0]);
+  });
+
+  await test("rows from a newer app are left alone, and the change waiting on one goes after an update", async () => {
+    const a = await synced();
+    const id = await a.add("Newer", 1);
+    await go(a);
+    const b = await synced();
+    const [pid] = (await b.get(id)).photoIds;
+    const before = await b.vault();
+    for (const [change, more] of [
+      [{}, { v: 2 }],
+      [{ grade: 9 }, {}],
+      [{ sales: [{ date: "2026-11-30", amount: 5, seller: "x" }] }, {}],
+      [{}, { extra: true }],
+      [{ photoIds: [pid, pid] }, {}],
+    ]) {
+      const data = await a.sealAs(id, change, more);
+      putRow(id, data);
+      await go(b);
+      assert.deepEqual([await codes(b), await b.vault()], [["newer"], before], JSON.stringify([change, more]));
+      assert.deepEqual(JSON.parse(sealed(id)), data);
+      await b.clearLog();
+    }
+    await b.edit(id, { notes: "waiting for an update" });
+    let s = await b.syncNow();
+    assert.deepEqual([s.state, s.queued], ["idle", 1]);
+    // What a newer app would make of the same row.
+    sql(`update vault_items set data='${JSON.stringify(await a.sealAs(id))}' ${where(id)}`);
+    await b.syncNow();
+    assert.equal((await b.status()).queued, 1);
+    await b.updated();
+    await go(b, a);
+    assert.equal((await agree(a, b)).items[id].notes, "waiting for an update");
+    assert.equal(names(await a.vault()).length, 1);
+  });
+
+  await test("one row that cannot be used does not stop the others", async () => {
+    const a = await synced();
+    const [x, y] = [await a.add("Owner", 1), await a.add("Thief")];
+    await go(a);
+    const b = await synced();
+    const [row] = await a.photoRows();
+    const claim = await a.sealAs(y, { photoIds: [row.id] }, { p: { [row.id]: row.sha256 } });
+    putRow(y, claim);
+    await b.edit(y, { notes: "B's own" });
+    await a.add("Later");
+    await a.auto();
+    await b.syncNow();
+    assert.deepEqual(await codes(b), ["unapplied"]);
+    assert.deepEqual(names(await b.vault()), ["Later", "Owner", "Thief"]);
+    assert((await b.vault()).items[x].shots[0]);
+    let s = await b.syncNow();
+    assert.deepEqual([s.state, s.queued, await codes(b)], ["idle", 1, ["unapplied"]]);
+    // The photo has moved from one item to the other and the rows arrive in the
+    // wrong order: nothing is wrong, so nothing is said.
+    await b.clearLog();
+    putRow(x, await a.sealAs(x, { photoIds: [] }, { p: {}, r: 5 }));
+    await b.updated();
+    await go(b);
+    const v = await b.vault();
+    assert.deepEqual(v.items[x].photoIds, []);
+    assert(Object.values(v.items).some((i) => i.photoIds.includes(row.id)));
+    assert(!(await codes(b)).includes("unapplied"));
+  });
+
+  await test("a build for another project uses neither the session nor the place", async () => {
+    for (const off of [false, true]) {
+      const a = await synced();
+      const id = await a.add("Bound", 1);
+      await go(a);
+      if (off) await a.turnOff();
+      await a.edit(id, { notes: "queued" });
+      const before = await a.vault();
+      const ELSEWHERE = "http://127.0.0.1:59999";
+      await a.ctx.route(home + "/**", async (r) => {
+        const res = await r.fetch();
+        const body = await res.text();
+        await r.fulfill({ response: res, body: body.replaceAll(API, ELSEWHERE) });
+      });
+      await a.p.reload();
+      const from = a.seen.length;
+      await a.auto();
+      await a.syncNow();
+      assert.equal((await a.look()).value, null);
+      assert.deepEqual([await a.session(), (await a.config()).enabled, (await a.config()).paused], [false, false, undefined]);
+      assert.deepEqual(await a.kept(), { outbox: 0, syncrow: 0, state: [] });
+      assert.deepEqual(a.seen.slice(from).filter((u) => u.includes(API) || u.includes(ELSEWHERE)), []);
+      assert.deepEqual([await codes(a), await a.vault()], [["project"], before]);
+      await a.ctx.close();
+      await wipeCloud();
+    }
+  });
+
+  await test("only a recognised refusal ends the session", async () => {
+    const a = await synced();
+    const refuse = async (status, body, headers) => {
+      const f = answer("/auth/v1/token", () => reply(status, body, headers));
+      await a.ctx.route(API + "/**", f);
+      await a.expire();
+      const s = await a.syncNow();
+      await a.ctx.unroute(API + "/**", f);
+      return [s.state, s.reason, await a.session()];
+    };
+    const SAID = "SERVER-SUPPLIED-TEXT";
+    for (const [status, body] of [
+      [400, { code: 400, error_code: "validation_failed", msg: SAID }],
+      [400, { code: SAID, message: SAID }],
+      [401, {}],
+      [403, {}],
+      [404, {}],
+      [408, { error_code: "request_timeout" }],
+      [425, {}],
+      [500, { error_code: "unexpected_failure" }],
+      [500, { error_code: "session_expired" }],
+    ])
+      assert.deepEqual(await refuse(status, body), ["waiting", "server", true], status + " " + JSON.stringify(body));
+    await go(a);
+    const odd = answer("rpc/vault_open", () => reply(400, { code: SAID, message: SAID, hint: SAID }));
+    await a.ctx.route(API + "/**", odd);
+    assert.equal((await a.syncNow()).reason, "failed");
+    await a.ctx.unroute(API + "/**", odd);
+    assert(a.said.some((t) => t.startsWith("Sync failed")));
+    assert(!a.said.join().includes(SAID), "server text in the console");
+    for (const error_code of ["refresh_token_not_found", "refresh_token_already_used", "session_not_found", "session_expired", "user_banned"]) {
+      assert.deepEqual(await refuse(400, { code: 400, error_code }), ["blocked", "signed-out", false], error_code);
+      await a.adoptSession(shared);
+    }
+    // A token that lives for a minute is not refreshed before every request.
+    let refreshes = 0;
+    await a.ctx.route(API + "/**", async (r) => {
+      if (!isCall(r.request(), "/auth/v1/token")) return r.fallback();
+      refreshes++;
+      const res = await r.fetch();
+      await r.fulfill({ response: res, json: { ...(await res.json()), expires_in: 60 } });
+    });
+    await a.expire();
+    await go(a, a);
+    assert.equal(refreshes, 1);
+    shared = await session(owner);
+  });
+
+  await test("Retry-After is honoured in both forms, by hand as well", async () => {
+    const a = await synced();
+    const now = Date.parse("2026-12-30T00:00:00Z");
+    assert.deepEqual(
+      await a.retryAfter(["120", "Wed, 30 Dec 2026 00:05:00 GMT", "Tue, 29 Dec 2026 00:00:00 GMT", "999999", "-5", "soon", "", null], now),
+      [120000, 300000, 0, 3600000, 0, 0, 0, 0],
+    );
+    for (const after of ["600", new Date(Date.now() + 600000).toUTCString()]) {
+      const slow = answer("rpc/", () => reply(429, {}, { "retry-after": after }));
+      await a.ctx.route(API + "/**", slow);
+      const s = await a.syncNow();
+      assert.deepEqual([s.state, s.reason], ["waiting", "rate-limited"]);
+      assert(Math.abs(s.next - Date.now() - 600000) < 5000, "waits as long as asked");
+      await a.ctx.unroute(API + "/**", slow);
+      const calls = a.cloudCalls().length;
+      assert.deepEqual(await a.syncNow(), s);
+      // Off and on again is no way round it either.
+      assert.equal(a.cloudCalls().length, calls);
+      await a.p.evaluate(async () => {
+        const { db } = await import("/src/data.js");
+        await db.syncstate.update("status", { hold: 0, next: 0 });
+      });
+      await go(a);
+    }
+  });
+
+  await test("a refused upload is tried once more, not again and again", async () => {
+    const a = await synced();
+    await a.add("Refused", 1);
+    let posts = 0,
+      refreshes = 0;
+    await a.ctx.route(API + "/**", (r) => {
+      if (isCall(r.request(), "/auth/v1/token")) refreshes++;
+      if (!isCall(r.request(), "object/vault/")) return r.fallback();
+      posts++;
+      return r.fulfill(reply(400, { statusCode: "403", code: "AccessDenied" }));
+    });
+    const s = await a.syncNow();
+    assert.deepEqual([s.state, s.reason, posts, refreshes], ["waiting", "server", 2, 1]);
+    assert.equal(await a.session(), true);
+    shared = await session(owner);
+  });
+
+  await test("changes made as a run ends are sent, and many taps make one more run", async () => {
+    const a = await synced();
+    await a.tune({ settle: 50 });
+    await a.start();
+    await a.add("First");
+    // The last request of a run that sent something.
+    let late = false;
+    await a.ctx.route(API + "/**", async (r) => {
+      if (isCall(r.request(), "rpc/vault_usage") && !late) {
+        late = true;
+        await a.add("Second");
+      }
+      return r.fallback();
+    });
+    for (let i = 0; i < 100 && cloudCounts().items < 2; i++) await a.p.waitForTimeout(50);
+    assert.equal(cloudCounts().items, 2);
+    await a.tune({ settle: 1e8 });
+    await go(a);
+    let opens = 0;
+    await a.ctx.route(API + "/**", async (r) => {
+      if (isCall(r.request(), "rpc/vault_open")) {
+        opens++;
+        await new Promise((ok) => setTimeout(ok, 300));
+      }
+      return r.fallback();
+    });
+    await Promise.all(Array.from({ length: 6 }, () => a.syncNow()));
+    await a.p.waitForTimeout(500);
+    assert.equal(opens, 2);
+  });
+
+  await test("a photo that cannot be had is asked for less and less often", async () => {
+    const a = await synced();
+    await a.add("There after all", 1);
+    await go(a);
+    const b = await blind();
+    const gets = () => b.seen.filter((u) => u.startsWith("GET ") && u.includes(GET)).length;
+    const asks = () => b.cloudCalls().filter((u) => u.includes("rpc/photo_status")).length;
+    assert.equal(cloudCounts().live, 1, "the registry is right, so it is kept");
+    const [g, s] = [gets(), asks()];
+    for (let i = 0; i < 3; i++) await b.auto();
+    assert.deepEqual([gets(), asks()], [g, s], "asked again at once");
+    assert.equal((await b.needs())[0].why, "unclear");
+    // Due again, without the photo being there: the gap grows.
+    await b.tune({ absent: [1, 200, 86400000] });
+    const [first] = await b.needs();
+    await b.syncNow();
+    const [second] = await b.needs();
+    assert.equal(second.tries, first.tries + 1);
+    assert(second.next > Date.now() + 3600000);
+    await sees(b);
+    await go(b);
+    await agree(a, b);
+    // One that no phone has sent yet.
+    await a.ctx.route(API + "/**", (r) => (isCall(r.request(), "object/vault/") ? r.abort() : r.fallback()));
+    await a.add("Not sent", 1);
+    await a.syncNow();
+    await a.syncNow();
+    await b.tune({ absent: [60000] });
+    await b.auto();
+    assert.equal((await b.needs())[0].why, "away");
+    const before = asks();
+    for (let i = 0; i < 3; i++) await b.auto();
+    assert.equal(asks(), before);
+  });
+
+  await test("the panel says what is outstanding, and keeps notes until they are read", async () => {
+    const a = await synced();
+    await a.add("Waiting photo", 1);
+    await go(a);
+    const b = await blind();
+    await b.notes(120);
+    const p = await b.ctx.newPage();
+    await p.goto(home + "/");
+    await p.getByLabel("Settings").click();
+    await p.getByText("1 photo still to arrive").waitFor();
+    assert.equal(await p.getByText("Up to date").count(), 0);
+    if (process.env.SHOTS) await p.screenshot({ path: process.env.SHOTS + "/sync-outstanding.png" });
+    await p.getByText("120 sync notes to look at").click();
+    assert.equal(await p.locator(".notes li").count(), 50);
+    await p.getByRole("button", { name: "Mark these as seen" }).click();
+    await p.getByText("70 sync notes to look at").waitFor();
+    assert.equal(await b.unseen(), 70);
+    await p.getByText("70 sync notes to look at").click();
+    await p.getByRole("button", { name: "Show more" }).click();
+    assert.equal(await p.locator(".notes li").count(), 70);
+    await p.getByRole("button", { name: "Mark all as seen" }).click();
+    for (let i = 0; i < 40 && (await b.unseen()); i++) await p.waitForTimeout(50);
+    assert.equal(await b.unseen(), 0);
+    await sees(b);
+    await p.getByRole("button", { name: "Sync now" }).click();
+    await p.getByText("Up to date").waitFor();
+  });
+
+  await test("the preview counts everything once, and a vault without a proper epoch is refused", async () => {
+    const a = await synced();
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push(await a.add("Item " + i, 1));
+    await go(a);
+    await a.disconnect();
+    shared = await session(owner);
+    await a.adoptSession(shared);
+    // The last page repeats an item that changed while it was being read.
+    let pages = 0;
+    const again = async (r) => {
+      if (!isCall(r.request(), "rpc/pull_items")) return r.fallback();
+      const res = await r.fetch();
+      const body = await res.json();
+      if (pages++ === 0) body.more = true;
+      else if (pages === 2) {
+        const rev = +sql("select max(rev) from vault_items");
+        body.rows = [{ id: ids[0], rev: rev + 1, data: JSON.parse(sealed(ids[0])), deleted: false }];
+        body.more = false;
+      }
+      await r.fulfill({ response: res, json: body });
+    };
+    await a.ctx.route(API + "/**", again);
+    const { preview } = (await a.join(PASS)).value;
+    assert.deepEqual(preview.items, { phone: 0, cloud: 0, same: 3, different: 0 });
+    assert.deepEqual(preview.photos, { phone: 0, cloud: 0, same: 3, different: 0 });
+    await a.ctx.unroute(API + "/**", again);
+    await a.ctx.route(API + "/**", answer("rpc/vault_open", () => reply(200, { epoch: "../elsewhere", kdf: {}, key_check: "x" })));
+    assert.equal((await a.join(PASS)).code, "server");
+  });
+
+  await test("first sync of 1,000 items", async () => {
+    const a = await phone();
+    const photos = await a.fill(1000);
+    await a.adoptSession(shared);
+    assert((await a.join(PASS)).ok);
+    await a.ctx.route(API + "/**", (r) => r.abort());
+    await a.enable();
+    await a.ctx.unroute(API + "/**");
+    await a.p.evaluate(() => window.gc?.());
+    const s = await a.measured();
+    settled(s);
+    assert.deepEqual(cloudCounts(), counts(1000, 1000, photos));
+    const mb = (n) => (n / 1048576).toFixed(1) + " MB";
+    console.log(`  first sync: 1000 items, ${photos} photos, ${(s.ms / 1000).toFixed(0)} s, JS heap ${mb(s.before)} before, ${mb(s.peak)} at its peak`);
+  });
+
   // Random edits on both phones over a connection that fails before or after
   // the server acts, with the app killed mid-run. SEED repeats a run.
   for (let round = 0; round < Number(process.env.ROUNDS || 3); round++) {
@@ -1031,6 +1767,9 @@ try {
       bad = false;
       for (let i = 0; i < 4; i++) for (const f of [a, b]) await f.syncNow();
       await go(a, b);
+      // Only now may deleted photos go, and with them nothing anybody lists.
+      await purge(a, b);
+      await go(a, b, a, b);
       const v = await agree(a, b);
       const notes = Object.values(v.items).map((i) => i.notes);
       assert.deepEqual(unsent.filter((n) => !notes.includes(n) && !replaced.has(n)), [], "an unsent edit was lost");
@@ -1082,8 +1821,19 @@ try {
     assert.notEqual(sql("select rev from vault_items"), rev);
     await p.getByLabel("Settings").click();
     await button("Turn sync off").click();
-    await button("Set up cloud sync").waitFor();
+    await button("Turn sync on").click();
+    await p.getByText("Up to date").waitFor();
     assert.equal(cloudCounts().items, 1);
+    await button("Disconnect this phone").click();
+    await p.getByText(/compared with the cloud as a new phone/).waitFor();
+    if (process.env.SHOTS) await p.screenshot({ path: process.env.SHOTS + "/sync-leave.png" });
+    await button("Disconnect").click();
+    await button("Set up cloud sync").click();
+    await p.getByLabel("Email").fill(owner.email);
+    await p.getByLabel("Password", { exact: true }).fill(owner.password);
+    await button("Sign in").click();
+    await button("Forgotten it? Reset cloud copy").waitFor();
+    await button("Cancel").click();
     // The forgotten-passphrase reset, with sync off, then the one with it on.
     const wipe = async () => {
       await p.getByLabel("Type RESET to confirm").fill("RESET");

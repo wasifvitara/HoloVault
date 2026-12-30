@@ -1,19 +1,32 @@
 // The only code that talks to the cloud host. Plain fetch, four storage verbs
 // and one function call: never upsert, signed URLs, resumable uploads or moves.
-// Tokens, passwords and request bodies are never logged.
+// Tokens, passwords, request bodies and the server's own words are never logged.
 import { db } from "./data";
 
 const CLOUD = typeof __CLOUD__ === "undefined" ? null : __CLOUD__;
 export const configured = !!CLOUD;
+// The project this build talks to. A session or binding made with another one
+// is never used here.
+export const origin = CLOUD?.url || "";
 const SESSION = "auth:session";
 const EARLY = 90000;
+export const MAX_WAIT = 3600000;
+// The refusals that mean a refresh token will never work again, from Supabase
+// Auth's list of error codes. Any other failure may pass, so it changes nothing.
+const ENDED = new Set([
+  "refresh_token_not_found",
+  "refresh_token_already_used",
+  "session_not_found",
+  "session_expired",
+  "user_banned",
+]);
 
 // code: offline | signed-out | not-owner | rate-limited | asleep | payment |
-//       server | bad-request | credentials | other-account
+//       server | bad-request | credentials | other-account | aborted
 // `status` is the effective HTTP status; `detail` is the server's own code.
 export class CloudError extends Error {
-  constructor(code, { status = 0, detail = "", message = "", wait = 0 } = {}) {
-    super(message || code);
+  constructor(code, { status = 0, detail = "", wait = 0 } = {}) {
+    super(code);
     this.name = "CloudError";
     this.code = code;
     this.status = status;
@@ -53,9 +66,20 @@ export async function egress() {
 }
 
 // ---- Requests -------------------------------------------------------------
+// Seconds, or an HTTP date. At most an hour, whatever the server says.
+export function retryAfter(text, now = Date.now()) {
+  const t = String(text ?? "").trim();
+  const ms = /^\d+$/.test(t)
+    ? Number(t) * 1000
+    : /^[A-Za-z]{3,9},? /.test(t)
+      ? Date.parse(t) - now
+      : 0;
+  return Math.min(MAX_WAIT, Math.max(0, ms || 0));
+}
 function classify(status, body, headers) {
-  const detail = String(body?.code || body?.error_code || body?.error || "");
-  const wait = Math.max(0, Number(headers.get("retry-after")) || 0) * 1000;
+  // Auth puts its code in error_code, beside a numeric code.
+  const detail = String(body?.error_code || body?.code || body?.error || "").slice(0, 64);
+  const wait = retryAfter(headers.get("retry-after"));
   const code =
     status === 401
       ? "signed-out"
@@ -68,29 +92,30 @@ function classify(status, body, headers) {
             : // Supabase answers 540 for a project that has been paused.
               status === 540
               ? "asleep"
-              : status >= 500
+              : status >= 500 || status === 408 || status === 425
                 ? "server"
                 : "bad-request";
-  return new CloudError(code, {
-    status,
-    detail,
-    wait,
-    message: String(body?.message || body?.msg || "").slice(0, 300),
-  });
+  return new CloudError(code, { status, detail, wait });
 }
 
-async function send(path, { method = "POST", token, json, bytes, ms = 20000 } = {}) {
+// signal: once aborted, nothing further is sent, not even a retry.
+async function send(path, { method = "POST", token, json, bytes, ms = 20000, signal } = {}) {
+  if (signal?.aborted) throw new CloudError("aborted");
   const headers = { apikey: CLOUD.key };
   if (token) headers.authorization = "Bearer " + token;
   if (bytes) headers["content-type"] = "application/octet-stream";
   else if (json) headers["content-type"] = "application/json";
+  const ctl = new AbortController(),
+    stop = () => ctl.abort(),
+    late = setTimeout(stop, ms);
+  signal?.addEventListener("abort", stop);
   let res, data;
   try {
     res = await fetch(CLOUD.url + path, {
       method,
       headers,
       body: bytes || (json && JSON.stringify(json)),
-      signal: AbortSignal.timeout(ms),
+      signal: ctl.signal,
       cache: "no-store",
       credentials: "omit",
       redirect: "error",
@@ -98,7 +123,10 @@ async function send(path, { method = "POST", token, json, bytes, ms = 20000 } = 
     });
     data = new Uint8Array(await res.arrayBuffer());
   } catch {
-    throw new CloudError("offline");
+    throw new CloudError(signal?.aborted ? "aborted" : "offline");
+  } finally {
+    clearTimeout(late);
+    signal?.removeEventListener("abort", stop);
   }
   count(data.length);
   if (res.ok) return data;
@@ -114,12 +142,18 @@ function parse(data) {
   try {
     return JSON.parse(new TextDecoder().decode(data));
   } catch {
-    throw new CloudError("server", { message: "Unreadable answer" });
+    throw new CloudError("server");
   }
 }
 
 // ---- Session --------------------------------------------------------------
-export const currentSession = async () => (await db.syncstate.get(SESSION)) || null;
+// Tokens from another project are forgotten here, before anything can send them.
+export async function currentSession() {
+  const s = await db.syncstate.get(SESSION);
+  if (!s || s.origin === origin) return s || null;
+  await db.syncstate.where("id").equals(SESSION).and((r) => r.origin !== origin).delete();
+  return null;
+}
 
 function sessionFrom(r) {
   const { access_token, refresh_token, user } = r || {};
@@ -128,13 +162,17 @@ function sessionFrom(r) {
     typeof refresh_token !== "string" ||
     !/^[0-9a-f-]{36}$/.test(user?.id || "")
   )
-    throw new CloudError("server", { message: "Unreadable answer" });
+    throw new CloudError("server");
+  const life = (Number(r.expires_in) || 3600) * 1000;
   return {
     id: SESSION,
+    origin,
     access_token,
     refresh_token,
     // From this phone's clock, so a wrong clock cannot skew the lifetime.
-    expires_at: Date.now() + (Number(r.expires_in) || 3600) * 1000,
+    expires_at: Date.now() + life,
+    // A short-lived token must not be refreshed before every request.
+    early: Math.min(EARLY, life / 2),
     user: { id: user.id, email: String(user.email || "") },
   };
 }
@@ -171,7 +209,7 @@ export async function signOut() {
 }
 
 let refreshing = null;
-const refresh = () =>
+const refresh = (signal) =>
   (refreshing ||= (async () => {
     const s = await currentSession();
     if (!s) throw new CloudError("signed-out");
@@ -182,19 +220,25 @@ const refresh = () =>
         parse(
           await send("/auth/v1/token?grant_type=refresh_token", {
             json: { refresh_token: s.refresh_token },
+            signal,
           }),
         ),
       );
     } catch (e) {
-      // Only an outright refusal ends the session. Anything else may pass.
-      if (!["bad-request", "signed-out", "not-owner"].includes(e.code)) throw e;
+      if (!(e.status >= 400 && e.status < 500 && ENDED.has(e.detail))) {
+        // Not a verdict on this session, so not reported as one.
+        if (["bad-request", "signed-out", "not-owner"].includes(e.code))
+          throw new CloudError("server", { status: e.status, wait: e.wait });
+        throw e;
+      }
       refusal = e;
     }
+    if (next && next.user.id !== s.user.id) throw new CloudError("server");
     // The owner may have signed out, or in again, while this was in flight.
     const got = await db.transaction("rw", db.syncstate, async () => {
       const now = await db.syncstate.get(SESSION);
       if (now?.refresh_token !== s.refresh_token) return now;
-      if (refusal || next.user.id !== s.user.id) {
+      if (refusal) {
         await db.syncstate.delete(SESSION);
         return null;
       }
@@ -207,19 +251,29 @@ const refresh = () =>
     refreshing = null;
   }));
 
+// The refresh is shared, so it may stop because a different caller was told to.
+async function renew(signal) {
+  try {
+    return await refresh(signal);
+  } catch (e) {
+    if (e.code !== "aborted" || signal?.aborted) throw e;
+    return refresh(signal);
+  }
+}
+
 // options.fresh: a new query string for every attempt, the retry below included.
 async function authed(path, { fresh, ...options }, again) {
   const url = () => path + (fresh ? "?fresh=" + crypto.randomUUID() : "");
   let s = await currentSession();
   if (!s) throw new CloudError("signed-out");
-  if (s.expires_at - Date.now() < EARLY) s = await refresh();
+  if (s.expires_at - Date.now() < (s.early ?? EARLY)) s = await renew(options.signal);
   try {
     return await send(url(), { ...options, token: s.access_token });
   } catch (e) {
     if (!again.includes(e.status)) throw e;
     // Another request may have refreshed since this one was sent.
     const now = await currentSession();
-    if (now?.access_token === s.access_token) await refresh();
+    if (now?.access_token === s.access_token) await renew(options.signal);
     const next = await currentSession();
     if (!next) throw new CloudError("signed-out");
     return send(url(), { ...options, token: next.access_token });
@@ -227,19 +281,19 @@ async function authed(path, { fresh, ...options }, again) {
 }
 
 // ---- Calls ----------------------------------------------------------------
-export const rpc = async (name, args = {}) =>
-  parse(await authed("/rest/v1/rpc/" + name, { json: args }, [401]));
+export const rpc = async (name, args = {}, signal) =>
+  parse(await authed("/rest/v1/rpc/" + name, { json: args, signal }, [401]));
 
 const store = (path, options) => authed("/storage/v1/object" + path, options, [401, 403]);
 const at = (path) => "/vault/" + path.split("/").map(encodeURIComponent).join("/");
 
-export const upload = async (path, bytes) =>
-  void (await store(at(path), { bytes, ms: 90000 }));
+export const upload = async (path, bytes, signal) =>
+  void (await store(at(path), { bytes, ms: 90000, signal }));
 // Hosted Storage's edge cache replays its last answer for a URL and token, a
 // refusal included, after the truth has changed. A unique URL always misses it.
-export const download = (path) =>
-  store("/authenticated" + at(path), { method: "GET", ms: 90000, fresh: true });
-export const remove = async (paths) =>
-  void (await store("/vault", { method: "DELETE", json: { prefixes: paths } }));
+export const download = (path, signal) =>
+  store("/authenticated" + at(path), { method: "GET", ms: 90000, fresh: true, signal });
+export const remove = async (paths, signal) =>
+  void (await store("/vault", { method: "DELETE", json: { prefixes: paths }, signal }));
 export const list = async (prefix, limit = 100, offset = 0) =>
   parse(await store("/list/vault", { json: { prefix, limit, offset } }));
