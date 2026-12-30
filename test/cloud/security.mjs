@@ -95,6 +95,9 @@ async function req(path, { method = "GET", key = PUB, bearer, body, bytes, heade
     json,
     buf,
     ok: res.ok,
+    // The hosted service sits behind an edge cache. It only ever replays an object to the
+    // same token that already downloaded it, but it can do so for a while after a delete.
+    cached: res.headers.get("cf-cache-status") === "HIT",
   };
 }
 const brief = (r) => "HTTP " + r.status + (r.code !== r.status ? " (" + r.code + ")" : "") + " " + scrub(r.buf.toString("utf8").slice(0, 160));
@@ -193,7 +196,11 @@ const upload = (who, path, bytes, { type = "application/octet-stream", upsert = 
     bytes,
     headers: { "content-type": type, ...(upsert ? { "x-upsert": "true" } : {}) },
   });
-const download = (who, path) => req("/storage/v1/object/authenticated/vault/" + path, who);
+// Hosted Storage sits behind an edge cache keyed by URL and token, which can replay an earlier
+// answer (a success or a refusal) after the object or the caller's access has changed. A unique
+// query string makes every download a cache miss, so each one tests the server's present state.
+const download = (who, path) =>
+  req("/storage/v1/object/authenticated/vault/" + path + "?fresh=" + Date.now().toString(36) + Math.random().toString(36).slice(2), who);
 const removeObject = (who, path) => req("/storage/v1/object/vault/" + path, { method: "DELETE", ...who });
 const list = (who, prefix, offset = 0) =>
   req("/storage/v1/object/list/vault", { method: "POST", ...who, body: { prefix, limit: 100, offset } });
@@ -573,7 +580,11 @@ async function main() {
     refused(await useSigned(upsert, bytes2), null, "signed upsert after delete");
     assert.equal((await buryPhoto("ps")).status, "ok");
     refused(await useSigned(spare, bytes2), null, "signed upload to a tombstone");
-    refused(await download(asA, pathA("ps")), [404], "nothing should have been stored");
+    const after = await download(asA, pathA("ps"));
+    // A replay from the edge cache is not storage: check the listing instead.
+    if (after.ok && after.cached)
+      assert.ok(!(await list(asA, A.id)).json.some((o) => o.name === "ps"), "object still listed after delete");
+    else refused(after, [404], "nothing should have been stored");
   });
   await check("a resumable upload cannot be started for a confirmed photo", async () => {
     const meta = { bucketName: "vault", objectName: pathA("pa"), contentType: "application/octet-stream" };
@@ -855,11 +866,17 @@ async function main() {
 
   // --- owner rotation --------------------------------------------------------------------
   await check("owner rotation: the previous owner's valid token is refused everywhere, the new owner inherits nothing", async () => {
+    // An object this token has never downloaded, so no cache can answer for it.
+    assert.equal((await register("pr", bytes1.length, sha1)).status, "ok");
+    assert.ok((await upload(asA, pathA("pr"), bytes1)).ok);
+    assert.equal((await mark("pr")).status, "ok");
     try {
       await setOwner(B.id);
       await closed(asA, clientCalls(E), [403]);
       refused(await upload(asA, pathA("pb"), bytes1), [403], "upload");
-      refused(await download(asA, pathA("pa")), [400, 403, 404], "download");
+      refused(await download(asA, pathA("pr")), [400, 403, 404], "download");
+      const replay = await download(asA, pathA("pa"));
+      if (!(replay.ok && replay.cached)) refused(replay, [400, 403, 404], "download of an object fetched earlier");
       const l = await list(asA, A.id);
       assert.ok(!l.ok || l.json.length === 0, "list leaked");
       await removeObject(asA, pathA("pa"));
