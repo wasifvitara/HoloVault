@@ -1,17 +1,17 @@
-// Owner-only access checks for the HoloVault Supabase schema.
+// End-to-end checks of the HoloVault cloud contract (supabase/README.md) over HTTP.
 //
 //   node test/cloud/security.mjs
 //
 // Target: SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY and SUPABASE_SECRET_KEY from the
 // environment, otherwise the local stack (`supabase status`). Optional SUPABASE_DB_URL
-// enables the budget cases (they lower private.limits, then restore it).
+// enables the budget and lock cases (they lower private.limits, then restore it).
 //
 // It creates two throwaway users, makes one the owner, and removes everything it made.
 // It refuses to run where a real owner is registered unless ALLOW_OWNER_RESET=1, and
 // then puts that owner back. Key values, passwords and tokens are never printed.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 
 // --- target -----------------------------------------------------------------
 let BASE = process.env.SUPABASE_URL;
@@ -108,6 +108,7 @@ const b64u = (x) => Buffer.from(x).toString("base64url");
 
 // --- database access for the budget cases ------------------------------------
 let sql = null;
+let pgEnv = null;
 if (DB_URL) {
   try {
     const u = new URL(DB_URL);
@@ -129,6 +130,7 @@ if (DB_URL) {
       }).trim();
     run("select 1");
     sql = run;
+    pgEnv = env;
   } catch {
     sql = null;
   }
@@ -138,10 +140,25 @@ if (DB_URL) {
 const tag = randomBytes(4).toString("hex");
 const admin = { key: SECRET };
 const users = [];
-const objects = new Set();
 let previousOwner = null;
 let ownerTouched = false;
 let savedLimits = null;
+const LIMIT_COLUMNS = ["photo_bytes", "max_items", "max_item_bytes", "max_tombstone_bytes", "max_photo_bytes", "max_rows"];
+const DEFAULT_LIMITS = [838860800, 5000, 49152, 1024, 3145728, 60000];
+const readLimits = () => sql(`select ${LIMIT_COLUMNS.join(", ")} from private.limits`).split("|").map(Number);
+const writeLimits = (values) =>
+  sql("update private.limits set " + LIMIT_COLUMNS.map((c, i) => `${c} = ${Number(values[i])}`).join(", "));
+// Run fn with some limits lowered, and always put them back.
+async function withLimits(over, fn) {
+  savedLimits = readLimits();
+  try {
+    writeLimits(LIMIT_COLUMNS.map((c, i) => over[c] ?? savedLimits[i]));
+    await fn();
+  } finally {
+    writeLimits(savedLimits);
+    savedLimits = null;
+  }
+}
 
 async function createUser(letter) {
   const email = `hv-sec-${tag}-${letter}@${DOMAIN}`;
@@ -167,21 +184,55 @@ async function signIn(u) {
   secrets.add(r.json.refresh_token);
   return { token: r.json.access_token, refresh: r.json.refresh_token };
 }
-const jpeg = (size, seed) => {
-  const b = Buffer.alloc(size, seed);
-  b.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
-  return b;
-};
-const upload = (who, path, bytes, { type = "image/jpeg", upsert = false, method = "POST" } = {}) => {
-  objects.add(path);
-  return req("/storage/v1/object/vault/" + path, {
+// Stands in for ciphertext: the server cannot tell the difference.
+const blob = (size, seed) => new Uint8Array(size).fill(seed);
+const upload = (who, path, bytes, { type = "application/octet-stream", upsert = false, method = "POST" } = {}) =>
+  req("/storage/v1/object/vault/" + path, {
     method,
     ...who,
     bytes,
     headers: { "content-type": type, ...(upsert ? { "x-upsert": "true" } : {}) },
   });
-};
 const download = (who, path) => req("/storage/v1/object/authenticated/vault/" + path, who);
+const removeObject = (who, path) => req("/storage/v1/object/vault/" + path, { method: "DELETE", ...who });
+const list = (who, prefix, offset = 0) =>
+  req("/storage/v1/object/list/vault", { method: "POST", ...who, body: { prefix, limit: 100, offset } });
+// Empties a folder with the secret key, through the Storage API.
+async function emptyFolder(uid) {
+  for (let i = 0; i < 100; i++) {
+    const l = await list(admin, uid);
+    assert.ok(l.ok, brief(l));
+    if (!l.json.length) return;
+    const d = await req("/storage/v1/object/vault", {
+      method: "DELETE",
+      ...admin,
+      body: { prefixes: l.json.map((o) => `${uid}/${o.name}`) },
+    });
+    assert.ok(d.ok, brief(d));
+  }
+  throw new Error("folder would not empty");
+}
+const TABLES = {
+  vault_meta: { kdf: {}, key_check: "z" },
+  vault_items: { id: "z", rev: 1, data: { v: 1, n: "n", c: "c" } },
+  vault_photos: { id: "z", rev: 1, bytes: 10, sha256: sha256("z") },
+};
+const ANY_EPOCH = randomUUID();
+const KDF = { name: "PBKDF2-SHA256", salt: randomBytes(16).toString("base64"), iterations: 600000 };
+const env = (c, n = "nonce") => ({ v: 1, n, c: String(c) });
+// Every client function with plausible arguments.
+const clientCalls = (epoch) => ({
+  vault_open: {},
+  vault_init: { p_kdf: KDF, p_key_check: "check" },
+  vault_reset: { p_epoch: epoch },
+  vault_usage: { p_epoch: epoch },
+  push_item: { p_id: "z", p_base_rev: null, p_data: env("z"), p_deleted: false, p_epoch: epoch },
+  pull_items: { p_after: 0, p_limit: 10, p_epoch: epoch },
+  push_photo: { p_id: "z", p_bytes: 10, p_sha256: sha256("z"), p_deleted: false, p_epoch: epoch },
+  mark_photo_uploaded: { p_id: "z", p_epoch: epoch },
+  photo_status: { p_ids: ["z"], p_epoch: epoch },
+});
+const adminCalls = (uid) => ({ admin_set_owner: { p_uid: uid }, admin_get_owner: {} });
 
 async function main() {
   console.log("target: " + new URL(BASE).host + (local ? " (local stack)" : ""));
@@ -204,26 +255,58 @@ async function main() {
   // Left-overs from an interrupted run.
   const listed = await req("/auth/v1/admin/users?page=1&per_page=200", admin);
   for (const u of listed.json?.users || [])
-    if (TEST_EMAIL.test(u.email || "")) await req("/auth/v1/admin/users/" + u.id, { method: "DELETE", ...admin });
+    if (TEST_EMAIL.test(u.email || "")) {
+      await emptyFolder(u.id);
+      await req("/auth/v1/admin/users/" + u.id, { method: "DELETE", ...admin });
+    }
 
   const A = await createUser("a");
   const B = await createUser("b");
   ownerTouched = true;
-  const set = await rpc("admin_set_owner", { p_uid: A.id }, admin);
-  assert.ok(set.ok, "could not register the test owner: " + brief(set));
+  const setOwner = async (uid) => {
+    const r = await rpc("admin_set_owner", { p_uid: uid }, admin);
+    assert.ok(r.ok, "could not register the owner: " + brief(r));
+  };
+  await setOwner(A.id);
   const sa = await signIn(A);
   const sb = await signIn(B);
   const asA = { bearer: sa.token };
   const asB = { bearer: sb.token };
-  const anonStyles = [
-    ["publishable key only", { bearer: null }],
-    ["publishable key as bearer", {}],
-  ];
-  const items = (who, query = "select=id,rev,deleted,data,owner&order=rev.asc") => req("/rest/v1/vault_items?" + query, who);
-  const pathA = (id, ext = "jpg") => `${A.id}/${id}.${ext}`;
+  const pathA = (id) => `${A.id}/${id}`;
+  const pathB = (id) => `${B.id}/${id}`;
+
+  let E = null; // the vault's epoch
+  const call = async (fn, args = {}) => {
+    const r = await rpc(fn, { ...args, p_epoch: E }, asA);
+    assert.equal(r.status, 200, fn + ": " + brief(r));
+    return r.json;
+  };
+  const push = (id, base, data, deleted = false) =>
+    call("push_item", { p_id: id, p_base_rev: base, p_data: data, p_deleted: deleted });
+  const pull = (after, limit = 500) => call("pull_items", { p_after: after, p_limit: limit });
+  const register = (id, bytes, hash) =>
+    call("push_photo", { p_id: id, p_bytes: bytes, p_sha256: hash, p_deleted: false });
+  const buryPhoto = (id) => call("push_photo", { p_id: id, p_bytes: null, p_sha256: null, p_deleted: true });
+  const mark = (id) => call("mark_photo_uploaded", { p_id: id });
+  const usage = () => call("vault_usage");
+  const pullAll = async (limit) => {
+    const rows = [];
+    for (let after = 0; ; ) {
+      const p = await pull(after, limit);
+      rows.push(...p.rows);
+      if (!p.more) return rows;
+      assert.ok(p.rows.length > 0, "more is true but the page is empty");
+      after = p.rows.at(-1).rev;
+    }
+  };
+  const invalid = async (fn, args, why) => {
+    const r = await rpc(fn, { ...args, p_epoch: E }, asA);
+    assert.equal(r.status, 400, why + ": " + brief(r));
+    assert.equal(r.json.code, "22023", why + ": " + brief(r));
+  };
 
   // --- sign-up and sign-in --------------------------------------------------
-  await check("signup endpoint is refused", async () => {
+  await check("signup is refused", async () => {
     const pw = randomBytes(18).toString("base64url");
     secrets.add(pw);
     const email = `hv-sec-${tag}-x@${DOMAIN}`;
@@ -238,450 +321,577 @@ async function main() {
     refused(r, [400, 403, 422], "anonymous sign-in");
     assert.ok(!r.json?.access_token, "anonymous sign-in returned a session");
   });
-  await check("existing user signs in with a password", async () => {
+  await check("an admin-created, confirmed owner signs in with a password; a wrong password is refused", async () => {
     assert.ok(sa.token && sb.token);
-  });
-  await check("wrong password is refused", async () => {
     const r = await req("/auth/v1/token?grant_type=password", {
       method: "POST",
       body: { email: A.email, password: "definitely-not-the-password-1" },
     });
     refused(r, [400, 401, 403], "wrong password");
   });
-  await check("admin API refuses the publishable key and a user token", async () => {
+  await check("the auth admin API refuses the publishable key and a user token", async () => {
     refused(await req("/auth/v1/admin/users", {}), [401, 403], "publishable key");
     refused(await req("/auth/v1/admin/users", asA), [401, 403], "owner token");
   });
 
-  // --- owner: rows -------------------------------------------------------------
-  let r1, r2, r3, r4;
-  await check("owner pushes items and gets rising revs", async () => {
-    const a = await rpc("push_item", { p_id: "i1", p_base_rev: null, p_data: { name: "one" }, p_deleted: false }, asA);
-    const b = await rpc("push_item", { p_id: "i2", p_base_rev: null, p_data: { name: "two" }, p_deleted: false }, asA);
-    assert.equal(a.json?.status, "ok", brief(a));
-    assert.equal(b.json?.status, "ok", brief(b));
-    r1 = a.json.rev;
-    r2 = b.json.rev;
-    assert.ok(Number.isInteger(r1) && r2 > r1, "revs must rise");
+  // --- vault lifecycle --------------------------------------------------------
+  await check("before init: vault_open is empty and every epoch function answers epoch null", async () => {
+    const o = await rpc("vault_open", {}, asA);
+    assert.equal(o.json.epoch, null, brief(o));
+    assert.equal(o.json.kdf, null);
+    assert.equal(o.json.key_check, null);
+    assert.equal(o.json.usage.items, 0);
+    assert.deepEqual(Object.keys(o.json.limits).sort(), [...LIMIT_COLUMNS].sort());
+    for (const epoch of [ANY_EPOCH, null])
+      for (const [fn, args] of Object.entries(clientCalls(epoch)))
+        if ("p_epoch" in args) assert.deepEqual((await rpc(fn, args, asA)).json, { status: "epoch", epoch: null }, fn);
   });
-  await check("owner pulls by rev cursor, in order", async () => {
-    const all = await items(asA, "select=id,rev,deleted,data&rev=gt.0&order=rev.asc");
-    assert.deepEqual(all.json.map((x) => x.id), ["i1", "i2"]);
-    assert.deepEqual(all.json[0].data, { name: "one" });
-    const after = await items(asA, `select=id,rev&rev=gt.${r1}&order=rev.asc`);
-    assert.deepEqual(after.json.map((x) => x.id), ["i2"]);
+  await check("vault_init validates its input", async () => {
+    const bad = [
+      [null, "k"], [[], "k"], ["x", "k"], [{}, "k"],
+      [{ ...KDF, name: "scrypt" }, "k"], [{ ...KDF, salt: 5 }, "k"], [{ ...KDF, salt: "s".repeat(65) }, "k"],
+      [{ ...KDF, iterations: 99999 }, "k"], [{ ...KDF, iterations: 10000001 }, "k"],
+      [{ ...KDF, iterations: 600000.5 }, "k"], [{ ...KDF, iterations: "600000" }, "k"],
+      [{ ...KDF, extra: 1 }, "k"], [KDF, null], [KDF, "k".repeat(201)],
+    ];
+    for (const [k, c] of bad) {
+      const r = await rpc("vault_init", { p_kdf: k, p_key_check: c }, asA);
+      assert.equal(r.status, 400, JSON.stringify(k) + " " + brief(r));
+      assert.equal(r.json.code, "22023", brief(r));
+    }
+    assert.equal((await rpc("vault_open", {}, asA)).json.epoch, null, "a refused init created a vault");
   });
-  await check("stale base rev is a conflict and changes nothing", async () => {
-    const c = await rpc("push_item", { p_id: "i1", p_base_rev: r1 - 1, p_data: { name: "other" }, p_deleted: false }, asA);
-    assert.equal(c.json?.status, "conflict", brief(c));
-    assert.equal(c.json.rev, r1);
-    assert.deepEqual(c.json.data, { name: "one" });
-    assert.equal(c.json.deleted, false);
-    const now = await items(asA, "select=rev,data&id=eq.i1");
-    assert.deepEqual(now.json, [{ rev: r1, data: { name: "one" } }]);
+  await check("vault_init has one winner, then returns the stored parameters unchanged", async () => {
+    const tries = await Promise.all(
+      Array.from({ length: 6 }, (_, k) => rpc("vault_init", { p_kdf: KDF, p_key_check: "check-" + k }, asA)),
+    );
+    const won = tries.map((r, k) => [r.json, k]).filter(([j]) => j?.status === "ok");
+    assert.equal(won.length, 1, tries.map(brief).join("\n"));
+    const [{ epoch }, k] = won[0];
+    const stored = { epoch, kdf: KDF, key_check: "check-" + k };
+    for (const r of tries) if (r.json.status !== "ok") assert.deepEqual(r.json, { status: "exists", ...stored });
+    const o = (await rpc("vault_open", {}, asA)).json;
+    assert.deepEqual({ epoch: o.epoch, kdf: o.kdf, key_check: o.key_check }, stored);
+    E = epoch;
   });
-  await check("identical retry returns the same rev", async () => {
-    const again = await rpc("push_item", { p_id: "i1", p_base_rev: null, p_data: { name: "one" }, p_deleted: false }, asA);
-    assert.deepEqual(again.json, { status: "ok", rev: r1 });
+  await check("a wrong or null epoch is answered on every function that takes one, and writes nothing", async () => {
+    for (const epoch of [ANY_EPOCH, null])
+      for (const [fn, args] of Object.entries(clientCalls(epoch)))
+        if ("p_epoch" in args) assert.deepEqual((await rpc(fn, args, asA)).json, { status: "epoch", epoch: E }, fn);
+    const u = await usage();
+    assert.equal(u.item_rows + u.photo_rows, 0);
   });
-  await check("matching base rev updates", async () => {
-    const u = await rpc("push_item", { p_id: "i1", p_base_rev: r1, p_data: { name: "one!" }, p_deleted: false }, asA);
-    assert.equal(u.json?.status, "ok", brief(u));
-    r3 = u.json.rev;
-    assert.ok(r3 > r2);
+
+  // --- items ------------------------------------------------------------------
+  await check("push_item: insert, update, conflict, retry, tombstone, revive", async () => {
+    const a = await push("i1", null, env("one"));
+    const b = await push("i2", null, env("two"));
+    assert.equal(a.status, "ok");
+    assert.ok(Number.isInteger(a.rev) && b.rev > a.rev, "revs must rise");
+    assert.deepEqual(await push("i1", null, env("one")), { status: "ok", rev: a.rev }, "retry of the insert");
+    assert.deepEqual(await push("i1", a.rev - 1, env("other")), {
+      status: "conflict", rev: a.rev, data: env("one"), deleted: false,
+    });
+    const u = await push("i1", a.rev, env("one!"));
+    assert.equal(u.rev, b.rev + 1, "retries and conflicts must not consume a rev");
+    assert.deepEqual(await push("i1", a.rev, env("one!")), { status: "ok", rev: u.rev }, "retry of the update");
+    const t = await push("i2", b.rev, env("gone"), true);
+    assert.equal(t.status, "ok");
+    assert.deepEqual(await push("i2", b.rev, env("gone"), true), { status: "ok", rev: t.rev }, "retry of the tombstone");
+    assert.deepEqual(await push("i2", b.rev, env("edit")), {
+      status: "conflict", rev: t.rev, data: env("gone"), deleted: true,
+    });
+    assert.deepEqual(await pull(0), {
+      status: "ok",
+      rows: [
+        { id: "i1", rev: u.rev, data: env("one!"), deleted: false },
+        { id: "i2", rev: t.rev, data: env("gone"), deleted: true },
+      ],
+      more: false,
+    });
+    assert.equal((await push("i2", t.rev, env("two again"))).status, "ok", "revive");
   });
-  await check("tombstone keeps the row, clears the data, and is retry-safe", async () => {
-    const t = await rpc("push_item", { p_id: "i2", p_base_rev: r2, p_data: null, p_deleted: true }, asA);
-    assert.equal(t.json?.status, "ok", brief(t));
-    r4 = t.json.rev;
-    assert.ok(r4 > r3);
-    const row = await items(asA, "select=deleted,data,rev&id=eq.i2");
-    assert.deepEqual(row.json, [{ deleted: true, data: null, rev: r4 }]);
-    const again = await rpc("push_item", { p_id: "i2", p_base_rev: null, p_data: null, p_deleted: true }, asA);
-    assert.deepEqual(again.json, { status: "ok", rev: r4 });
+  await check("push_item rejects anything that is not an envelope, and bad ids", async () => {
+    const bad = [null, {}, [], "text", 5, { v: 1, n: "n" }, { v: "1", n: "n", c: "c" }, { v: 1, n: null, c: "c" },
+      { v: 1, n: "n", c: "c", name: "plaintext" }];
+    for (const d of bad)
+      for (const del of [false, true])
+        await invalid("push_item", { p_id: "bad", p_base_rev: null, p_data: d, p_deleted: del }, JSON.stringify(d));
+    for (const id of [null, "", "a/b", "../i1", "a.b", "a".repeat(65)])
+      await invalid("push_item", { p_id: id, p_base_rev: null, p_data: env("x"), p_deleted: false }, "id " + id);
+    assert.equal((await usage()).item_rows, 2);
   });
-  await check("an edit against a tombstone is a conflict, then can revive it", async () => {
-    const c = await rpc("push_item", { p_id: "i2", p_base_rev: r2, p_data: { name: "two again" }, p_deleted: false }, asA);
-    assert.equal(c.json?.status, "conflict", brief(c));
-    assert.equal(c.json.deleted, true);
-    const v = await rpc("push_item", { p_id: "i2", p_base_rev: r4, p_data: { name: "two again" }, p_deleted: false }, asA);
-    assert.equal(v.json?.status, "ok", brief(v));
+  await check("item sizes: the default limits hold at the boundary, for live rows and tombstones", async () => {
+    // The limit counts jsonb text, which prints as {"c": "...", "n": "...", "v": 1}.
+    const overhead = JSON.stringify(env("")).length + 5;
+    assert.equal((await push("big", null, env("x".repeat(49152 - overhead)))).status, "ok");
+    const over = { status: "over_budget", reason: "item_size" };
+    assert.deepEqual(await push("big2", null, env("x".repeat(49153 - overhead))), over);
+    assert.equal((await push("tomb", null, env("x".repeat(1024 - overhead)), true)).status, "ok");
+    assert.deepEqual(await push("tomb2", null, env("x".repeat(1025 - overhead)), true), over);
   });
-  await check("usage reports live rows and the budgets", async () => {
-    const u = await rpc("vault_usage", {}, asA);
-    assert.equal(u.json?.items, 2, brief(u));
-    assert.equal(u.json.photos, 0);
-    assert.equal(u.json.photo_bytes, 0);
-    assert.ok(u.json.photo_budget > 0 && u.json.max_items > 0);
+  await check("concurrent pushes: distinct ids all land with distinct revs; one id has exactly one winner", async () => {
+    const many = await Promise.all(Array.from({ length: 16 }, (_, k) => push("c" + k, null, env(k))));
+    assert.ok(many.every((r) => r.status === "ok"));
+    assert.equal(new Set(many.map((r) => r.rev)).size, 16, "revs collided");
+    const base = (await push("race", null, env("base"))).rev;
+    const race = await Promise.all(Array.from({ length: 10 }, (_, k) => push("race", base, env("r" + k))));
+    const won = race.filter((r) => r.status === "ok");
+    const lost = race.filter((r) => r.status === "conflict");
+    assert.equal(won.length, 1, "expected one winner, got " + won.length);
+    assert.equal(lost.length, 9);
+    const stored = (await pullAll()).find((r) => r.id === "race");
+    assert.equal(stored.rev, won[0].rev);
+    assert.ok(lost.every((r) => r.rev === stored.rev && r.data.c === stored.data.c), "losers must see the winner's row");
   });
-  let r5;
-  await check("direct insert that bypasses the RPC still gets a rev and the caller as owner", async () => {
-    const d = await req("/rest/v1/vault_items", {
+  await check("pull_items: 1,100 rows arrive complete and in order while pushes interleave", async () => {
+    const before = (await usage()).item_rows;
+    const want = new Map((await pullAll()).map((r) => [r.id, r.rev]));
+    const jobs = Array.from({ length: 1100 }, (_, k) => k);
+    let writing = true;
+    const writers = Array.from({ length: 12 }, async () => {
+      for (let k; (k = jobs.shift()) !== undefined; ) {
+        const id = "p" + k;
+        const r = await push(id, null, env(k), k % 10 === 0);
+        want.set(id, r.rev);
+        // Move some rows that a reader may already have passed.
+        if (k % 7 === 0) want.set(id, (await push(id, r.rev, env(k + "b"), k % 10 === 0)).rev);
+      }
+    });
+    const done = Promise.all(writers).finally(() => (writing = false));
+    // A client's cursor loop, running against the writers.
+    const got = new Map();
+    let cursor = 0;
+    const reader = (async () => {
+      for (;;) {
+        const last = !writing;
+        const p = await pull(cursor, 90);
+        for (const r of p.rows) {
+          assert.ok(r.rev > cursor, "out of order");
+          cursor = r.rev;
+          got.set(r.id, r.rev);
+        }
+        if (last && !p.more) return;
+      }
+    })();
+    await Promise.all([done, reader]);
+    assert.deepEqual([...got].sort(), [...want].sort(), "the interleaved reader missed a row");
+    // Then a fresh device, in full pages.
+    const first = await pull(0, 100000);
+    assert.equal(first.rows.length, 500, "p_limit must clamp to 500");
+    assert.equal(first.more, true);
+    const all = await pullAll();
+    assert.equal(all.length, before + 1100);
+    assert.ok(all.every((r, i) => i === 0 || r.rev > all[i - 1].rev), "pages out of order");
+    assert.deepEqual(all.map((r) => [r.id, r.rev]).sort(), [...want].sort());
+    assert.equal(all.filter((r) => /^p\d+$/.test(r.id) && r.deleted).length, 110, "tombstones must be pulled");
+    assert.equal((await pull(0, 0)).rows.length, 1, "p_limit must clamp to 1");
+  });
+
+  // --- photos -------------------------------------------------------------------
+  const MAX = 3145728;
+  const bytes1 = blob(4096, 7);
+  const sha1 = sha256(bytes1);
+  const bytes2 = blob(5000, 9);
+  await check("push_photo validates size, hash and id", async () => {
+    for (const n of [null, 0, -1, MAX + 1])
+      assert.deepEqual(await register("pa", n, sha1), { status: "over_budget", reason: "photo_size" });
+    for (const h of [null, "", "zz", sha1.toUpperCase(), sha1 + "0", "a".repeat(200000)])
+      await invalid("push_photo", { p_id: "pa", p_bytes: 10, p_sha256: h, p_deleted: false }, "sha256");
+    await invalid("push_photo", { p_id: "a/b", p_bytes: 10, p_sha256: sha1, p_deleted: false }, "id");
+    assert.equal((await usage()).photo_rows, 0);
+  });
+  await check("upload without a registered row is refused", async () => {
+    refused(await upload(asA, pathA("pa"), bytes1), [403], "unregistered");
+  });
+  await check("register: pending row is accounted at the maximum, retry is idempotent, other content conflicts", async () => {
+    const r = await register("pa", bytes1.length, sha1);
+    assert.equal(r.status, "ok");
+    assert.equal(r.uploaded, false);
+    assert.deepEqual(await register("pa", bytes1.length, sha1), r);
+    const conflict = { status: "conflict", bytes: bytes1.length, sha256: sha1, uploaded: false };
+    assert.deepEqual(await register("pa", bytes1.length + 1, sha1), conflict);
+    assert.deepEqual(await register("pa", bytes1.length, sha256("other")), conflict);
+    assert.equal((await usage()).photo_bytes, MAX);
+    assert.deepEqual(await mark("pa"), { status: "missing" });
+  });
+  await check("upload refused: wrong folder, name, content type or size", async () => {
+    refused(await upload(asA, pathB("pa"), bytes1), [403], "another folder");
+    refused(await upload(asA, "pa", bytes1), [403], "no folder");
+    refused(await upload(asA, pathA("pa.jpg"), bytes1), [403], "extension");
+    refused(await upload(asA, pathA("x/pa"), bytes1), [403], "nested");
+    refused(await upload(asA, pathA("pa"), bytes1, { type: "image/jpeg" }), [400, 415, 422], "jpeg");
+    refused(await upload(asA, pathA("pa"), blob(MAX + 1, 1)), [413], "over 3 MiB");
+    refused(await download(asA, pathA("pa")), [400, 404], "nothing should have been stored");
+  });
+  await check("upload, confirm: records the real size and lowers the accounted total", async () => {
+    const u = await upload(asA, pathA("pa"), bytes1);
+    assert.ok(u.ok, brief(u));
+    refused(await upload(asA, pathA("pa"), bytes2), [409], "second upload while pending");
+    refused(await upload(asA, pathA("pa"), bytes2, { upsert: true }), [403], "upsert while pending");
+    const m = await mark("pa");
+    assert.equal(m.status, "ok");
+    assert.equal(m.bytes, bytes1.length);
+    assert.deepEqual(await mark("pa"), m, "confirm must be idempotent");
+    assert.equal((await usage()).photo_bytes, bytes1.length);
+    assert.deepEqual(await register("pa", bytes1.length, sha1), { status: "ok", rev: m.rev, uploaded: true });
+  });
+  await check("a confirmed object cannot be replaced: upload, upsert, PUT, copy and move are refused", async () => {
+    refused(await upload(asA, pathA("pa"), bytes2), [403, 409], "second upload");
+    refused(await upload(asA, pathA("pa"), bytes2, { upsert: true }), [403, 409], "upsert");
+    refused(await upload(asA, pathA("pa"), bytes2, { method: "PUT" }), [403, 404, 409], "put");
+    assert.equal((await register("pb", bytes2.length, sha256(bytes2))).status, "ok");
+    const to = (id) => ({ bucketId: "vault", sourceKey: pathA("pa"), destinationKey: pathA(id) });
+    refused(await req("/storage/v1/object/copy", { method: "POST", ...asA, body: to("unregistered") }), [403, 404], "copy");
+    refused(await req("/storage/v1/object/move", { method: "POST", ...asA, body: to("pb") }), [403, 404], "move");
+    const d = await download(asA, pathA("pa"));
+    assert.ok(d.ok && sha256(d.buf) === sha1, "object content changed");
+    refused(await download(asA, pathA("pb")), [404], "move must not have landed");
+  });
+  // A signed upload URL is authorised when it is made and used with RLS bypassed.
+  const signUpload = async (id, upsert) => {
+    const r = await req("/storage/v1/object/upload/sign/vault/" + pathA(id), {
+      method: "POST", ...asA, body: {}, headers: upsert ? { "x-upsert": "true" } : {},
+    });
+    assert.ok(r.ok && r.json?.url, brief(r));
+    return "/storage/v1" + r.json.url;
+  };
+  const useSigned = (url, bytes) =>
+    req(url, { method: "PUT", bearer: null, bytes, headers: { "content-type": "application/octet-stream" } });
+  await check("signed upload URLs cannot overwrite, replace or outlive a photo", async () => {
+    assert.equal((await register("ps", bytes1.length, sha1)).status, "ok");
+    const plain = await signUpload("ps", false);
+    const upsert = await signUpload("ps", true);
+    const spare = await signUpload("ps", false);
+    assert.ok((await useSigned(plain, bytes1)).ok, "a signed URL may fill a pending row");
+    refused(await useSigned(upsert, bytes2), null, "signed upsert while pending");
+    assert.equal((await mark("ps")).status, "ok");
+    refused(await useSigned(upsert, bytes2), null, "signed upsert after confirm");
+    assert.equal(sha256((await download(asA, pathA("ps"))).buf), sha1, "object content changed");
+    assert.ok((await removeObject(asA, pathA("ps"))).ok);
+    refused(await useSigned(spare, bytes2), null, "signed upload after delete");
+    refused(await useSigned(upsert, bytes2), null, "signed upsert after delete");
+    assert.equal((await buryPhoto("ps")).status, "ok");
+    refused(await useSigned(spare, bytes2), null, "signed upload to a tombstone");
+    refused(await download(asA, pathA("ps")), [404], "nothing should have been stored");
+  });
+  await check("a resumable upload cannot be started for a confirmed photo", async () => {
+    const meta = { bucketName: "vault", objectName: pathA("pa"), contentType: "application/octet-stream" };
+    const r = await req("/storage/v1/upload/resumable", {
       method: "POST",
       ...asA,
-      headers: { prefer: "return=representation" },
-      body: { id: "i3", data: { name: "direct" }, rev: 1 },
+      headers: {
+        "tus-resumable": "1.0.0",
+        "upload-length": "10",
+        "upload-metadata": Object.entries(meta).map(([k, v]) => k + " " + Buffer.from(v).toString("base64")).join(","),
+      },
     });
-    assert.equal(d.status, 201, brief(d));
-    r5 = d.json[0].rev;
-    assert.ok(r5 > r4, "server must assign the rev, ignoring the client's");
-    assert.equal(d.json[0].owner, A.id);
+    refused(r, [403, 409], "resumable upload");
   });
-  await check("owner cannot move a row to another account", async () => {
-    const p = await req("/rest/v1/vault_items?id=eq.i3", {
-      method: "PATCH",
-      ...asA,
-      headers: { prefer: "return=representation" },
-      body: { owner: B.id },
+  await check("photo_status reports existing rows only", async () => {
+    assert.deepEqual(await call("photo_status", { p_ids: ["pb", "pa", "nope"] }), {
+      status: "ok",
+      rows: [
+        { id: "pa", uploaded: true, deleted: false, bytes: bytes1.length, sha256: sha1 },
+        { id: "pb", uploaded: false, deleted: false, bytes: bytes2.length, sha256: sha256(bytes2) },
+      ],
     });
-    assert.ok(!p.ok || p.json?.[0]?.owner === A.id, brief(p));
-    refused(
-      await req("/rest/v1/vault_items", { method: "POST", ...asA, body: { id: "i4", owner: B.id, data: {} } }),
-      [403],
-      "insert for another owner",
-    );
-    assert.deepEqual((await items(asB)).json, []);
+    await invalid("photo_status", { p_ids: Array(501).fill("x") }, "501 ids");
   });
-  await check("nobody can hard-delete rows through REST", async () => {
-    refused(await req("/rest/v1/vault_items?id=eq.i3", { method: "DELETE", ...asA }), [401, 403], "owner delete");
-    refused(await req("/rest/v1/vault_items?id=eq.i3", { method: "DELETE", ...asB }), [401, 403], "stranger delete");
-    refused(await req("/rest/v1/vault_items?id=eq.i3", { method: "DELETE", ...admin }), [401, 403], "secret key delete");
-    refused(await req("/rest/v1/vault_photos?id=eq.x", { method: "DELETE", ...asA }), [401, 403], "owner photo delete");
-    const still = await items(admin, "select=id&id=eq.i3");
-    assert.equal(still.json?.length, 1, "row vanished");
+  await check("a wrong declared size is corrected on confirm; a zero-byte object is invalid", async () => {
+    assert.equal((await register("pw", 1, sha1)).status, "ok");
+    assert.ok((await upload(asA, pathA("pw"), bytes2)).ok);
+    assert.equal((await mark("pw")).bytes, bytes2.length);
+    assert.equal((await register("pz", 10, sha1)).status, "ok");
+    const z = await upload(asA, pathA("pz"), blob(0, 0));
+    assert.ok(z.ok, brief(z));
+    assert.deepEqual(await mark("pz"), { status: "invalid_object" });
+    assert.equal((await call("photo_status", { p_ids: ["pz"] })).rows[0].uploaded, false);
+    assert.ok((await removeObject(asA, pathA("pz"))).ok);
+    assert.equal((await buryPhoto("pz")).status, "ok");
+  });
+  await check("the owner lists and downloads their own objects", async () => {
+    const l = await list(asA, A.id);
+    assert.deepEqual(l.json?.map((x) => x.name).sort(), ["pa", "pw"], brief(l));
+  });
+  await check("delete, tombstone, revive: each step only in that order", async () => {
+    assert.deepEqual(await buryPhoto("pa"), { status: "object_exists" });
+    assert.ok((await removeObject(asA, pathA("pa"))).ok);
+    refused(await download(asA, pathA("pa")), [400, 404], "download after delete");
+    refused(await upload(asA, pathA("pa"), bytes2), [403], "re-upload while the row still says uploaded");
+    const t = await buryPhoto("pa");
+    assert.equal(t.status, "ok");
+    assert.deepEqual(await buryPhoto("pa"), t);
+    assert.deepEqual((await call("photo_status", { p_ids: ["pa"] })).rows, [
+      { id: "pa", uploaded: false, deleted: true, bytes: 0, sha256: "" },
+    ]);
+    refused(await upload(asA, pathA("pa"), bytes2), [403], "upload to a tombstone");
+    const v = await register("pa", bytes2.length, sha256(bytes2));
+    assert.ok(v.status === "ok" && v.uploaded === false && v.rev > t.rev);
+    assert.ok((await upload(asA, pathA("pa"), bytes2)).ok, "upload after registering afresh");
+    assert.equal((await mark("pa")).bytes, bytes2.length);
+  });
+  await check("tombstoning an unknown photo creates no row", async () => {
+    const n = (await usage()).photo_rows;
+    assert.deepEqual(await buryPhoto("ghost"), { status: "ok", rev: null });
+    assert.equal((await usage()).photo_rows, n);
+  });
+  await check("an upload racing a tombstone never leaves an object without a live row", async () => {
+    for (let k = 0; k < 60; k++) {
+      const id = "x" + k;
+      assert.equal((await register(id, 1000, sha1)).status, "ok");
+      const [, t] = await Promise.all([
+        upload(asA, pathA(id), blob(1000, k + 1)),
+        new Promise((r) => setTimeout(r, k % 20)).then(() => buryPhoto(id)),
+      ]);
+      const stored = (await download(asA, pathA(id))).ok;
+      assert.equal(t.status, stored ? "object_exists" : "ok", id);
+      if (stored) {
+        assert.ok((await removeObject(asA, pathA(id))).ok);
+        assert.equal((await buryPhoto(id)).status, "ok");
+      }
+    }
+  });
+
+  // --- tables are closed to everyone ----------------------------------------------
+  const identities = [
+    ["publishable key only", { bearer: null }],
+    ["publishable key as bearer", {}],
+    ["owner session", asA],
+    ["stranger session", asB],
+  ];
+  for (const [label, who] of identities)
+    await check("tables are closed: " + label, async () => {
+      for (const [t, row] of Object.entries(TABLES)) {
+        refused(await req(`/rest/v1/${t}?select=*`, who), [401, 403], t + " select");
+        refused(await req(`/rest/v1/${t}`, { method: "POST", ...who, body: row }), [401, 403], t + " insert");
+        refused(await req(`/rest/v1/${t}?owner=eq.${A.id}`, { method: "PATCH", ...who, body: { owner: B.id } }), [401, 403], t + " update");
+        refused(await req(`/rest/v1/${t}?owner=eq.${A.id}`, { method: "DELETE", ...who }), [401, 403], t + " delete");
+      }
+    });
+  await check("the secret key can read tables but not write or delete", async () => {
+    for (const [t, row] of Object.entries(TABLES)) {
+      const r = await req(`/rest/v1/${t}?select=owner&owner=eq.${A.id}&limit=1`, admin);
+      assert.equal(r.json?.length, 1, t + ": " + brief(r));
+      refused(await req(`/rest/v1/${t}`, { method: "POST", ...admin, body: { owner: A.id, ...row } }), [401, 403], t + " insert");
+      refused(await req(`/rest/v1/${t}?owner=eq.${A.id}`, { method: "PATCH", ...admin, body: { owner: B.id } }), [401, 403], t + " update");
+      refused(await req(`/rest/v1/${t}?owner=eq.${A.id}`, { method: "DELETE", ...admin }), [401, 403], t + " delete");
+    }
+  });
+  await check("a request with no key at all is refused", async () => {
+    refused(await req("/rest/v1/vault_items?select=*", { key: "", bearer: null }), [401, 403], "no apikey");
+    refused(await req("/rest/v1/rpc/vault_open", { method: "POST", key: "", bearer: null, body: {} }), [401, 403], "no apikey rpc");
   });
   await check("the private schema is not reachable through the API", async () => {
     refused(await req("/rest/v1/owner?select=*", asA), null, "private.owner");
     refused(await req("/rest/v1/limits?select=*", { ...asA, headers: { "accept-profile": "private" } }), null, "private.limits");
-    refused(await rpc("is_owner", {}, asA), null, "private.is_owner as rpc");
+    for (const fn of ["is_owner", "can_upload", "lock_owner"]) refused(await rpc(fn, {}, asA), null, fn);
   });
 
-  // --- owner: photos and storage -------------------------------------------------
-  const photoA = jpeg(4096, 7);
-  const shaA = sha256(photoA);
-  let pRev;
-  await check("upload without a registered photo row is refused", async () => {
-    refused(await upload(asA, pathA("pa"), photoA), [400, 403], "unregistered upload");
-  });
-  await check("owner registers a photo", async () => {
-    // Declared size is deliberately wrong: mark_photo_uploaded must correct it.
-    const p = await rpc("push_photo", { p_id: "pa", p_bytes: photoA.length + 7, p_sha256: shaA, p_deleted: false }, asA);
-    assert.equal(p.json?.status, "ok", brief(p));
-    assert.equal(p.json.uploaded, false);
-    pRev = p.json.rev;
-    const m = await rpc("mark_photo_uploaded", { p_id: "pa" }, asA);
-    assert.deepEqual(m.json, { status: "missing" });
-  });
-  await check("upload for a registered photo succeeds", async () => {
-    const u = await upload(asA, pathA("pa"), photoA);
-    assert.ok(u.ok, brief(u));
-  });
-  await check("a second upload, upsert or overwrite of the same object is refused", async () => {
-    const other = jpeg(4096, 9);
-    refused(await upload(asA, pathA("pa"), other), [400, 403, 409], "second upload");
-    refused(await upload(asA, pathA("pa"), other, { upsert: true }), [400, 403, 409], "upsert");
-    refused(await upload(asA, pathA("pa"), other, { method: "PUT" }), [400, 403, 404, 409], "overwrite");
-    const d = await download(asA, pathA("pa"));
-    assert.equal(sha256(d.buf), shaA, "object content changed");
-  });
-  await check("mark_photo_uploaded records the real object size", async () => {
-    const m = await rpc("mark_photo_uploaded", { p_id: "pa" }, asA);
-    assert.equal(m.json?.status, "ok", brief(m));
-    assert.equal(m.json.bytes, photoA.length);
-    assert.ok(m.json.rev > pRev);
-    const row = await req("/rest/v1/vault_photos?select=bytes,uploaded,sha256&id=eq.pa", asA);
-    assert.deepEqual(row.json, [{ bytes: photoA.length, uploaded: true, sha256: shaA }]);
-    const again = await rpc("push_photo", { p_id: "pa", p_bytes: photoA.length, p_sha256: shaA, p_deleted: false }, asA);
-    assert.equal(again.json?.rev, m.json.rev, "re-registering must not write");
-    assert.equal(again.json.uploaded, true);
-    assert.equal((await rpc("mark_photo_uploaded", { p_id: "nope" }, asA)).json?.status, "missing");
-  });
-  await check("oversize, non-JPEG and misnamed uploads are refused", async () => {
-    const p = await rpc("push_photo", { p_id: "pb", p_bytes: 999, p_sha256: sha256("pb"), p_deleted: false }, asA);
-    assert.equal(p.json?.status, "ok", brief(p));
-    refused(await upload(asA, pathA("pb"), jpeg(2048, 1), { type: "image/png" }), [400, 415, 422], "png content type");
-    refused(await upload(asA, pathA("pb"), jpeg(3145728 + 1, 1)), [400, 413], "over 3 MiB");
-    refused(await upload(asA, pathA("pb", "png"), jpeg(2048, 1)), [400, 403, 415], "wrong extension");
-    refused(await upload(asA, `${A.id}/nested/pb.jpg`, jpeg(2048, 1)), [400, 403], "nested path");
-    refused(await download(asA, pathA("pb")), [400, 404], "nothing should have been stored");
-  });
-  await check("owner lists and downloads their own object", async () => {
-    const l = await req("/storage/v1/object/list/vault", { method: "POST", ...asA, body: { prefix: A.id, limit: 100 } });
-    assert.deepEqual(l.json?.map((x) => x.name), ["pa.jpg"], brief(l));
-    const d = await download(asA, pathA("pa"));
-    assert.ok(d.ok && sha256(d.buf) === shaA, "download mismatch");
-  });
-
-  // --- no session: publishable key only ----------------------------------------
-  for (const [label, who] of anonStyles) {
-    await check("no session (" + label + "): tables are closed", async () => {
-      const rows = {
-        vault_items: { id: "z", data: {} },
-        vault_photos: { id: "z", bytes: 10, sha256: sha256("z") },
-      };
-      for (const [t, row] of Object.entries(rows)) {
-        refused(await req(`/rest/v1/${t}?select=*`, who), [401, 403], t + " select");
-        refused(await req(`/rest/v1/${t}`, { method: "POST", ...who, body: row }), [401, 403], t + " insert");
-        refused(await req(`/rest/v1/${t}?id=not.is.null`, { method: "PATCH", ...who, body: { deleted: true } }), [401, 403], t + " update");
-        refused(await req(`/rest/v1/${t}?id=not.is.null`, { method: "DELETE", ...who }), [401, 403], t + " delete");
-      }
-    });
-    await check("no session (" + label + "): every RPC is closed", async () => {
-      const calls = {
-        push_item: { p_id: "z", p_base_rev: null, p_data: {}, p_deleted: false },
-        push_photo: { p_id: "z", p_bytes: 10, p_sha256: sha256("z"), p_deleted: false },
-        mark_photo_uploaded: { p_id: "pa" },
-        vault_usage: {},
-        admin_set_owner: { p_uid: B.id },
-        admin_get_owner: {},
-      };
-      for (const [fn, args] of Object.entries(calls)) refused(await rpc(fn, args, who), [401, 403, 404], fn);
-    });
-    await check("no session (" + label + "): storage is closed", async () => {
-      const l = await req("/storage/v1/object/list/vault", { method: "POST", ...who, body: { prefix: A.id, limit: 100 } });
-      assert.ok(!l.ok || (Array.isArray(l.json) && l.json.length === 0), "list leaked: " + brief(l));
-      refused(await download(who, pathA("pa")), [400, 401, 403, 404], "download");
-      refused(await req("/storage/v1/object/public/vault/" + pathA("pa"), { key: "", bearer: null }), [400, 401, 403, 404], "public url");
-      refused(await req("/storage/v1/object/sign/vault/" + pathA("pa"), { method: "POST", ...who, body: { expiresIn: 60 } }), [400, 401, 403, 404], "signed url");
-      refused(await upload(who, pathA("pb"), jpeg(2048, 2)), [400, 401, 403], "upload");
-      refused(await req("/storage/v1/object/vault/" + pathA("pa"), { method: "DELETE", ...who }), [400, 401, 403, 404], "delete");
-    });
-  }
-  await check("a request with no key at all is refused", async () => {
-    refused(await req("/rest/v1/vault_items?select=*", { key: "", bearer: null }), [401, 403], "no apikey");
-  });
-
-  // --- signed-in stranger --------------------------------------------------------
-  await check("stranger sees none of the owner's rows", async () => {
-    assert.deepEqual((await items(asB)).json, []);
-    assert.deepEqual((await req("/rest/v1/vault_photos?select=*", asB)).json, []);
-  });
-  await check("stranger: every RPC is refused", async () => {
-    refused(await rpc("push_item", { p_id: "b1", p_base_rev: null, p_data: {}, p_deleted: false }, asB), [403], "push_item");
-    refused(await rpc("push_item", { p_id: "i1", p_base_rev: r3, p_data: { hacked: true }, p_deleted: false }, asB), [403], "push_item on owner's id");
-    refused(await rpc("push_photo", { p_id: "b1", p_bytes: 10, p_sha256: sha256("b"), p_deleted: false }, asB), [403], "push_photo");
-    refused(await rpc("push_photo", { p_id: "pa", p_bytes: null, p_sha256: null, p_deleted: true }, asB), [403], "push_photo tombstone");
-    refused(await rpc("mark_photo_uploaded", { p_id: "pa" }, asB), [403], "mark_photo_uploaded");
-    refused(await rpc("vault_usage", {}, asB), [403], "vault_usage");
-  });
-  await check("stranger: direct writes are refused or touch nothing", async () => {
-    refused(await req("/rest/v1/vault_items", { method: "POST", ...asB, body: { id: "b1", data: {} } }), [403], "own-row insert");
-    refused(await req("/rest/v1/vault_items", { method: "POST", ...asB, body: { id: "b2", owner: A.id, data: {} } }), [403], "insert as owner");
-    refused(await req("/rest/v1/vault_photos", { method: "POST", ...asB, body: { id: "b1", bytes: 10, sha256: sha256("b") } }), [403], "photo insert");
-    const p = await req("/rest/v1/vault_items?id=eq.i1", {
-      method: "PATCH",
-      ...asB,
-      headers: { prefer: "return=representation" },
-      body: { data: { hacked: true } },
-    });
-    assert.ok(!p.ok || (Array.isArray(p.json) && p.json.length === 0), "patch touched rows: " + brief(p));
-    const row = await items(asA, "select=rev,data&id=eq.i1");
-    assert.deepEqual(row.json, [{ rev: r3, data: { name: "one!" } }]);
-  });
-  await check("stranger: storage is closed in both folders", async () => {
-    refused(await upload(asB, `${B.id}/b1.jpg`, jpeg(2048, 3)), [400, 403], "upload to own folder");
-    // pb is registered and live for the owner, and still must not accept a stranger's bytes.
-    refused(await upload(asB, pathA("pb"), jpeg(2048, 3)), [400, 403], "upload into owner's folder");
-    refused(await download(asB, pathA("pa")), [400, 403, 404], "download");
-    refused(await req("/storage/v1/object/sign/vault/" + pathA("pa"), { method: "POST", ...asB, body: { expiresIn: 60 } }), [400, 403, 404], "signed url");
-    const l = await req("/storage/v1/object/list/vault", { method: "POST", ...asB, body: { prefix: A.id, limit: 100 } });
-    assert.ok(!l.ok || (Array.isArray(l.json) && l.json.length === 0), "list leaked: " + brief(l));
-    await req("/storage/v1/object/vault/" + pathA("pa"), { method: "DELETE", ...asB });
-    await req("/storage/v1/object/vault", { method: "DELETE", ...asB, body: { prefixes: [pathA("pa")] } });
-    const d = await download(asA, pathA("pa"));
-    assert.ok(d.ok && sha256(d.buf) === shaA, "stranger deleted or changed the owner's object");
-    refused(await download(asA, pathA("pb")), [400, 404], "stranger's bytes were stored");
-  });
-  await check("admin_set_owner and admin_get_owner are refused for owner and stranger", async () => {
-    for (const who of [asA, asB]) {
-      refused(await rpc("admin_set_owner", { p_uid: B.id }, who), [401, 403, 404], "admin_set_owner");
-      refused(await rpc("admin_set_owner", { p_uid: null }, who), [401, 403, 404], "admin_set_owner(null)");
-      refused(await rpc("admin_get_owner", {}, who), [401, 403, 404], "admin_get_owner");
+  // --- functions are closed to everyone but the owner --------------------------------
+  const closed = async (who, calls, codes) => {
+    for (const [fn, args] of Object.entries(calls)) {
+      const r = await rpc(fn, args, who);
+      refused(r, codes, fn);
+      assert.equal(r.json?.code, "42501", fn + ": " + brief(r));
     }
+  };
+  await check("publishable key alone: every function is unreachable", async () => {
+    for (const who of [{ bearer: null }, {}]) await closed(who, { ...clientCalls(E), ...adminCalls(B.id) }, [401]);
+  });
+  await check("secret key: client functions are unreachable", async () => {
+    await closed(admin, clientCalls(E), [403]);
+  });
+  await check("stranger: every client function is refused with 42501", async () => {
+    await closed(asB, clientCalls(E), [403]);
+  });
+  await check("admin functions are refused for owner and stranger", async () => {
+    for (const who of [asA, asB]) await closed(who, adminCalls(B.id), [403]);
     assert.equal((await rpc("admin_get_owner", {}, admin)).json, A.id, "owner changed");
   });
 
-  // --- budgets ---------------------------------------------------------------------
-  const budgetCases = [
-    "budget: items",
-    "budget: item_size",
-    "budget: photo_size",
-    "budget: photo_bytes",
-    "direct insert over budget hits the VB001 backstop",
-  ];
-  if (!sql) for (const n of budgetCases) skip(n, "needs psql and SUPABASE_DB_URL");
-  else {
-    savedLimits = sql("select photo_bytes, max_items, max_item_bytes, max_photo_bytes from private.limits");
-    const [pb, mi, mib, mpb] = savedLimits.split("|").map(Number);
-    const limits = (o) =>
-      sql(
-        "update private.limits set " +
-          Object.entries({ photo_bytes: pb, max_items: mi, max_item_bytes: mib, max_photo_bytes: mpb, ...o })
-            .map(([k, v]) => `${k} = ${Number(v)}`)
-            .join(", "),
-      );
-    const backstop = async (table, body, reason) => {
-      const d = await req("/rest/v1/" + table, { method: "POST", ...asA, body });
-      refused(d, [400], "direct " + table + " insert");
-      assert.equal(d.json?.code, "VB001", brief(d));
-      assert.match(d.json.message, new RegExp("vault budget exceeded: " + reason + "$"));
-    };
-    const direct = [];
-    try {
-      await check(budgetCases[0], async () => {
-        const live = (await rpc("vault_usage", {}, asA)).json.items;
-        limits({ max_items: live });
-        const o = await rpc("push_item", { p_id: "i5", p_base_rev: null, p_data: { name: "five" }, p_deleted: false }, asA);
-        assert.deepEqual(o.json, { status: "over_budget", reason: "items" });
-        direct.push(() => backstop("vault_items", { id: "i5", data: { name: "five" } }, "items"));
-        await direct.at(-1)();
-        // i3's rev moved when the owner-change attempt above rewrote the row.
-        const cur = (await items(asA, "select=rev&id=eq.i3")).json[0].rev;
-        assert.ok(cur > r5, "an update, even a no-op one, must take a new rev");
-        const t = await rpc("push_item", { p_id: "i3", p_base_rev: cur, p_data: null, p_deleted: true }, asA);
-        assert.equal(t.json?.status, "ok", "tombstoning must work at the limit: " + brief(t));
-        const again = await rpc("push_item", { p_id: "i5", p_base_rev: null, p_data: { name: "five" }, p_deleted: false }, asA);
-        assert.equal(again.json?.status, "ok", "room should be free after tombstoning: " + brief(again));
-        limits({});
-      });
-      await check(budgetCases[1], async () => {
-        limits({ max_item_bytes: 64 });
-        const big = { name: "x".repeat(200) };
-        const o = await rpc("push_item", { p_id: "i6", p_base_rev: null, p_data: big, p_deleted: false }, asA);
-        assert.deepEqual(o.json, { status: "over_budget", reason: "item_size" });
-        await backstop("vault_items", { id: "i6", data: big }, "item_size");
-        const small = await rpc("push_item", { p_id: "i6", p_base_rev: null, p_data: { n: 1 }, p_deleted: false }, asA);
-        assert.equal(small.json?.status, "ok", brief(small));
-        limits({});
-      });
-      await check(budgetCases[2], async () => {
-        limits({ max_photo_bytes: 1000 });
-        const o = await rpc("push_photo", { p_id: "pc", p_bytes: 1001, p_sha256: sha256("pc"), p_deleted: false }, asA);
-        assert.deepEqual(o.json, { status: "over_budget", reason: "photo_size" });
-        await backstop("vault_photos", { id: "pc", bytes: 1001, sha256: sha256("pc") }, "photo_size");
-        limits({});
-      });
-      await check(budgetCases[3], async () => {
-        const used = (await rpc("vault_usage", {}, asA)).json.photo_bytes;
-        assert.equal(used, photoA.length + 999, "expected pa (real size) plus pb (declared)");
-        limits({ photo_bytes: used + 100 });
-        const o = await rpc("push_photo", { p_id: "pc", p_bytes: 500, p_sha256: sha256("pc"), p_deleted: false }, asA);
-        assert.deepEqual(o.json, { status: "over_budget", reason: "photo_bytes" });
-        await backstop("vault_photos", { id: "pc", bytes: 500, sha256: sha256("pc") }, "photo_bytes");
-        const t = await rpc("push_photo", { p_id: "pb", p_bytes: null, p_sha256: null, p_deleted: true }, asA);
-        assert.equal(t.json?.status, "ok", "tombstoning must work at the limit: " + brief(t));
-        const again = await rpc("push_photo", { p_id: "pc", p_bytes: 500, p_sha256: sha256("pc"), p_deleted: false }, asA);
-        assert.equal(again.json?.status, "ok", "room should be free after tombstoning: " + brief(again));
-        limits({});
-      });
-      await check(budgetCases[4], async () => {
-        assert.equal(direct.length, 1, "the items case did not run");
-        const live = (await rpc("vault_usage", {}, asA)).json.items;
-        limits({ max_items: live });
-        await backstop("vault_items", { id: "i7", data: { name: "seven" } }, "items");
-        limits({});
-        const ok = await req("/rest/v1/vault_items", {
-          method: "POST",
-          ...asA,
-          headers: { prefer: "return=representation" },
-          body: { id: "i7", data: { name: "seven" } },
-        });
-        assert.equal(ok.status, 201, "direct insert should pass once under budget: " + brief(ok));
-      });
-    } finally {
-      try {
-        limits({});
-        savedLimits = null;
-      } catch {}
+  // --- storage is closed to everyone but the owner --------------------------------------
+  // pb is registered and pending, so for the owner an upload to it would be accepted.
+  const storageAttempts = async (who) => {
+    const out = [];
+    const add = (r) => out.push([r.status, r.code, r.json?.error ?? null, r.json?.message ?? null]);
+    for (const p of [pathA("pb"), pathA("nope"), pathB("pb")]) add(await upload(who, p, bytes1));
+    for (const p of [pathA("pa"), pathB("pa")]) {
+      add(await download(who, p));
+      add(await req("/storage/v1/object/sign/vault/" + p, { method: "POST", ...who, body: { expiresIn: 60 } }));
+      add(await req("/storage/v1/object/upload/sign/vault/" + p, { method: "POST", ...who, body: {} }));
+      add(await removeObject(who, p));
     }
-  }
-
-  // --- races -----------------------------------------------------------------------
-  await check("concurrent pushes: distinct ids all land with distinct revs; one id has exactly one winner", async () => {
-    const many = await Promise.all(
-      Array.from({ length: 12 }, (_, k) =>
-        rpc("push_item", { p_id: "c" + k, p_base_rev: null, p_data: { k }, p_deleted: false }, asA),
-      ),
-    );
-    assert.ok(many.every((r) => r.json?.status === "ok"), "a concurrent push was lost: " + brief(many.find((r) => r.json?.status !== "ok") || many[0]));
-    assert.equal(new Set(many.map((r) => r.json.rev)).size, 12, "revs collided");
-    const race = await Promise.all(
-      Array.from({ length: 8 }, (_, k) =>
-        rpc("push_item", { p_id: "race", p_base_rev: null, p_data: { k }, p_deleted: false }, asA),
-      ),
-    );
-    const won = race.filter((r) => r.json?.status === "ok");
-    const lost = race.filter((r) => r.json?.status === "conflict");
-    assert.equal(won.length, 1, "expected one winner, got " + won.length);
-    assert.equal(lost.length, 7, "every loser must be told it conflicted");
-    const stored = (await items(asA, "select=rev,data&id=eq.race")).json[0];
-    assert.equal(stored.rev, won[0].json.rev);
-    assert.ok(lost.every((r) => r.json.rev === stored.rev && r.json.data.k === stored.data.k), "losers must see the winner's row");
+    assert.ok(out.every(([s]) => s >= 400), "something was allowed: " + JSON.stringify(out));
+    for (const uid of [A.id, B.id]) {
+      const l = await list(who, uid);
+      assert.ok(!l.ok || l.json.length === 0, "list leaked: " + brief(l));
+    }
+    await req("/storage/v1/object/vault", { method: "DELETE", ...who, body: { prefixes: [pathA("pa")] } });
+    const d = await download(asA, pathA("pa"));
+    assert.ok(d.ok && sha256(d.buf) === sha256(bytes2), "the owner's object was changed or deleted");
+    refused(await download(asA, pathA("pb")), [400, 404], "foreign bytes were stored");
+    return out;
+  };
+  await check("no session: storage is closed", async () => {
+    for (const who of [{ bearer: null }, {}]) await storageAttempts(who);
+    refused(await req("/storage/v1/object/public/vault/" + pathA("pa"), { key: "", bearer: null }), [400, 401, 403, 404], "public url");
+  });
+  await check("stranger: cannot list, download, upload, sign or delete in either folder", async () => {
+    await storageAttempts(asB);
   });
 
-  // --- owner: delete, tombstone, revive ---------------------------------------------
-  await check("owner deletes their own object, then the photo is tombstoned and closed to uploads", async () => {
-    const del = await req("/storage/v1/object/vault/" + pathA("pa"), { method: "DELETE", ...asA });
-    assert.ok(del.ok, brief(del));
-    refused(await download(asA, pathA("pa")), [400, 404], "download after delete");
-    const t = await rpc("push_photo", { p_id: "pa", p_bytes: null, p_sha256: null, p_deleted: true }, asA);
-    assert.equal(t.json?.status, "ok", brief(t));
-    assert.equal(t.json.uploaded, false);
-    refused(await upload(asA, pathA("pa"), photoA), [400, 403], "upload to a tombstoned photo");
-    const v = await rpc("push_photo", { p_id: "pa", p_bytes: photoA.length, p_sha256: shaA, p_deleted: false }, asA);
-    assert.equal(v.json?.status, "ok", brief(v));
-    assert.equal(v.json.uploaded, false);
-    assert.ok(v.json.rev > t.json.rev);
+  // --- budgets and locks, with a database connection ---------------------------------------
+  const needSql = async (name, fn) =>
+    sql ? check(name, fn) : skip(name, "needs psql and SUPABASE_DB_URL");
+  await needSql("over_budget: items, on insert and on revive; edits and tombstones still pass", async () => {
+    const live = (await usage()).items;
+    await withLimits({ max_items: live }, async () => {
+      const over = { status: "over_budget", reason: "items" };
+      assert.deepEqual(await push("b1", null, env("b1")), over);
+      const t = (await pullAll()).find((r) => r.id === "tomb");
+      assert.deepEqual(await push("tomb", t.rev, env("back")), over);
+      const i1 = (await pullAll()).find((r) => r.id === "i1");
+      const e = await push("i1", i1.rev, env("edited at the limit"));
+      assert.equal(e.status, "ok");
+      assert.equal((await push("i1", e.rev, env("gone"), true)).status, "ok");
+      assert.equal((await push("b1", null, env("b1"))).status, "ok", "room should be free after a tombstone");
+    });
+  });
+  await needSql("over_budget: rows, reached by tombstones", async () => {
+    const u = await usage();
+    await withLimits({ max_rows: u.item_rows + 2 }, async () => {
+      assert.equal((await push("t1", null, env("t"), true)).status, "ok");
+      assert.equal((await push("t2", null, env("t"), true)).status, "ok");
+      const over = { status: "over_budget", reason: "rows" };
+      assert.deepEqual(await push("t3", null, env("t"), true), over);
+      assert.deepEqual(await push("b2", null, env("b")), over);
+    });
+    await withLimits({ max_rows: u.photo_rows }, async () => {
+      assert.deepEqual(await register("pn", 10, sha1), { status: "over_budget", reason: "rows" });
+    });
+  });
+  await needSql("over_budget: photo_bytes, with a pending upload held at the maximum", async () => {
+    const used = (await usage()).photo_bytes;
+    assert.equal(used, 2 * bytes2.length + MAX, "pa and pw at real size, pb pending");
+    await withLimits({ photo_bytes: used + MAX - 1 }, async () => {
+      assert.deepEqual(await register("pn", 1, sha1), { status: "over_budget", reason: "photo_bytes" });
+      assert.ok((await upload(asA, pathA("pb"), bytes2)).ok);
+      assert.equal((await mark("pb")).status, "ok");
+      assert.equal((await register("pn", 1, sha1)).status, "ok", "confirming pb should have made room");
+      assert.equal((await buryPhoto("pn")).status, "ok");
+    });
+    // Leave pb pending again for the stranger comparison below.
+    assert.ok((await removeObject(asA, pathA("pb"))).ok);
+    assert.equal((await buryPhoto("pb")).status, "ok");
+    assert.equal((await register("pb", bytes2.length, sha256(bytes2))).status, "ok");
+  });
+  await needSql("no oracle: a stranger gets identical refusals whether or not the owner is at budget", async () => {
+    const attempts = async () => {
+      const out = [];
+      for (const [fn, args] of Object.entries(clientCalls(E))) {
+        const r = await rpc(fn, args, asB);
+        out.push([fn, r.status, r.json]);
+      }
+      return [...out, ...(await storageAttempts(asB))];
+    };
+    const roomy = await attempts();
+    await withLimits({ max_items: 0, max_rows: 0, photo_bytes: 0 }, async () => {
+      assert.deepEqual(await attempts(), roomy);
+    });
+  });
+  await needSql("no oracle: a stranger is refused without waiting for the owner's lock", async () => {
+    const key = `hashtextextended('holovault:${A.id}', 0)`;
+    const holder = spawn("psql", ["-X", "-At", "-v", "ON_ERROR_STOP=1"], { env: pgEnv, stdio: ["pipe", "pipe", "ignore"] });
+    try {
+      const locked = new Promise((resolve, reject) => {
+        holder.stdout.on("data", (d) => String(d).includes("locked") && resolve());
+        holder.on("exit", () => reject(new Error("the lock holder exited")));
+      });
+      holder.stdin.write(`select pg_advisory_lock(${key});\nselect 'locked';\n`);
+      await locked;
+      const state = { owner: "waiting" };
+      const mine = push("locked", null, env("x")).then((r) => ((state.owner = "done"), r));
+      for (const [fn, args] of Object.entries(clientCalls(E))) refused(await rpc(fn, args, asB), [403], fn);
+      refused(await upload(asB, pathA("pb"), bytes1), [403], "stranger upload");
+      assert.equal(state.owner, "waiting", "the lock was not actually held, so this proves nothing");
+      holder.stdin.end();
+      assert.equal((await mine).status, "ok");
+    } finally {
+      holder.kill();
+    }
   });
 
   // --- tokens ------------------------------------------------------------------------
-  await check("garbage and tampered tokens get 401 from the Data API", async () => {
+  const deadToken = async (bearer, what) => {
+    for (const [fn, args] of Object.entries(clientCalls(E)))
+      assert.equal((await rpc(fn, args, { bearer })).status, 401, what + " " + fn);
+    assert.equal((await req("/rest/v1/vault_items?select=id", { bearer })).status, 401, what + " table");
+    refused(await download({ bearer }, pathA("pa")), [400, 401, 403], what + " storage");
+    refused(await upload({ bearer }, pathA("pb"), bytes1), [400, 401, 403], what + " upload");
+  };
+  const hs = (payload, secret) => {
+    const body = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" })) + "." + b64u(JSON.stringify(payload));
+    return body + "." + createHmac("sha256", secret).update(body).digest("base64url");
+  };
+  const now = Math.floor(Date.now() / 1000);
+  const ownerClaims = { role: "authenticated", sub: A.id, aud: "authenticated" };
+  await check("garbage and tampered tokens get 401", async () => {
     const [h, p, s] = sa.token.split(".");
     const claims = JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
     const forged = [
       "not.a.jwt",
       [h, p, s.slice(0, -6) + (s.endsWith("AAAAAA") ? "BBBBBB" : "AAAAAA")].join("."),
-      [h, b64u(JSON.stringify({ ...claims, sub: B.id })), s].join("."),
       [h, b64u(JSON.stringify({ ...claims, role: "service_role" })), s].join("."),
-      [b64u(JSON.stringify({ alg: "none", typ: "JWT" })), b64u(JSON.stringify({ ...claims, role: "service_role" })), ""].join("."),
+      [b64u(JSON.stringify({ alg: "none", typ: "JWT" })), b64u(JSON.stringify(claims)), ""].join("."),
+      hs({ ...ownerClaims, iat: now, exp: now + 300 }, randomBytes(32)),
     ];
-    for (const t of forged) {
-      const r = await req("/rest/v1/vault_items?select=id", { bearer: t });
-      assert.equal(r.status, 401, "forged token: " + brief(r));
-      const w = await rpc("push_item", { p_id: "f1", p_base_rev: null, p_data: {}, p_deleted: false }, { bearer: t });
-      assert.equal(w.status, 401, "forged token write: " + brief(w));
-      refused(await download({ bearer: t }, pathA("pa")), [400, 401, 403, 404], "forged token storage");
-    }
-    const hs = (payload, secret) => {
-      const head = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-      const body = b64u(JSON.stringify(payload));
-      return head + "." + body + "." + createHmac("sha256", secret).update(head + "." + body).digest("base64url");
-    };
-    const now = Math.floor(Date.now() / 1000);
-    const wrong = hs({ role: "authenticated", sub: A.id, aud: "authenticated", iat: now, exp: now + 300 }, randomBytes(32));
-    assert.equal((await req("/rest/v1/vault_items?select=id", { bearer: wrong })).status, 401, "token signed with a made-up secret");
+    for (const t of forged) await deadToken(t, "forged token");
   });
-  const hsSecretUsable = async () => {
-    if (!JWT_SECRET) return null;
-    const mk = (exp) => {
-      const head = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-      const now = Math.floor(Date.now() / 1000);
-      const body = b64u(JSON.stringify({ role: "authenticated", sub: A.id, aud: "authenticated", iat: now - 7200, exp: now + exp }));
-      return head + "." + body + "." + createHmac("sha256", JWT_SECRET).update(head + "." + body).digest("base64url");
-    };
-    const control = await req("/rest/v1/vault_items?select=id", { bearer: mk(300) });
-    return control.ok ? mk : null;
-  };
-  const mint = await hsSecretUsable();
-  if (!mint) skip("expired token gets 401", "no shared JWT secret for this target, so an expired token cannot be minted");
-  else
-    await check("expired token gets 401", async () => {
-      const r = await req("/rest/v1/vault_items?select=id", { bearer: mint(-3600) });
-      assert.equal(r.status, 401, brief(r));
-      const w = await rpc("push_item", { p_id: "e1", p_base_rev: null, p_data: {}, p_deleted: false }, { bearer: mint(-3600) });
-      assert.equal(w.status, 401, brief(w));
-      refused(await download({ bearer: mint(-3600) }, pathA("pa")), [400, 401, 403], "expired token storage");
-    });
+  const minted = (iat, exp) => hs({ ...ownerClaims, iat, exp }, JWT_SECRET);
+  const canMint = JWT_SECRET && (await rpc("vault_open", {}, { bearer: minted(now, now + 300) })).ok;
+  if (!canMint) skip("expired token gets 401", "no shared JWT secret for this target, so an expired token cannot be minted");
+  else await check("expired token gets 401", () => deadToken(minted(now - 7200, now - 3600), "expired token"));
+
+  // --- owner rotation --------------------------------------------------------------------
+  await check("owner rotation: the previous owner's valid token is refused everywhere, the new owner inherits nothing", async () => {
+    try {
+      await setOwner(B.id);
+      await closed(asA, clientCalls(E), [403]);
+      refused(await upload(asA, pathA("pb"), bytes1), [403], "upload");
+      refused(await download(asA, pathA("pa")), [400, 403, 404], "download");
+      const l = await list(asA, A.id);
+      assert.ok(!l.ok || l.json.length === 0, "list leaked");
+      await removeObject(asA, pathA("pa"));
+      assert.equal((await rpc("vault_open", {}, asB)).json.epoch, null);
+      refused(await download(asB, pathA("pa")), [400, 403, 404], "new owner reading the old folder");
+    } finally {
+      await setOwner(A.id);
+    }
+    assert.ok((await download(asA, pathA("pa"))).ok, "the previous owner deleted an object after losing access");
+  });
+
+  // --- reset -----------------------------------------------------------------------------
+  await check("vault_reset: wrong epoch, then objects_exist, then a clean start with a new epoch", async () => {
+    assert.deepEqual((await rpc("vault_reset", { p_epoch: ANY_EPOCH }, asA)).json, { status: "epoch", epoch: E });
+    const names = (await list(asA, A.id)).json.map((o) => pathA(o.name));
+    assert.ok(names.length > 0);
+    assert.deepEqual(await call("vault_reset"), { status: "objects_exist", count: names.length });
+    assert.equal((await rpc("vault_open", {}, asA)).json.epoch, E, "a refused reset changed the vault");
+    const d = await req("/storage/v1/object/vault", { method: "DELETE", ...asA, body: { prefixes: names } });
+    assert.ok(d.ok && d.json.length === names.length, brief(d));
+    assert.deepEqual(await call("vault_reset"), { status: "ok" });
+    for (const t of Object.keys(TABLES))
+      assert.deepEqual((await req(`/rest/v1/${t}?select=owner&owner=eq.${A.id}`, admin)).json, [], t + " not empty");
+    for (const [fn, args] of Object.entries(clientCalls(E)))
+      if ("p_epoch" in args) assert.deepEqual((await rpc(fn, args, asA)).json, { status: "epoch", epoch: null }, fn);
+    assert.equal((await rpc("vault_open", {}, asA)).json.epoch, null);
+    const old = E;
+    const again = (await rpc("vault_init", { p_kdf: KDF, p_key_check: "new" }, asA)).json;
+    assert.equal(again.status, "ok");
+    assert.notEqual(again.epoch, old);
+    assert.deepEqual((await rpc("vault_usage", { p_epoch: old }, asA)).json, { status: "epoch", epoch: again.epoch });
+  });
   await check("a signed-out session cannot be refreshed", async () => {
     const out = await req("/auth/v1/logout?scope=global", { method: "POST", ...asA });
     assert.ok(out.ok, brief(out));
@@ -700,21 +910,14 @@ async function cleanup() {
       problems.push(what + ": " + scrub(e?.message || e));
     }
   };
-  if (savedLimits && sql) {
-    await step("restore limits", async () => {
-      const [pb, mi, mib, mpb] = savedLimits.split("|").map(Number);
-      sql(`update private.limits set photo_bytes = ${pb}, max_items = ${mi}, max_item_bytes = ${mib}, max_photo_bytes = ${mpb}`);
-    });
-  }
-  if (objects.size)
-    await step("remove objects", async () => {
-      await req("/storage/v1/object/vault", { method: "DELETE", ...admin, body: { prefixes: [...objects] } });
-    });
-  for (const u of users)
+  if (savedLimits && sql) await step("restore limits", async () => writeLimits(savedLimits));
+  for (const u of users) {
+    await step("remove objects", () => emptyFolder(u.id));
     await step("delete user", async () => {
       const r = await req("/auth/v1/admin/users/" + u.id, { method: "DELETE", ...admin });
       assert.ok(r.ok || r.status === 404, brief(r));
     });
+  }
   if (ownerTouched)
     await step("restore owner", async () => {
       const r = await rpc("admin_set_owner", { p_uid: previousOwner }, admin);
@@ -723,19 +926,22 @@ async function cleanup() {
   await check("target left as found: no test users, rows or objects, owner restored", async () => {
     assert.deepEqual(problems, []);
     assert.equal((await rpc("admin_get_owner", {}, admin)).json ?? null, previousOwner);
-    if (users.length) {
-      const ids = users.map((u) => u.id).join(",");
-      assert.deepEqual((await req(`/rest/v1/vault_items?select=id&owner=in.(${ids})`, admin)).json, []);
-      assert.deepEqual((await req(`/rest/v1/vault_photos?select=id&owner=in.(${ids})`, admin)).json, []);
-      for (const u of users) {
-        const l = await req("/storage/v1/object/list/vault", { method: "POST", ...admin, body: { prefix: u.id, limit: 100 } });
-        assert.deepEqual(l.json, [], "objects left behind");
-        refused(await req("/auth/v1/admin/users/" + u.id, admin), [404], "user still exists");
-      }
+    for (const u of users) {
+      for (const t of Object.keys(TABLES))
+        assert.deepEqual((await req(`/rest/v1/${t}?select=owner&owner=eq.${u.id}`, admin)).json, [], t);
+      assert.deepEqual((await list(admin, u.id)).json, [], "objects left behind");
+      refused(await req("/auth/v1/admin/users/" + u.id, admin), [404], "user still exists");
     }
-    if (sql) assert.equal(sql("select photo_bytes, max_items, max_item_bytes, max_photo_bytes from private.limits"), sql("select 838860800, 5000, 32768, 3145728").trim(), "limits differ from the defaults");
+    if (sql) assert.deepEqual(readLimits(), DEFAULT_LIMITS, "limits differ from the defaults");
   });
 }
+
+// Ctrl-C still cleans up.
+for (const sig of ["SIGINT", "SIGTERM"])
+  process.once(sig, async () => {
+    await cleanup();
+    process.exit(130);
+  });
 
 let crashed = null;
 try {

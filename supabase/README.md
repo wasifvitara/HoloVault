@@ -1,36 +1,358 @@
-# HoloVault cloud schema
+# HoloVault cloud backend, version 2
 
-Optional private sync target for one owner. Nothing in this folder is secret: no keys, no
-project reference, no passwords. Keep it that way.
+An optional, end-to-end encrypted cloud copy of one owner's vault. The phone's database is the
+source of truth. The server holds ciphertext and cannot check content, only shape and size.
+Nothing in this folder is secret: no keys, no project reference, no passwords. Keep it that way.
 
-- `config.jsonc` local stack and auth settings: public signup off, anonymous sign-in off,
-  email and password sign-in on. Realtime, Studio, Edge Functions and analytics are off.
-- `migrations/` tables `vault_items` and `vault_photos`, owner-only RLS, the push functions,
-  budgets, and the private `vault` bucket with its object policies.
-- `tests/` pgTAP checks for privileges, policies, triggers and budgets.
-- `../test/cloud/security.mjs` end-to-end checks over HTTP with two throwaway users.
+This file is the contract for the sync client.
 
-## Run locally (Docker, free)
+- `config.jsonc` configures the local stack only.
+- `cloud/supabase/config.jsonc` holds only the hardening keys. It is the one that goes to hosted.
+- `migrations/` has the whole schema in one file.
+- `tests/` has the pgTAP checks. `../test/cloud/security.mjs` has the end-to-end checks over HTTP.
+
+## 1. Requests
+
+| Purpose | Request |
+| --- | --- |
+| Sign in | `POST /auth/v1/token?grant_type=password`, body `{"email","password"}` |
+| Refresh | `POST /auth/v1/token?grant_type=refresh_token`, body `{"refresh_token"}` |
+| Sign out | `POST /auth/v1/logout?scope=local` |
+| Call a function | `POST /rest/v1/rpc/<name>`, JSON body with **every** parameter named, nulls included |
+| Upload | `POST /storage/v1/object/vault/<uid>/<photo id>`, raw bytes |
+| Download | `GET /storage/v1/object/authenticated/vault/<uid>/<photo id>` |
+| Delete objects | `DELETE /storage/v1/object/vault`, body `{"prefixes":["<uid>/<photo id>", ...]}` |
+| List objects | `POST /storage/v1/object/list/vault`, body `{"prefix":"<uid>","limit":100,"offset":0}` |
+
+Headers: `apikey: <publishable key>` on everything, plus `Authorization: Bearer <access token>` on
+everything except sign-in and refresh. The app must never contain the secret key.
+Access tokens last one hour. Each refresh returns a new refresh token; store it at once.
+
+`<uid>` is the signed-in user's id (`user.id` in the sign-in response), in lowercase.
+
+The tables cannot be read or written directly, by any session. The functions are the only way in.
+
+## 2. Terms
+
+**Epoch.** A UUID naming this incarnation of the cloud vault. Get it from `vault_open` or
+`vault_init` and pass it as `p_epoch` to every other function. If it is null or does not match, the
+function does nothing and answers `{"status":"epoch","epoch":<current epoch, or null if there is no vault>}`.
+On that answer, stop syncing, drop the saved cursor and all saved revs, call `vault_open`, and
+decide again. Never just swap in the new epoch and carry on: the cloud was reset, perhaps with
+another passphrase.
+
+**Rev.** A positive 64-bit integer the server assigns on every write. Items and photos share one
+sequence, so gaps are normal. Revs only rise, including across a reset, and one owner's writes
+become visible in rev order, so a `rev > cursor` pull never skips a row.
+
+**Ids.** Items and photos: `^[A-Za-z0-9_-]{1,64}$`. Case matters. Ids are visible to the server, so
+use random ones.
+
+**Envelope.** Every item's `data`, tombstones included, is an object with exactly these keys:
+
+```json
+{ "v": 1, "n": "<nonce text>", "c": "<ciphertext text>" }
+```
+
+`v` is a number; `n` and `c` are strings. Nothing else is allowed. The server's `deleted` flag is a
+budgeting hint and is not authenticated. Put the real deletion state, and the item id, inside what
+the encryption authenticates, and trust only that.
+
+**Size of an envelope.** Limits count the UTF-8 bytes of PostgreSQL's JSON text, which has a space
+after each `:` and `,`. For ASCII base64 values that need no escaping, that is the length of compact
+JSON plus 5.
+
+## 3. Functions
+
+A completed call is HTTP 200 with the JSON below, including refusals such as `conflict` and
+`over_budget`. Always branch on `status`. Other HTTP codes are in section 6.
+
+### `vault_open()`
+
+```json
+{
+  "epoch": "uuid or null", "kdf": {"name": "...", "salt": "...", "iterations": 600000}, "key_check": "...",
+  "usage": {"items": 0, "item_rows": 0, "photos": 0, "photo_rows": 0, "photo_bytes": 0,
+            "photo_budget": 838860800, "max_items": 5000, "max_rows": 60000},
+  "limits": {"photo_bytes": 838860800, "max_items": 5000, "max_item_bytes": 49152,
+             "max_tombstone_bytes": 1024, "max_photo_bytes": 3145728, "max_rows": 60000}
+}
+```
+
+There is no `status` key. `epoch`, `kdf` and `key_check` are all null when there is no vault yet.
+
+### `vault_init(p_kdf jsonb, p_key_check text)`
+
+Creates the vault if there is none.
+
+- `p_kdf`: exactly `name` (`"PBKDF2-SHA256"`), `salt` (string, 1 to 64 characters) and `iterations`
+  (integer, 100000 to 10000000). Extra keys are refused.
+- `p_key_check`: 1 to 200 characters.
+
+| Answer | Meaning |
+| --- | --- |
+| `{"status":"ok","epoch"}` | Created. |
+| `{"status":"exists","epoch","kdf","key_check"}` | Already there, unchanged. Derive the key from the returned `kdf` and verify it with `key_check`. |
+
+Invalid input: SQLSTATE `22023`. If a reply is lost, call it again: `exists` with your own `kdf` and
+`key_check` means the first call worked.
+
+### `push_item(p_id text, p_base_rev bigint, p_data jsonb, p_deleted boolean, p_epoch uuid)`
+
+`p_base_rev` is the rev this change was based on, or null for an item never synced. `p_data` is
+always required. Checks run in this order:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"status":"epoch","epoch"}` | See Epoch. |
+| SQLSTATE `22023` | Bad id, null `p_deleted`, or `p_data` is not an envelope. |
+| `{"status":"over_budget","reason":"item_size"}` | Envelope over `max_item_bytes`, or `max_tombstone_bytes` when `p_deleted`. |
+| `{"status":"ok","rev"}` | The stored row already equals this request though `p_base_rev` is stale. Nothing written. |
+| `{"status":"conflict","rev","data","deleted"}` | Stale `p_base_rev`. Nothing written; the stored row is returned. |
+| `{"status":"over_budget","reason":"items"}` | A new or revived live item would exceed `max_items`. |
+| `{"status":"over_budget","reason":"rows"}` | A new row would exceed `max_rows`. Tombstones count, and are refused too. |
+| `{"status":"ok","rev"}` | Written, with its new rev. |
+
+- To retry after a lost reply, resend the **same bytes**. Do not encrypt again: a new nonce makes a
+  different envelope, which returns `conflict`.
+- After a conflict, decrypt and merge, then push with `p_base_rev` set to the returned `rev`.
+- A tombstone can be revived by pushing a live envelope at the tombstone's rev.
+- If the id has no row, the write is an insert whatever `p_base_rev` says.
+- With a matching `p_base_rev` the row is always written and gets a new rev, even if nothing changed.
+
+### `pull_items(p_after bigint, p_limit integer, p_epoch uuid)`
+
+`{"status":"ok","rows":[{"id","rev","data","deleted"}, ...],"more":true|false}` or `epoch`.
+
+Rows with `rev > p_after`, in ascending rev order, tombstones included. `p_limit` is clamped to 1 to
+500. Null `p_after` means 0 and null `p_limit` means 500. Store each page and the cursor (the last
+row's `rev`) in one local transaction, and repeat while `more` is true. An empty page leaves the
+cursor as it was. An item that changes while you page may appear again with a higher rev; the later
+one wins. Your own pushes come back too.
+
+A page can approach 25 MB if every item is at the size limit. Use a smaller `p_limit`, such as 100.
+
+### `push_photo(p_id text, p_bytes integer, p_sha256 text, p_deleted boolean, p_epoch uuid)`
+
+`p_bytes` and `p_sha256` (64 lowercase hex characters) describe the **encrypted** object exactly as
+it will be uploaded.
+
+Registering, `p_deleted = false`, in order:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"status":"epoch","epoch"}` | See Epoch. |
+| SQLSTATE `22023` | Bad id or null `p_deleted`. |
+| `{"status":"over_budget","reason":"photo_size"}` | `p_bytes` is null, below 1, or above `max_photo_bytes`. |
+| SQLSTATE `22023` | Bad `p_sha256`. |
+| `{"status":"ok","rev","uploaded"}` | Already registered with the same values. Nothing written. |
+| `{"status":"conflict","bytes","sha256","uploaded"}` | The id is live with other values. Use a new id for new content. |
+| `{"status":"object_exists"}` | An object is at this path with no live row. Delete it, then retry. |
+| `{"status":"over_budget","reason":"photo_bytes"}` | See section 5. |
+| `{"status":"over_budget","reason":"rows"}` | A new row would exceed `max_rows`. Reviving a tombstone adds no row. |
+| `{"status":"ok","rev","uploaded":false}` | Registered. Upload now. |
+
+Tombstoning, `p_deleted = true`. `p_bytes` and `p_sha256` are ignored; send null.
+
+| Answer | Meaning |
+| --- | --- |
+| `{"status":"epoch","epoch"}` / SQLSTATE `22023` | As above. |
+| `{"status":"ok","rev":null}` | No such photo. No row is created. |
+| `{"status":"object_exists"}` | Delete the object through Storage first. |
+| `{"status":"ok","rev"}` | Tombstoned, or it already was (same rev). |
+
+### `mark_photo_uploaded(p_id text, p_epoch uuid)`
+
+| Answer | Meaning |
+| --- | --- |
+| `{"status":"epoch","epoch"}` | See Epoch. |
+| `{"status":"missing"}` | No live row for this id, or no object at its path. |
+| `{"status":"invalid_object"}` | The stored size is unknown, zero, or above `max_photo_bytes`. Delete the object and upload again. |
+| `{"status":"ok","rev","bytes"}` | Confirmed. `bytes` is the real stored size. Safe to repeat. |
+
+If `bytes` is not the size you uploaded, delete the object, tombstone, and start again. The server
+does not check `sha256`; verify it, and the authentication tag, after every download.
+
+### `photo_status(p_ids text[], p_epoch uuid)`
+
+`{"status":"ok","rows":[{"id","uploaded","deleted","bytes","sha256"}, ...]}` or `epoch`. Rows are in
+id order and unknown ids are left out. Null or more than 500 ids: SQLSTATE `22023`.
+
+`uploaded: true` means the upload was confirmed. If someone later deleted the object without
+tombstoning, it stays true and the download returns not found.
+
+Photo ids are not listed by any function. Keep each item's photo ids inside its encrypted data.
+
+### `vault_usage(p_epoch uuid)`
+
+`{"status":"ok","items","item_rows","photos","photo_rows","photo_bytes","photo_budget","max_items","max_rows"}`
+or `epoch`. `items` and `photos` count live rows; the `_rows` figures include tombstones.
+`photo_bytes` is the accounted figure from section 5, not a sum of real sizes.
+
+### `vault_reset(p_epoch uuid)`
+
+For a forgotten passphrase. It permanently deletes the cloud copy.
+
+| Answer | Meaning |
+| --- | --- |
+| `{"status":"epoch","epoch"}` | Wrong epoch. `"epoch":null` on a retry means the reset already happened. |
+| `{"status":"objects_exist","count"}` | Objects remain in the owner's folder. Nothing deleted. |
+| `{"status":"ok"}` | All items, photo rows and key parameters are gone. Call `vault_init` for a new epoch. |
+
+### `admin_set_owner(p_uid uuid)` and `admin_get_owner()`
+
+Secret key only, never from the app. `admin_set_owner` returns `{"status":"ok","owner"}`, and null
+clears the owner. `admin_get_owner` returns the uid as a JSON string, or null. Rotation does not move
+or delete the previous owner's data, and that account loses access at once, even with a valid token.
+Deleting the auth user deletes its rows, but not its storage objects; remove those first.
+
+## 4. Photos and Storage
+
+Bucket `vault`, private. The object name is `<uid>/<photo id>`: two parts, no extension. The content
+type must be `application/octet-stream` and the size at most 3145728 bytes, encryption overhead
+included. Objects are immutable. New content needs a new photo id, or a delete, tombstone and
+register cycle.
+
+### Upload
+
+1. Encrypt. Keep the exact bytes until step 4 succeeds, so a retry sends the same thing.
+2. `push_photo(id, bytes, sha256, false, epoch)`. If it answers `uploaded: true`, stop: it is done.
+3. `POST` the bytes with `Content-Type: application/octet-stream`. Do not send `x-upsert`.
+   - 409 `Duplicate`: an earlier attempt landed. Go to step 4.
+   - 403: no live pending row. Another request may have confirmed or tombstoned it. Check `photo_status`.
+4. `mark_photo_uploaded(id, epoch)`. On `missing`, go back to step 3. On `invalid_object`, delete the
+   object and go back to step 3.
+5. Only then push the item that refers to the photo, so other devices never see a dangling reference.
+
+After a crash, start again from step 2. Every step can be repeated.
+
+### Delete
+
+1. Push the item without the photo, or its tombstone.
+2. Delete the object through Storage. A name that is already gone is not an error in the
+   `prefixes` form. Keep to 100 names per request.
+3. `push_photo(id, null, null, true, epoch)`. On `object_exists`, go back to step 2.
+
+If you stop between 2 and 3, the row still counts towards the budget and refuses new uploads until
+step 3 is done. A tombstoned id can be registered again.
+
+### Reset
+
+1. List `<uid>` with `limit` 100 and delete what it returns. Repeat with `offset` 0 until the list is empty.
+2. `vault_reset(epoch)`. On `objects_exist`, go back to step 1.
+3. `vault_init` with new parameters. Discard the old cursor, revs and epoch.
+
+### What Storage refuses
+
+Uploading without a live pending row, into another folder, over an existing object, with another
+content type or over the size limit. Overwrite, upsert onto an existing object, and move are refused.
+Signed upload URLs, resumable uploads and copies can at most fill a row that is waiting for an
+upload. The client does not need them and must not use them.
+
+Two database triggers, `holovault_guard_insert` and `holovault_guard_update` on `storage.objects`,
+recheck this when an object is committed. The policies alone are not enough, because Storage writes
+the final row with row level security bypassed.
+
+## 5. Budgets
+
+| Limit | Default | Applies to |
+| --- | --- | --- |
+| `max_items` | 5000 | live items |
+| `max_rows` | 60000 | rows in each table, tombstones included |
+| `max_item_bytes` | 49152 | live envelope |
+| `max_tombstone_bytes` | 1024 | deleted envelope |
+| `max_photo_bytes` | 3145728 | one encrypted photo |
+| `photo_bytes` | 838860800 | all photos, as accounted below |
+
+Accounted photo bytes add up, for each live photo row, the real size once confirmed and
+`max_photo_bytes` until then. Registering needs room for another `max_photo_bytes`. So a photo can be
+refused while up to 3 MiB appears free, and unconfirmed uploads use up room quickly. Confirm each
+upload before registering many more.
+
+`over_budget` is not worth retrying until something is deleted. Pause that kind of sync and tell the
+user. Editing a live item, and tombstoning an existing item, still work at `max_items` and `max_rows`.
+Tombstones are never purged, except by `vault_reset`.
+
+## 6. Errors
+
+### Functions
+
+Body: `{"code","message","details","hint"}`. Branch on the HTTP status and `code`, never on the message.
+
+| HTTP | `code` | Meaning and action |
+| --- | --- | --- |
+| 400 | `22023` | Invalid argument. A client bug; do not retry. |
+| 400 | `22P02`, `22P05`, `22003` | A value does not fit its type: a malformed UUID, a `\u0000` in a string, a number out of range. Do not retry. |
+| 401 | `PGRST303` | Token expired. Refresh once, then retry. |
+| 401 | `PGRST301` | Token invalid. Sign in again. |
+| 401 | `42501` | No user token was sent. |
+| 403 | `42501` | Signed in, but not the registered owner, or not a client function. Stop syncing. |
+| 404 | `PGRST202` | No function takes these parameter names. A parameter is missing or misspelt. |
+
+### Storage
+
+The local stack answers most errors as **HTTP 400**, with the real status as a string in the body:
+
+```json
+{ "statusCode": "403", "error": "Unauthorized", "message": "...", "code": "AccessDenied" }
+```
+
+Use `statusCode` from the body when it is present, otherwise the HTTP status. Do not depend on
+`error` or `message`.
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| 403 | `AccessDenied` | Not allowed. Also returned for an **expired or invalid token**, so refresh once before treating it as final. |
+| 404 | `NoSuchKey` | No such object, or not visible to this account. |
+| 409 | `KeyAlreadyExists` | An object is already there. |
+| 413 | `EntityTooLarge` | Over 3 MiB. |
+| 415 | `InvalidMimeType` | Not `application/octet-stream`. |
+
+### Auth
+
+Body: `{"code","error_code","msg"}`. Wrong password: 400 `invalid_credentials`. Signup: 422
+`signup_disabled`. Anonymous sign-in: 422 `anonymous_provider_disabled`.
+
+### Retrying
+
+Network failures, 429 and 5xx: retry the same request with exponential backoff. Every sequence above
+is safe to repeat.
+
+## 7. Local stack and hosted Supabase
+
+Everything above was observed on the local stack. The hosted project has not been tested, so treat
+these as things to check there:
+
+- Hosted Storage may answer with the real HTTP status instead of 400, or with only `code` and
+  `message` in the body. Handle both shapes.
+- Hosted access tokens may be signed with a different algorithm. The client should not parse or
+  verify them.
+- Hosted has request rate limits (429). On the Free plan it also pauses inactive projects and can
+  answer 402 when the organisation is over quota. Treat all of these as "cloud unavailable" and keep
+  working from the phone.
+- The schema relies on the migration role having BYPASSRLS and being allowed to create policies and
+  triggers on `storage.objects`. The migration fails as a whole if it may not create them. Run
+  `security.mjs` against the project before using it.
+- `security.mjs` needs `SUPABASE_DB_URL` for the budget and lock cases, and skips them without it.
+
+Hosted auth settings come from `cloud/supabase/config.jsonc`, pushed with `--workdir supabase/cloud`.
+Never push `config.jsonc` from this folder.
+
+## 8. Run it locally (Docker, free)
 
 ```sh
 npx supabase start                 # first start pulls images
-npx supabase db reset              # rebuild from migrations
+npx supabase db reset              # rebuild from the migration
 npx supabase test db               # pgTAP
 node test/cloud/security.mjs       # REST, storage and auth checks
+npx supabase config validate --workdir supabase/cloud
 npx supabase stop
 ```
 
-The security suite creates two users named `hv-sec-…`, makes one the owner, and deletes
-everything it created. It refuses to run where an owner is already registered unless
-`ALLOW_OWNER_RESET=1`, and then restores that owner afterwards.
+The suite creates two users named `hv-sec-…`, makes one the owner, and deletes everything it made,
+through the Storage API for objects. It refuses to run where another owner is registered unless
+`ALLOW_OWNER_RESET=1`, and then restores that owner afterwards. Against a real project, stop syncing
+while it runs: the owner has no access until it finishes, and the budget cases lower the shared
+limits for a moment.
 
-## Rules the schema enforces
-
-- Only the account listed in `private.owner` can read or write. Any other signed-in account
-  gets nothing, in tables and in storage.
-- Rows are tombstoned (`deleted = true`), never hard-deleted through the API.
-- The server assigns `rev`. Pull with `rev=gt.<cursor>&order=rev.asc`.
-- Budgets live in `private.limits`. The push functions answer `over_budget`; direct writes
-  that slip past them fail with SQLSTATE `VB001`.
-- Objects are `vault/<owner uid>/<photo id>.jpg`, JPEG only, 3 MiB at most, upload only for a
-  registered photo row, no overwrite.
+To remove the storage guards: `drop function private.guard_vault_object() cascade;`
