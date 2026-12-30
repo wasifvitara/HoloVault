@@ -1,18 +1,20 @@
 # HoloVault · Android product requirements
 
-**Release 0.2 · Implementation handoff**
+**Release 0.3 · Implementation handoff**
 
 Build a private, dark Android portfolio for 100+ collectibles. Prioritise Pokémon, support console hardware, games, Beyblades, Bakugan and other items. Target the Pixel 10 Pro XL. AUD is primary and USD is optional. No additional spend, hosted app, paid feed or mandatory account. No automatic purchases.
 
 ## What ships today
 
-The Android 0.2 update adds animated navigation, swipe dismissal for non-editing sheets, scanner framing previews, a scrubber for recorded daily totals and a persistent reduced-motion override. No new permissions or external services are required.
+The Android 0.4 update protects the collection. Backups are encrypted with a passphrase and checked after saving, restore replaces the vault only after the whole file has been verified, photos are stored apart from item records, the app locks again after time away and screen capture is blocked by default. An optional, end-to-end encrypted cloud copy can keep a second phone in step; it is off until the owner turns it on, and nothing else needs an account or an external service. The one new permission is the one Android requires to show its own fingerprint or PIN prompt.
 
-| Workflow | 0.2 status | Next increment |
+| Workflow | 0.4 status | Next increment |
 |---|---|---|
 | Capture | Android camera, multiselect, local English OCR, fixed 2×2 and 3×3 crops with skipped slots and review drafts | Live multi-frame capture, perspective correction, automatic pocket detection and per-card matching |
-| Review | Editable identity, reference comparison, condition, notes, owner authenticity, exclusions | Evidence-linked wear suggestions and discrepancy checks. No automated authenticity certification |
-| Collection | Device-local search, category filters, sold status, paid cost, entered value, dated totals, JSON export and restore | Scalable media storage, encrypted backups, net profit and like-for-like history |
+| Review | Editable identity, reference comparison, condition, notes, owner authenticity, exclusions. Unsaved edits are guarded, a conflicting save offers a separate copy and a delete never removes a version the owner has not seen | Evidence-linked wear suggestions and discrepancy checks. No automated authenticity certification |
+| Collection | Device-local search, category filters, sold status, paid cost, entered value, dated totals. Photos and thumbnails stored apart from item records. Encrypted streaming backup with read-back verification, staged all-or-nothing restore, import of 0.1 and 0.2 JSON exports | Net profit and like-for-like history |
+| Cloud copy | Optional and off by default. Items and photos sealed on the phone before upload to the owner's private Supabase Free project, one owner account, sign-ups refused. Offline changes queue and resend, two differing versions are both kept, an edit wins over a deletion, limits pause sync with a reason | Watch rules, alerts and history. Background upload. Checks on two physical phones |
+| Security | Device authentication at launch and after a chosen time away, screen capture blocked by default with an owner setting, Android backup and device transfer excluded. The page restarts in place if Android reclaims its memory | Physical-device biometric and TalkBack checks |
 | Pricing | Median of three or more manually entered 90-day sales, otherwise personal value for accepted copies. Separate Cardmarket guide for linked cards | Provenance and mismatch rejection, wider categories, approved AU sold feeds if free |
 | Market | 18 starter cards plus online English TCGdex search, standard legality filter, 7-day vs 30-day guide averages, eBay AU links | Broader coverage, sales volume, supported deal detection |
 | Watch | Buy target in AUD or 10% rise since watching. Foreground refresh and opt-in Android daily network job | Synchronise background events with inbox, configurable thresholds, quiet hours and full device testing |
