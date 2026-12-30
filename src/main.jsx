@@ -59,6 +59,7 @@ import {
 import { backupBusy, discardStaged } from "./backup";
 import { post } from "./native";
 import { Backup } from "./BackupPanel";
+import { Security } from "./SecurityPanel";
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { Sheet, Chart, CaptureGuide } from "./Motion";
@@ -1324,6 +1325,7 @@ function Settings({ say, fx, go }) {
   return (
     <>
       <Backup say={say} go={go} />
+      <Security say={say} />
       <h2>Motion</h2>
       <MotionSettings />
       <h2>Android notifications</h2>

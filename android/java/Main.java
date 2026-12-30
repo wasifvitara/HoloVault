@@ -54,6 +54,24 @@ public class Main extends Activity {
   private volatile int exportRun;
   private boolean choosing, wanted;
 
+  private static final int MAX_SECURITY = 200;
+  private static final List<Integer> LOCKS = Arrays.asList(0, 60, 300, -1);
+  private static final int LOCK_DEFAULT = 60;
+  private static final long SCRATCH_MS = 30000;
+
+  // Opaque and above the WebView whenever the vault is locked.
+  private View cover;
+  private boolean locked;
+  // The unlock attempt in progress. Callbacks from any other are ignored.
+  private CancellationSignal prompt;
+  // When the activity was last stopped, or -1 if that must not count as away.
+  private long stoppedAt = -1;
+  // Camera and document picker results still to come. The save dialog has its
+  // own flag, choosing.
+  private boolean shooting, picking;
+  private long shotAt = -SCRATCH_MS;
+  private AlertDialog question;
+
   void toast(String s) {
     Toast.makeText(this, s, Toast.LENGTH_LONG).show();
   }
@@ -63,36 +81,123 @@ public class Main extends Activity {
     capture = new File(getCacheDir(), "capture.jpg");
     capture.delete();
     if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
-    if (getSystemService(KeyguardManager.class).isDeviceSecure()) {
-      new BiometricPrompt.Builder(this)
-        .setTitle("Unlock HoloVault")
-        .setAllowedAuthenticators(
-          BiometricManager.Authenticators.BIOMETRIC_STRONG |
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        )
-        .build()
-        .authenticate(
-          new CancellationSignal(),
-          getMainExecutor(),
-          new BiometricPrompt.AuthenticationCallback() {
-            public void onAuthenticationSucceeded(
-              BiometricPrompt.AuthenticationResult result
-            ) {
-              if (!isFinishing() && !isDestroyed()) openVault();
-            }
+    allowScreenshots(security().getBoolean("screenshots", false));
+    cover = new View(this);
+    cover.setBackgroundColor(0xff0c0e12);
+    cover.setContentDescription("HoloVault is locked. Tap to unlock.");
+    // The system prompt sits above this, so a tap only lands here when no
+    // prompt is showing.
+    cover.setOnClickListener(v -> {
+      if (locked) unlock();
+    });
+    setContentView(cover);
+    locked = secure();
+    if (!locked) reveal();
+  }
 
-            public void onAuthenticationError(int code, CharSequence reason) {
-              finish();
-            }
+  // Decided before the first frame is drawn, so the vault never flashes up.
+  protected void onStart() {
+    super.onStart();
+    long since = stoppedAt;
+    stoppedAt = -1;
+    int limit = lockAfter();
+    if (
+      since >= 0 &&
+      limit >= 0 &&
+      SystemClock.elapsedRealtime() - since >= limit * 1000L &&
+      !locked &&
+      secure()
+    ) lock();
+  }
+
+  // Prompting waits for this: with another activity still on top, such as the
+  // permission dialog, Android would cancel the prompt straight away.
+  protected void onResume() {
+    super.onResume();
+    if (locked && prompt == null) unlock();
+  }
+
+  protected void onStop() {
+    long now = SystemClock.elapsedRealtime();
+    // The permission dialog is translucent and only pauses this activity, so
+    // a stop while it is open means the owner really left.
+    stoppedAt = shooting || picking || choosing ? -1 : now;
+    // The WebView reads a new photo lazily, just after the result arrives.
+    if (!shooting && now - shotAt > SCRATCH_MS) capture.delete();
+    super.onStop();
+  }
+
+  private boolean secure() {
+    return getSystemService(KeyguardManager.class).isDeviceSecure();
+  }
+
+  private void lock() {
+    locked = true;
+    cover.setVisibility(View.VISIBLE);
+    // Also keeps screen readers and the keyboard away from the content.
+    web.setVisibility(View.INVISIBLE);
+    if (question != null) question.cancel();
+  }
+
+  private void reveal() {
+    locked = false;
+    if (web == null) openVault();
+    web.setVisibility(View.VISIBLE);
+    cover.setVisibility(View.GONE);
+  }
+
+  // Used for the first unlock and every relock.
+  private void unlock() {
+    if (!secure()) {
+      // The screen lock was removed while locked. Nothing can authenticate
+      // now, so begin again as a fresh start would.
+      recreate();
+      return;
+    }
+    CancellationSignal old = prompt;
+    CancellationSignal mine = new CancellationSignal();
+    prompt = mine;
+    if (old != null) old.cancel();
+    new BiometricPrompt.Builder(this)
+      .setTitle("Unlock HoloVault")
+      .setAllowedAuthenticators(
+        BiometricManager.Authenticators.BIOMETRIC_STRONG |
+          BiometricManager.Authenticators.DEVICE_CREDENTIAL
+      )
+      .build()
+      .authenticate(
+        mine,
+        getMainExecutor(),
+        new BiometricPrompt.AuthenticationCallback() {
+          public void onAuthenticationSucceeded(
+            BiometricPrompt.AuthenticationResult result
+          ) {
+            if (prompt != mine) return;
+            prompt = null;
+            if (!isFinishing() && !isDestroyed()) reveal();
           }
-        );
-    } else openVault();
+
+          public void onAuthenticationError(int code, CharSequence reason) {
+            if (prompt != mine) return;
+            prompt = null;
+            if (web == null) finish();
+            else moveTaskToBack(true);
+          }
+        }
+      );
   }
 
   private void openVault() {
     web = new WebView(this);
     web.setBackgroundColor(0xff0c0e12);
-    setContentView(web);
+    ((ViewGroup) cover.getParent()).addView(
+      web,
+      0,
+      new android.widget.FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+      )
+    );
     web.setOnApplyWindowInsetsListener((v, in) -> {
       android.graphics.Insets p = in.getInsets(
         WindowInsets.Type.systemBars() |
@@ -201,6 +306,34 @@ public class Main extends Activity {
     );
     web.setWebChromeClient(
       new WebChromeClient() {
+        // The stock dialog is a separate window: it would ignore the
+        // screenshot setting and stay on top of the lock cover.
+        public boolean onJsConfirm(
+          WebView v,
+          String url,
+          String message,
+          JsResult result
+        ) {
+          if (locked || isFinishing() || isDestroyed()) {
+            result.cancel();
+            return true;
+          }
+          question = new AlertDialog.Builder(Main.this)
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, (d, w) -> result.confirm())
+            .setNegativeButton(android.R.string.cancel, (d, w) ->
+              result.cancel()
+            )
+            .setOnCancelListener(d -> result.cancel())
+            .setOnDismissListener(d -> question = null)
+            .create();
+          if (!security().getBoolean("screenshots", false)) question
+            .getWindow()
+            .addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+          question.show();
+          return true;
+        }
+
         public boolean onShowFileChooser(
           WebView v,
           ValueCallback<Uri[]> cb,
@@ -219,11 +352,14 @@ public class Main extends Activity {
               i.setClipData(ClipData.newRawUri("photo", Photo.URI));
               i.addFlags(3);
               startActivityForResult(i, 1);
+              shooting = true;
             } else {
               boolean image = false;
               for (String type : p.getAcceptTypes()) image |= type.startsWith(
                 "image/"
               );
+              // No MIME filter for backups: some providers mislabel them, and
+              // the app checks the content itself.
               Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(image ? "image/*" : "*/*")
@@ -231,11 +367,8 @@ public class Main extends Activity {
                   Intent.EXTRA_ALLOW_MULTIPLE,
                   image && p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE
                 );
-              if (!image) i.putExtra(
-                Intent.EXTRA_MIME_TYPES,
-                new String[] { "application/octet-stream", "application/json" }
-              );
               startActivityForResult(i, 2);
+              picking = true;
             }
           } catch (Exception ex) {
             toast("Unable to open camera or picker");
@@ -253,6 +386,10 @@ public class Main extends Activity {
     try {
       if (msg.startsWith("export:")) {
         handleExport(msg);
+        return;
+      }
+      if (msg.startsWith("security:")) {
+        handleSecurity(msg);
         return;
       }
       if (msg.equals("enable")) {
@@ -280,6 +417,63 @@ public class Main extends Activity {
     } catch (Exception ex) {
       toast("Operation failed");
     }
+  }
+
+  // Protocol: see src/native.js. Always answers with the state in force.
+  private void handleSecurity(String msg) {
+    if (msg.startsWith("security:set:")) setSecurity(msg.substring(13));
+    else if (!msg.equals("security:get")) return;
+    if (channel == null) return;
+    channel.postMessage(
+      new WebMessage(
+        "security:state:{\"lock\":" +
+          lockAfter() +
+          ",\"screenshots\":" +
+          security().getBoolean("screenshots", false) +
+          ",\"secure\":" +
+          secure() +
+          "}"
+      )
+    );
+  }
+
+  // All or nothing: one bad value and neither setting changes.
+  private void setSecurity(String json) {
+    if (json.length() > MAX_SECURITY) return;
+    Object lock, screenshots;
+    try {
+      JSONTokener in = new JSONTokener(json);
+      Object o = in.nextValue();
+      if (!(o instanceof JSONObject) || in.nextClean() != 0) return;
+      lock = ((JSONObject) o).opt("lock");
+      screenshots = ((JSONObject) o).opt("screenshots");
+    } catch (JSONException e) {
+      return;
+    }
+    if (lock != null && !LOCKS.contains(lock)) return;
+    if (screenshots != null && !(screenshots instanceof Boolean)) return;
+    SharedPreferences.Editor edit = security().edit();
+    if (lock != null) edit.putInt("lock", (Integer) lock);
+    if (screenshots != null) {
+      edit.putBoolean("screenshots", (Boolean) screenshots);
+      allowScreenshots((Boolean) screenshots);
+    }
+    edit.apply();
+  }
+
+  private SharedPreferences security() {
+    return getSharedPreferences("security", MODE_PRIVATE);
+  }
+
+  private int lockAfter() {
+    int v = security().getInt("lock", LOCK_DEFAULT);
+    return LOCKS.contains(v) ? v : LOCK_DEFAULT;
+  }
+
+  private void allowScreenshots(boolean allow) {
+    int secure = WindowManager.LayoutParams.FLAG_SECURE;
+    if (allow) getWindow().clearFlags(secure);
+    else getWindow().addFlags(secure);
   }
 
   // Protocol: see src/native.js.
@@ -349,6 +543,8 @@ public class Main extends Activity {
   }
 
   private void exportStep(String msg, int run) {
+    // Belongs to an export that has since been cancelled or replaced.
+    if (run != exportRun) return;
     boolean chunk = msg.startsWith("export:chunk:");
     int split = chunk ? msg.indexOf(':', 13) : -1;
     long number;
@@ -528,6 +724,10 @@ public class Main extends Activity {
 
   protected void onActivityResult(int req, int result, Intent data) {
     super.onActivityResult(req, result, data);
+    if (req == 1) {
+      shooting = false;
+      shotAt = SystemClock.elapsedRealtime();
+    } else if (req == 2) picking = false;
     if (req == 3) {
       exportChosen(result == RESULT_OK && data != null ? data.getData() : null);
       return;
@@ -560,12 +760,29 @@ public class Main extends Activity {
       finish();
       return;
     }
+    if (locked) {
+      moveTaskToBack(true);
+      return;
+    }
     web.evaluateJavascript("window.closeVaultSheet?.()", result -> {
       if (!"true".equals(result)) moveTaskToBack(true);
     });
   }
 
+  // Android no longer recreates the activity for a new font size, and a
+  // WebView only reads the system size when it is created.
+  public void onConfigurationChanged(android.content.res.Configuration c) {
+    super.onConfigurationChanged(c);
+    if (web != null) web.getSettings().setTextZoom(
+      Math.round(100 * c.fontScale)
+    );
+  }
+
   protected void onDestroy() {
+    CancellationSignal open = prompt;
+    prompt = null;
+    if (open != null) open.cancel();
+    if (question != null) question.cancel();
     exportRun++;
     io.execute(this::discardExport);
     io.shutdown();

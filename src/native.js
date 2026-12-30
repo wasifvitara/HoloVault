@@ -6,6 +6,13 @@
 //   -> export:end:<bytes>            <- export:done:<bytes>:<sha256>
 //   -> export:abort
 //   any step                         <- export:error:<reason>
+//
+// Security settings:
+//   -> security:get                  <- security:state:<json>
+//   -> security:set:<json>           <- security:state:<json>
+// State is {"lock":60,"screenshots":false,"secure":true}. lock is in seconds:
+// 0, 60, 300, or -1 for only on a fresh start. An invalid change is ignored
+// and still answered with the state in force.
 import { BackupError } from "./hvb.js";
 
 let port = null;
@@ -21,6 +28,50 @@ window.addEventListener("message", (e) => {
 
 export const hasNative = () => !!port;
 export const post = (message) => port?.postMessage(message);
+
+// Calls fn with every message from Android. Returns a function that stops it.
+// A listener that throws cannot disturb the others, including an export.
+export function subscribe(fn) {
+  const listen = (text) => {
+    try {
+      fn(text);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+  listeners.add(listen);
+  return () => listeners.delete(listen);
+}
+
+const STATE = "security:state:";
+let asking = Promise.resolve();
+// Reads the security settings, or applies `change` ({ lock, screenshots })
+// first, and resolves with the state Android replies with. Replies carry no
+// request ID, so calls run one at a time.
+export function security(change, ms = 5000) {
+  const ask = () =>
+    new Promise((resolve, reject) => {
+      if (!port) return reject(new Error("Android bridge unavailable"));
+      const stop = subscribe((text) => {
+        if (!text.startsWith(STATE)) return;
+        clearTimeout(timer);
+        stop();
+        try {
+          resolve(JSON.parse(text.slice(STATE.length)));
+        } catch (e) {
+          reject(e);
+        }
+      });
+      const timer = setTimeout(() => {
+        stop();
+        reject(new Error("Android did not respond"));
+      }, ms);
+      post(change ? "security:set:" + JSON.stringify(change) : "security:get");
+    });
+  const answer = asking.then(ask);
+  asking = answer.catch(() => {});
+  return answer;
+}
 
 // The next message that `match` accepts. match returns a value to resolve
 // with, or undefined to keep waiting.
@@ -92,7 +143,10 @@ export async function nativeSink(name) {
     async close() {
       const finished = reply((t) => {
         if (!t.startsWith("export:done:")) return;
-        const [size, hash] = t.slice(12).split(":");
+        const [, size, hash] =
+          /^(\d+):([0-9a-f]{64})$/.exec(t.slice(12)) || [];
+        if (!hash)
+          throw new BackupError("failed", "Android sent no valid checksum");
         if (+size !== bytes)
           throw new BackupError("failed", "Saved size does not match");
         return { bytes, sha256: hash, verified: true };
