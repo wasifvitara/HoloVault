@@ -74,8 +74,22 @@ const VAULT = () => [db.items, db.photos, db.thumbs, db.outbox, db.syncstate];
 const syncing = async () => (await db.syncstate.get("config"))?.enabled === true;
 // One entry per row: a later change replaces the earlier mark. The stamp lets
 // the sync loop clear an entry only if the row has not changed again since.
-export const mark = (kind, key, op) =>
-  db.outbox.put({ kind, key, op, stamp: uid() });
+// `at` orders the queue; `item` lets a photo wait for the item that owns it.
+let marked = null;
+export const onMark = (fn) => {
+  marked = fn;
+};
+export const mark = (kind, key, op, item) => {
+  marked?.();
+  return db.outbox.put({
+    kind,
+    key,
+    op,
+    stamp: uid(),
+    at: Date.now(),
+    ...(item && { item }),
+  });
+};
 
 // Every stored item has a local revision `v`, raised by each write the owner
 // would notice. No `v` means 0: a new item, or one from 0.2 or a restore. It
@@ -124,8 +138,8 @@ async function put({ row, rows = null, thumb, from, upkeep = false }, sync) {
     await db.photos.bulkDelete(gone);
     await db.photos.bulkPut(added);
     if (sync) {
-      for (const k of gone) await mark("photo", k, "del");
-      for (const r of added) await mark("photo", r.id, "put");
+      for (const k of gone) await mark("photo", k, "del", row.id);
+      for (const r of added) await mark("photo", r.id, "put", row.id);
     }
   }
   if (thumb === null) await db.thumbs.delete(row.id);
@@ -159,9 +173,48 @@ export const removeItem = (id) =>
     await db.items.delete(id);
     if (sync) {
       await mark("item", id, "del");
-      for (const k of keys) await mark("photo", k, "del");
+      for (const k of keys) await mark("photo", k, "del", id);
     }
   });
+
+// ---- Writes on behalf of the cloud copy ----------------------------------
+// Both run inside the sync engine's transaction and queue nothing. The local
+// revision still rises, so an editor open on the item is told it changed.
+// row     a clean item listing photoIds
+// shas    photo id -> SHA-256 of its JPEG
+// floor   the last revision this device used for the id, if it has gone since
+// Photos not held here become rows without a blob, returned as `wanted`.
+export async function cloudPut(row, shas, floor = 0) {
+  const cur = await db.items.get(row.id);
+  const v = Math.max(revision(cur), floor) + 1;
+  const have = new Map();
+  for (const r of await db.photos.where("item").equals(row.id).toArray())
+    have.set(r.id, r);
+  const gone = [...have.keys()].filter((k) => !row.photoIds.includes(k)),
+    wanted = [];
+  for (const id of row.photoIds) {
+    const r = have.get(id);
+    if (r?.sha256 !== shas[id]) {
+      if (!r && (await db.photos.get(id)))
+        throw new Error("Photo belongs to another item");
+      await db.photos.put({ id, item: row.id, bytes: 0, sha256: shas[id] });
+    } else if (r.blob) continue;
+    wanted.push(id);
+  }
+  await db.photos.bulkDelete(gone);
+  const thumb = await db.thumbs.get(row.id);
+  if (thumb && thumb.photo !== row.photoIds[0]) await db.thumbs.delete(row.id);
+  await db.items.put({ ...row, v });
+  return { v, gone, wanted };
+}
+export async function cloudDrop(id) {
+  const v = revision(await db.items.get(id));
+  const gone = await db.photos.where("item").equals(id).primaryKeys();
+  await db.photos.bulkDelete(gone);
+  await db.thumbs.delete(id);
+  await db.items.delete(id);
+  return { v, gone };
+}
 
 // ---- Public catalogue and prices ----------------------------------------
 // encodeURIComponent throws on half of a surrogate pair, which a cut-off emoji

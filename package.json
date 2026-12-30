@@ -15,7 +15,9 @@
     "test:ui": "node test.mjs",
     "test:scale": "node test/scale.mjs",
     "test:synccrypto": "node test/synccrypto.mjs",
-    "test:native": "node test/native.mjs"
+    "test:native": "node test/native.mjs",
+    "test:sync": "node test/sync.mjs",
+    "pretest": "HOLO_CLOUD=off npm run build"
   },
   "keywords": [],
   "type": "module",

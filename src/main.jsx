@@ -63,6 +63,7 @@ import { backupBusy, discardStaged } from "./backup";
 import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
+import { Sync } from "./SyncPanel";
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { Sheet, Chart, CaptureGuide } from "./Motion";
@@ -1441,6 +1442,7 @@ function Settings({ say, fx, go }) {
   return (
     <>
       <Backup say={say} go={go} />
+      <Sync say={say} />
       <Security say={say} />
       <h2>Motion</h2>
       <MotionSettings />

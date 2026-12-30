@@ -1,0 +1,145 @@
+// Page-side helpers for the cloud sync tests: one browser profile is one phone.
+import { db, uid, value, removeItem, writeItem } from "/src/data.js";
+import { addItems, saveItem, photosOf, tend, photoRow } from "/src/media.js";
+import { sha256hex } from "/src/hvb.js";
+import * as backup from "/src/backup.js";
+import * as sync from "/src/sync.js";
+import * as cloud from "/src/cloud.js";
+import { sealRow } from "/src/synccrypto.js";
+import { photo } from "/test/synth.js";
+
+// Runs happen when a test asks, unless it asks for the automatic behaviour.
+sync.tuning.settle = 1e8;
+export const tune = (t) => void Object.assign(sync.tuning, t);
+
+const hash = async (blob) => sha256hex(new Uint8Array(await blob.arrayBuffer()));
+const attempt = async (fn) => {
+  try {
+    return { ok: true, value: await fn() };
+  } catch (e) {
+    return { ok: false, code: e.code || e.name, message: e.message };
+  }
+};
+
+export const connect = (email, password) => attempt(() => sync.connect(email, password));
+export const adoptSession = (s) => db.syncstate.put({ id: "auth:session", ...s });
+export const session = async () => !!(await cloud.currentSession());
+export const expire = () => db.syncstate.update("auth:session", { expires_at: 0 });
+export const join = (passphrase, create) =>
+  attempt(async () => {
+    const r = await sync.resume();
+    if (!r) throw Error("no session");
+    await (r.vault === "new" ? sync.createVault : sync.openVault)(passphrase);
+    return { vault: r.vault, preview: await sync.preview() };
+  });
+export async function enable() {
+  await sync.enable();
+  return syncNow();
+}
+export async function syncNow() {
+  await sync.syncNow();
+  return status();
+}
+export const start = () => void sync.start();
+export const turnOff = () => sync.turnOff();
+export const reset = () => attempt(() => sync.resetCloud());
+export const unlock = (p) => attempt(() => sync.unlock(p));
+export const forgetKeys = () => db.syncstate.delete("keys");
+export const generated = () => sync.generatePassphrase();
+export const setEgress = (bytes) =>
+  db.syncstate.put({ id: "egress", month: new Date().toISOString().slice(0, 7), bytes });
+
+export async function status() {
+  const s = (await db.syncstate.get("status")) || {};
+  return { state: s.state, reason: s.reason, limits: s.limits, tries: s.tries, next: s.next, queued: await db.outbox.count() };
+}
+
+// ---- Vault edits, through the app's own write helpers
+let shade = Date.now() % 1000;
+const pics = async (n) =>
+  Promise.all(
+    Array.from({ length: n }, async () => ({ id: uid(), blob: await photo(5, ++shade, 0, "small") })),
+  );
+export async function add(name, n = 0, more = {}) {
+  const id = uid();
+  const item = {
+    id, name, category: "Other", ref: "", detail: "", auth: "Accepted",
+    condition: "Unknown", sales: [], notes: "NOTE-MARKER " + name, created: Date.now(), manual: 10, ...more,
+  };
+  await addItems([{ item, pics: await pics(n) }]);
+  return id;
+}
+export const edit = async (id, change) =>
+  saveItem({ ...(await db.items.get(id)), ...change }, null);
+export const drop = (id) => removeItem(id);
+// order: indexes of the photos to keep, in order; extra: how many to append.
+export async function rephoto(id, order, extra = 0) {
+  const it = await db.items.get(id);
+  const have = await photosOf(it);
+  await saveItem(it, [...order.map((k) => have[k]), ...(await pics(extra))]);
+}
+export async function addHuge(id) {
+  const it = await db.items.get(id);
+  const b = new Uint8Array(3145701).fill(1);
+  b.set([0xff, 0xd8, 0xff, 0xe0]);
+  const pid = uid();
+  const have = (await photosOf(it)).map((p) => p.row);
+  const row = await photoRow(id, pid, new Blob([b], { type: "image/jpeg" }));
+  await writeItem(it, [...have, row], undefined, { from: it.v || 0 });
+}
+export const staleSave = (item, change) =>
+  attempt(() => saveItem({ ...item, ...change }, null));
+export const get = (id) => db.items.get(id);
+
+// Everything two phones must agree on, photo bytes hashed from what is stored.
+export async function vault() {
+  const items = {};
+  let total = 0;
+  for (const it of await db.items.toArray()) {
+    const { v, ...rest } = it;
+    total += value(it) || 0;
+    const rows = await db.photos.bulkGet(rest.photoIds);
+    rest.shots = await Promise.all(rows.map((r) => (r?.blob ? hash(r.blob) : null)));
+    items[it.id] = rest;
+  }
+  return { items, photos: await db.photos.count(), total };
+}
+export const queue = async () =>
+  (await db.outbox.toArray()).map((o) => [o.kind, o.key, o.op, o.stamp, o.aside || ""].join(" ")).sort();
+export const log = async () => (await db.synclog.toArray()).map((l) => ({ code: l.code, text: l.text, key: l.key }));
+export const clearLog = () => db.synclog.clear();
+export const row = (id) => db.syncrow.get(["item", id]);
+export const config = () => db.syncstate.get("config");
+export const tended = () => tend();
+export const thumbs = () => db.thumbs.count();
+
+export async function backupRoundTrip(passphrase) {
+  const sink = backup.blobSink();
+  const { blob } = await backup.exportBackup(passphrase, sink, { iterations: 100000 });
+  const s = await backup.stageBackup(blob, passphrase);
+  await backup.commitRestore({ session: s.session });
+}
+
+// A row sealed with the real keys, as another app version might write it.
+export async function forge(id, change) {
+  const { enc, mac } = await db.syncstate.get("keys");
+  const { epoch } = await db.syncstate.get("config");
+  const sr = await db.syncrow.get(["item", id]);
+  const { v, ...d } = await db.items.get(id);
+  const payload = { r: sr.r + 1, t: Date.now(), d: { ...d, ...change }, p: {} };
+  const p_data = await sealRow({ enc, mac }, "item", id, payload);
+  return cloud.rpc("push_item", { p_id: id, p_base_rev: sr.rev, p_data, p_deleted: false, p_epoch: epoch });
+}
+// Notes of every item with an unsent change: none of these may be lost.
+export async function unsent() {
+  const out = [];
+  for (const o of await db.outbox.toArray())
+    if (o.kind === "item" && o.op === "put") out.push((await db.items.get(o.key)).notes);
+  return out;
+}
+export const fire = () => void sync.syncNow();
+// The item vanishes without the owner deleting it, with a change queued.
+export async function lose(id) {
+  await edit(id, { notes: "about to vanish" });
+  await db.items.delete(id);
+}

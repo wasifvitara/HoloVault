@@ -1,7 +1,7 @@
 import { chromium } from "playwright";
 import { preview } from "vite";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const server = await preview({ preview: { host: "127.0.0.1", port: 4188 } });
@@ -15,6 +15,12 @@ try {
     if (m.type() === "error") console.log(m.text().slice(0, 150));
   });
   await p.route("https://**", (r) => r.abort());
+  // Builds with a cloud configured carry cloud.txt; sync is off here either way.
+  const cloudBuild = await access("dist/cloud.txt").then(() => true, () => false);
+  const cloudCalls = [];
+  p.on("request", (r) => {
+    if (/(^|\.)supabase\.co$/.test(new URL(r.url()).hostname)) cloudCalls.push(r.url());
+  });
   await p.goto(server.resolvedUrls.local[0]);
   const click = (s) => p.getByText(s, { exact: true }).first().click();
   const capture = async (name) => {
@@ -590,11 +596,23 @@ try {
   await click("Home");
   await p.setViewportSize({ width: 360, height: 780 });
   await p.getByLabel("Settings").click();
+  const sync = p.locator("h2", { hasText: "Cloud sync" });
+  if (cloudBuild) await p.getByRole("button", { name: "Set up cloud sync" }).waitFor();
+  else
+    // One sentence, then straight on to the next heading.
+    assert.deepEqual(
+      await sync.evaluate((h) => [
+        h.nextElementSibling.textContent,
+        h.nextElementSibling.nextElementSibling.tagName,
+      ]),
+      ["Cloud sync is not set up in this build.", "H2"],
+    );
   await click("Reduce motion");
   await p.reload();
   await click("Alerts");
   assert.equal(await p.evaluate(() => document.getAnimations().length), 0);
-  console.log("UI tests passed");
+  assert.deepEqual(cloudCalls, []);
+  console.log("UI tests passed" + (cloudBuild ? " (cloud configured in this build)" : ""));
 } finally {
   await browser.close();
   await server.close();
