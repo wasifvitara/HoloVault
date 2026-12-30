@@ -176,6 +176,25 @@ export async function addItems(list) {
   await writeItems(ready);
 }
 
+// addItems with something else in the same transaction. also() runs first; if
+// it resolves with anything, nothing is written and that is the result. It must
+// only use the database, and `stores` lists the tables it needs.
+export async function addItemsWith(list, stores, also) {
+  const ready = [];
+  for (const { item, pics } of list)
+    ready.push({ ...(await prepare(item, pics)), from: "new" });
+  return db.transaction(
+    "rw",
+    [db.items, db.photos, db.thumbs, db.outbox, db.syncstate, ...stores],
+    async () => {
+      const stop = await also();
+      if (!stop) await writeItems(ready);
+      return stop;
+    },
+  );
+}
+export { encode };
+
 // Object URLs for the thumbs table, reused while the source photo is the same.
 const urls = new Map();
 export function thumbUrls(rows) {
@@ -348,12 +367,14 @@ async function pass(onProgress) {
   };
   for (const { id } of all) {
     try {
-      if (stuck.has(id)) failed++;
-      else {
+      if (!stuck.has(id)) {
         await moveInline(id);
-        if (!(await confirmMove(id))) failed++;
+        await confirmMove(id);
       }
       const it = await db.items.get(id);
+      // Failed means still in the old layout. A check that was refused because
+      // an editor finished the same move first has not failed.
+      if (it && Array.isArray(it.photos)) failed++;
       const t = it && !Array.isArray(it.photos) && (await refreshThumb(it));
       if (t) batch.push(t);
       if (batch.length >= 16) await flush();

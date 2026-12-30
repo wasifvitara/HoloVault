@@ -1,0 +1,147 @@
+/* Photo warnings and binder pages in progress */
+:root {
+  --amber: #ffcf7d;
+}
+.flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 7px;
+  border-radius: 7px;
+  background: #33260df2;
+  color: var(--amber);
+  font-size: 11.5px;
+  font-style: normal;
+  font-weight: 750;
+  line-height: 1.3;
+}
+.flag svg,
+.pockets .flag svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+.flag.swapped {
+  background: #1c2b45f2;
+  color: var(--ice);
+}
+.strip .shot {
+  position: relative;
+}
+.strip .shot .flag {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  max-width: calc(100% - 10px);
+}
+.photoNotice {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid #ffcf7d40;
+  border-radius: 16px;
+  background: #211d18;
+}
+.sheet .photoNotice p {
+  margin: 0 0 10px;
+  color: #ffe3b4;
+}
+.photoNotice div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.photoNotice button {
+  flex: 1 1 auto;
+  padding: 0 9px;
+  font-size: 13px;
+}
+.primary + .photoNotice {
+  margin-top: 14px;
+}
+.pockets.page {
+  margin-bottom: 0;
+}
+.pockets.page button {
+  align-items: stretch;
+  min-height: 48px;
+  background: #0b111a;
+}
+.pockets.page img {
+  object-fit: contain;
+}
+.pockets.page s {
+  width: 100%;
+  aspect-ratio: 0.72;
+}
+.pockets.page b {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  min-width: 22px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  background: #0b111ad9;
+  font-size: 12px;
+  line-height: 18px;
+}
+.pockets.page i {
+  position: absolute;
+  inset: auto 4px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.links.tools {
+  margin-top: 14px;
+}
+.tool {
+  padding: 4px 14px 14px;
+}
+.tool h3,
+.drafts h3 {
+  margin: 14px 0 8px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.tool .links {
+  flex-wrap: wrap;
+}
+.tool .four > * {
+  flex: 1 1 calc(50% - 5px);
+}
+.sheet .tool p {
+  margin: 12px 0 0;
+}
+.sheet .tool .soft {
+  min-height: 48px;
+}
+.tool label + .links {
+  margin-top: 12px;
+}
+.drafts {
+  margin: 18px 0;
+}
+.drafts ul {
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+}
+.drafts li {
+  display: flex;
+  align-items: center;
+}
+.drafts li + li {
+  border-top: 1px solid #ffffff0d;
+}
+.drafts .row {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+}
+.drafts .bin {
+  flex: none;
+  width: 52px;
+  color: var(--dim);
+}

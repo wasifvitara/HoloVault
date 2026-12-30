@@ -64,6 +64,9 @@ import {
   dataBlob,
 } from "./media";
 import { backupBusy, discardStaged } from "./backup";
+import { createPage, savePage, MAX_PAGES } from "./pages";
+import { usePhotoIssues } from "./checks";
+import { Flag, PhotoNotice, PagesInProgress, BinderPage, usePages } from "./ScanParts";
 import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
@@ -952,19 +955,14 @@ function Photo({ on, label = "Choose photos", camera = false, disabled }) {
     </label>
   );
 }
+const FULL =
+  "You have " + MAX_PAGES + " pages in progress. Save or discard one to scan another.";
 function Scan({ edit, go, say }) {
   const [mode, set] = state("Single"),
-    [pics, setPics] = state([]),
-    [skip, toggle] = state([]),
+    [page, turn] = state(null),
     [busy, spin] = state(false);
-  // Pocket previews are object URLs: release the old set whenever it changes.
-  const shown = React.useRef([]);
-  const put = (next) => {
-    shown.current.forEach((p) => URL.revokeObjectURL(p.url));
-    shown.current = next;
-    setPics(next);
-  };
-  useEffect(() => () => shown.current.forEach((p) => URL.revokeObjectURL(p.url)), []);
+  const pages = usePages() || [];
+  const full = mode !== "Single" && pages.length >= MAX_PAGES;
   async function load(files) {
     if (!files.length) return;
     spin(true);
@@ -974,16 +972,37 @@ function Scan({ edit, go, say }) {
         for (const f of files.slice(0, 6))
           for (const blob of await crops(f)) a.push({ id: uid(), blob });
         edit(blank(), a);
-      } else {
-        const cut = await crops(files[0], mode === "2 × 2" ? 2 : 3, 0.025);
-        put(cut.map((blob) => ({ blob, url: URL.createObjectURL(blob) })));
-        toggle([]);
-      }
-    } catch {
-      say("Unable to open image");
+      } else turn(await createPage(files[0], mode === "2 × 2" ? 2 : 3));
+    } catch (e) {
+      say(
+        e?.name === "PageLimitError"
+          ? FULL
+          : /Quota/.test(e?.name + e?.inner?.name)
+            ? "Could not keep this page. Check device space."
+            : "Unable to open image",
+      );
     } finally {
       spin(false);
     }
+  }
+  async function save(id) {
+    spin(true);
+    try {
+      // The list is newest first, so Pocket 1 gets the latest time.
+      const now = Date.now();
+      const count = await savePage(id, (i) => ({
+        ...blank(),
+        name: "Pocket " + (i + 1),
+        created: now - i,
+        auth: "Needs review",
+      }));
+      // Still busy while the sheet closes, so the page is not shown as gone.
+      if (count) return go("Collection", "Review");
+      say("This page was already saved or discarded");
+    } catch {
+      say("Could not save page");
+    }
+    spin(false);
   }
   return (
     <>
@@ -991,75 +1010,34 @@ function Scan({ edit, go, say }) {
         options={["Single", "2 × 2", "3 × 3"]}
         current={mode}
         on={(m) => {
+          // An open page is already stored: it goes back to the list.
+          if (m !== mode) turn(null);
           set(m);
-          put([]);
         }}
       />
-      {!pics.length && <CaptureGuide mode={mode} busy={busy} />}
+      {!page && <CaptureGuide mode={mode} busy={busy} />}
       <p>
         {mode === "Single"
           ? "One item per scan. Include the front, back and visible wear. Photos stay on this device unless you have turned on cloud sync."
           : "Fill the frame with one straight binder page. Tap empty or misaligned pockets to skip them."}
       </p>
+      {full && <p role="status">{FULL}</p>}
       <div className="links">
-        <Photo label="Camera" camera on={load} />
-        <Photo on={load} />
+        <Photo label="Camera" camera on={load} disabled={full} />
+        <Photo on={load} disabled={full} />
       </div>
       {busy && <p>Processing…</p>}
-      <div
-        className="pockets"
-        style={{
-          gridTemplateColumns: "repeat(" + (mode === "2 × 2" ? 2 : 3) + ",1fr)",
-        }}
-      >
-        {pics.map((p, i) => (
-          <button
-            key={i}
-            aria-label={"Pocket " + (i + 1)}
-            aria-pressed={!skip.includes(i)}
-            onClick={() =>
-              toggle(
-                skip.includes(i) ? skip.filter((x) => x !== i) : [...skip, i],
-              )
-            }
-          >
-            <img alt="" src={p.url} />
-            <span>{skip.includes(i) ? <X /> : <Check />}</span>
-          </button>
-        ))}
-      </div>
-      {pics.length > 0 && (
-        <button
-          className="primary wide"
-          disabled={busy || pics.length === skip.length}
-          onClick={async () => {
-            spin(true);
-            try {
-              // The list is newest first, so Pocket 1 gets the latest time.
-              const now = Date.now();
-              await addItems(
-                pics
-                  .map((p, i) => ({
-                    item: {
-                      ...blank(),
-                      name: "Pocket " + (i + 1),
-                      created: now - i,
-                      auth: "Needs review",
-                    },
-                    pics: [{ id: uid(), blob: p.blob }],
-                  }))
-                  .filter((_, i) => !skip.includes(i)),
-              );
-              go("Collection", "Review");
-            } catch {
-              say("Could not save page");
-            } finally {
-              spin(false);
-            }
+      {page ? (
+        <BinderPage key={page} id={page} close={() => turn(null)} {...{ save, busy, say }} />
+      ) : (
+        <PagesInProgress
+          pages={pages}
+          say={say}
+          open={(p) => {
+            set(p.grid === 2 ? "2 × 2" : "3 × 3");
+            turn(p.id);
           }}
-        >
-          Save {pics.length - skip.length} for review
-        </button>
+        />
       )}
       <button className="wide" onClick={() => edit(blank())}>
         Enter manually
@@ -1377,7 +1355,25 @@ function Item({
     if (failed) say("Photo unavailable");
     else if (full) say("An item holds up to " + PHOTOS + " photos");
   }
+  // Puts a new photo in the place of one, once it is ready.
+  async function retake(id, file) {
+    if (!open() || !latest.current) return;
+    setAdding((n) => n + 1);
+    let failed = false;
+    try {
+      const [blob] = await crops(file);
+      if (!live.current) return;
+      change(latest.current.map((p) => (p.id === id ? view({ id: uid(), blob }) : p)));
+    } catch {
+      failed = true;
+    }
+    if (!live.current) return;
+    setAdding((n) => n - 1);
+    if (failed) say("Photo unavailable");
+  }
   const shots = pics || [];
+  // Nothing to offer while the photos cannot be changed, so nothing is said.
+  const [issues, keep] = usePhotoIssues(hold ? [] : shots);
   const form = (
     <>
       {hold === "moving" && <p role="status">Preparing photos</p>}
@@ -1388,6 +1384,7 @@ function Item({
         {shots.map((p) => (
           <button
             key={p.id}
+            className="shot"
             disabled={!!hold}
             onClick={() => {
               if (confirm("Remove this photo?"))
@@ -1401,10 +1398,23 @@ function Item({
                 <Layers />
               </span>
             )}
+            <Flag issues={issues[p.id]} />
             {!hold && "Remove"}
           </button>
         ))}
       </div>
+      {shots.map(
+        (p, k) =>
+          issues[p.id]?.length > 0 && (
+            <PhotoNotice
+              key={p.id}
+              name={"Photo " + (k + 1)}
+              issues={issues[p.id]}
+              on={(file) => retake(p.id, file)}
+              keep={() => keep(p.id)}
+            />
+          ),
+      )}
       <div className="links">
         <Photo on={add} disabled={!!hold} />
         {shots[0]?.blob && (
