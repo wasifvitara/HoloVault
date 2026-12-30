@@ -1,6 +1,6 @@
 {
   "name": "holovault",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "",
   "scripts": {
     "test": "node test/codec.mjs && node test/synccrypto.mjs && node test/native.mjs && node test/quality.mjs && node test/identify.mjs && node test/detect.mjs && node test/backup.mjs && node test/storage.mjs && node test.mjs && node test/scan.mjs && node test/identify-ui.mjs && node test/live.mjs",
