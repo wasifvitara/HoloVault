@@ -1,8 +1,12 @@
 import { chromium } from "playwright";
 import { preview } from "vite";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const server = await preview({ preview: { host: "127.0.0.1", port: 4188 } });
 const browser = await chromium.launch({ channel: "chrome", headless: true });
+const temp = await mkdtemp(join(tmpdir(), "holovault-ui-"));
 try {
   const p = await browser.newPage({ viewport: { width: 390, height: 844 } });
   p.setDefaultTimeout(5500);
@@ -137,6 +141,257 @@ try {
   await click("Home");
   await p.setViewportSize({ width: 360, height: 780 });
   await capture("tiny");
+
+  // ---- Encrypted backup and restore, driven through Settings ----
+  await p.setViewportSize({ width: 390, height: 844 });
+  const PASS = "four unrelated words here";
+  const PROBE = "Backup probe Zorblax";
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const field = (label) => p.getByLabel(label, { exact: true });
+  const alertBox = p.getByRole("alert");
+  const toast = p.locator("aside[role=status]");
+  const total = (text) => p.locator("h1").filter({ hasText: text }).waitFor();
+  const heading = (n) =>
+    p
+      .getByRole("heading", { name: "Collection · " + n, exact: true })
+      .waitFor();
+  const closeSheet = async () => {
+    await field("Close").click();
+    await p.locator(".sheet").waitFor({ state: "detached" });
+  };
+  const chooseBackup = (path) => field("Restore backup").setInputFiles(path);
+  const unlock = async (passphrase) => {
+    await field("Passphrase for this backup").fill(passphrase);
+    await button("Check backup").click();
+  };
+  const confirmPanel = () => button("Replace my vault").waitFor();
+  // Stored items, photo bytes (hashed) and watch rules, read straight from
+  // IndexedDB so "nothing changed" does not rest on what the page displays.
+  const stored = () =>
+    p.evaluate(async () => {
+      const done = (req) =>
+        new Promise((ok, no) => {
+          req.onsuccess = () => ok(req.result);
+          req.onerror = () => no(req.error);
+        });
+      const db = await done(indexedDB.open("HoloVault"));
+      const all = (t) => done(db.transaction(t).objectStore(t).getAll());
+      const sorted = (v) =>
+        Array.isArray(v)
+          ? v.map(sorted)
+          : v && typeof v === "object"
+            ? Object.fromEntries(
+                Object.keys(v)
+                  .sort()
+                  .map((k) => [k, sorted(v[k])]),
+              )
+            : v;
+      const photos = [];
+      for (const r of await all("photos")) {
+        const sum = await crypto.subtle.digest(
+          "SHA-256",
+          await r.blob.arrayBuffer(),
+        );
+        photos.push([
+          r.id,
+          r.item,
+          r.blob.size,
+          [...new Uint8Array(sum)].join(),
+        ]);
+      }
+      const out = {
+        items: sorted(await all("items")),
+        photos,
+        watch: sorted(await all("watch")),
+        staged: (await all("staged")).length,
+      };
+      db.close();
+      return out;
+    });
+  // Records every progress bar that appears, however briefly.
+  await p.evaluate(() => {
+    window.progressSeen = [];
+    new MutationObserver(() => {
+      const el = document.querySelector('.meter[role="progressbar"]');
+      if (el)
+        window.progressSeen.push([
+          el.getAttribute("aria-label"),
+          el.getAttribute("aria-valuemin"),
+          el.getAttribute("aria-valuenow"),
+          el.getAttribute("aria-valuemax"),
+        ]);
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+    });
+  });
+  let downloads = 0;
+  p.on("download", () => downloads++);
+
+  // A valued item, so Home shows a total worth comparing.
+  await click("Scan");
+  await click("Enter manually");
+  await field("Name").fill(PROBE);
+  await p.getByLabel("Authenticity").selectOption("Accepted");
+  await p.getByLabel("My value (AUD)").fill("61.25");
+  await click("Save item");
+  await total("61.25");
+  const exported = await stored();
+  assert(exported.photos.length > 0, "the backup should include photos");
+  const exportedOwned = exported.items.filter((i) => !i.sold).length;
+
+  // Form validation. Neither mistake may start an export.
+  await field("Settings").click();
+  await button("Export encrypted backup").click();
+  await field("Passphrase").fill("too short");
+  await field("Repeat passphrase").fill("too short");
+  await button("Create backup").click();
+  await alertBox.filter({ hasText: "at least 10 characters" }).waitFor();
+  await field("Passphrase").fill(PASS);
+  await field("Repeat passphrase").fill(PASS + "!");
+  await button("Create backup").click();
+  await alertBox.filter({ hasText: "do not match" }).waitFor();
+  assert.equal(downloads, 0);
+  assert.deepEqual(await p.evaluate(() => window.progressSeen), []);
+
+  await field("Repeat passphrase").fill(PASS);
+  const [download] = await Promise.all([
+    p.waitForEvent("download"),
+    button("Create backup").click(),
+  ]);
+  await toast.filter({ hasText: "Backup saved" }).waitFor();
+  assert(
+    (await toast.innerText()).includes(
+      "· " + exported.items.length + " items ·",
+    ),
+    "toast: " + (await toast.innerText()),
+  );
+  assert.match(
+    download.suggestedFilename(),
+    /^HoloVault-\d{4}-\d\d-\d\d\.hvault$/,
+  );
+  const good = join(temp, "good.hvault");
+  await download.saveAs(good);
+  const bytes = await readFile(good);
+  assert.equal(bytes.subarray(0, 4).toString("latin1"), "HVBK");
+  assert(!bytes.includes(PROBE), "item name is readable in the backup");
+  await closeSheet();
+
+  // Make the live vault differ from the backup.
+  await click("Collection");
+  await heading(exportedOwned);
+  await p.locator(".grid").getByRole("button", { name: PROBE }).click();
+  p.once("dialog", (d) => d.accept());
+  await button("Delete").click();
+  await heading(exportedOwned - 1);
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  const changed = await stored();
+  assert.equal(changed.items.length, exported.items.length - 1);
+
+  await field("Settings").click();
+  await chooseBackup(good);
+  await unlock("not the right passphrase");
+  await alertBox.waitFor();
+  const refusal = await alertBox.innerText();
+  assert(refusal.includes("Wrong passphrase"), refusal);
+  assert(refusal.includes("Nothing was changed"), refusal);
+  assert.deepEqual(await stored(), changed);
+
+  await unlock(PASS);
+  await confirmPanel();
+  await p
+    .locator(".sheet .panel")
+    .filter({
+      hasText:
+        exported.items.length +
+        " items · " +
+        exported.photos.length +
+        " photos",
+    })
+    .waitFor();
+  await button("Keep current vault").click();
+  await button("Export encrypted backup").waitFor();
+  await p.waitForFunction(
+    () =>
+      new Promise((ok) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const db = e.target.result;
+          db.transaction("staged").objectStore("staged").count().onsuccess = (
+            c,
+          ) => {
+            db.close();
+            ok(c.target.result === 0);
+          };
+        };
+      }),
+  );
+  assert.deepEqual(await stored(), changed);
+
+  // One flipped byte in the middle of the file.
+  const bad = join(temp, "bad.hvault");
+  const flipped = Buffer.from(bytes);
+  flipped[flipped.length >> 1] ^= 1;
+  await writeFile(bad, flipped);
+  await chooseBackup(bad);
+  await unlock(PASS);
+  await alertBox.filter({ hasText: "Nothing was changed" }).waitFor();
+  assert.match(await alertBox.innerText(), /damaged/);
+  assert.equal(await button("Replace my vault").count(), 0);
+  assert.deepEqual(await stored(), changed);
+  await closeSheet();
+  await heading(exportedOwned - 1);
+
+  await field("Settings").click();
+  await chooseBackup(good);
+  await unlock(PASS);
+  await confirmPanel();
+  await button("Replace my vault").click();
+  await toast.filter({ hasText: "Restored" }).waitFor();
+  await total("61.25");
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  assert.deepEqual(await stored(), exported);
+  await click("Collection");
+  await heading(exportedOwned);
+  await p.locator(".grid").getByRole("button", { name: PROBE }).waitFor();
+
+  // An unencrypted export from 0.2: no passphrase, straight to confirmation.
+  const legacy = "test/fixtures/v1-export.json";
+  const old = JSON.parse(await readFile(legacy, "utf8")).items;
+  await field("Settings").click();
+  await chooseBackup(legacy);
+  await confirmPanel();
+  assert.equal(await p.locator(".sheet input[type=password]").count(), 0);
+  await p
+    .locator(".sheet .panel")
+    .filter({ hasText: "Earlier unencrypted backup" })
+    .filter({ hasText: old.length + " items" })
+    .waitFor();
+  await button("Replace my vault").click();
+  await toast.filter({ hasText: "Restored" }).waitFor();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  await click("Collection");
+  await heading(old.filter((i) => !i.sold).length);
+  assert.deepEqual(
+    (await stored()).items.map((i) => i.id).sort(),
+    old.map((i) => i.id).sort(),
+  );
+
+  const progress = await p.evaluate(() => window.progressSeen);
+  for (const stage of [/^(Preparing|Encrypting)/, /^Checking/, /^Restoring/])
+    assert(
+      progress.some(([label]) => stage.test(label)),
+      "no progress bar seen for " + stage,
+    );
+  for (const [label, min, now, max] of progress)
+    assert(
+      min === "0" && max === "100" && +now >= 0 && +now <= 100,
+      label + " " + now,
+    );
+  assert.equal(downloads, 1);
+  console.log("backup UI tests passed");
+  await click("Home");
+  await p.setViewportSize({ width: 360, height: 780 });
   await p.getByLabel("Settings").click();
   await click("Reduce motion");
   await p.reload();
@@ -146,4 +401,5 @@ try {
 } finally {
   await browser.close();
   await server.close();
+  await rm(temp, { recursive: true, force: true });
 }

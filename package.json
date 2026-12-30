@@ -11,7 +11,8 @@
     "apk": "bash android/build.sh",
     "test:codec": "node test/codec.mjs",
     "test:backup": "node test/backup.mjs",
-    "test:ui": "node test.mjs"
+    "test:ui": "node test.mjs",
+    "test:scale": "node test/scale.mjs"
   },
   "keywords": [],
   "type": "module",

@@ -245,3 +245,38 @@ export async function actualLegacy() {
   for (const t of SMALL) out[t] = canon(await db[t].orderBy("id").toArray());
   return out;
 }
+
+// Runs one helper while sampling the JS heap every 10 ms, starting from a
+// collected heap. Needs --js-flags=--expose-gc and --enable-precise-memory-info.
+export async function settledHeap() {
+  for (let i = 0; i < 3; i++) {
+    globalThis.gc();
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return performance.memory.usedJSHeapSize;
+}
+const helpers = { exportTo, restoreFrom };
+export async function measured(name, ...args) {
+  const before = await settledHeap();
+  let peak = before,
+    samples = 0,
+    gap = 0,
+    last = performance.now();
+  const look = () => {
+    const now = performance.now();
+    gap = Math.max(gap, now - last);
+    last = now;
+    samples++;
+    peak = Math.max(peak, performance.memory.usedJSHeapSize);
+  };
+  const timer = setInterval(look, 10);
+  const start = performance.now();
+  try {
+    const result = await helpers[name](...args);
+    const ms = performance.now() - start;
+    look();
+    return { result, ms, before, growth: peak - before, samples, gap };
+  } finally {
+    clearInterval(timer);
+  }
+}
