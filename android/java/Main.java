@@ -127,6 +127,8 @@ public class Main extends Activity {
   // Whether the activity is on screen, and how often the page has had to be
   // started again lately.
   private boolean started;
+  // On screen but not resumed: behind Recents or a system dialog.
+  private boolean resumed;
   private int gone;
   private long goneSince;
   private static final int GONE_LIMIT = 3;
@@ -154,6 +156,9 @@ public class Main extends Activity {
   private int asks;
   private PermissionRequest scanner;
   private boolean photo;
+  // Android's answer, kept until the activity resumes: it always arrives just
+  // before that. Null while there is none.
+  private Boolean answer;
 
   private final Handler main = new Handler(Looper.getMainLooper());
   // This page has been given the camera. No camera has been seen to open for
@@ -175,15 +180,16 @@ public class Main extends Activity {
       }
 
       public void onCameraUnavailable(String id) {
-        boolean showing = showing();
-        // Opened out of sight: another app's, such as the camera app taking a
-        // photo for this one, unless a grant had yet to take effect.
+        boolean active = active();
+        // Opened while this app was not in use: another app's, such as the
+        // camera app taking a photo for this one, unless a grant had yet to
+        // take effect.
         if (
           !granted ||
-          (!showing && SystemClock.elapsedRealtime() >= openingUntil)
+          (!active && SystemClock.elapsedRealtime() >= openingUntil)
         ) return;
         held.add(id);
-        if (showing) openingUntil = 0;
+        if (active) openingUntil = 0;
         else expectRelease();
       }
     };
@@ -241,7 +247,6 @@ public class Main extends Activity {
       secure() &&
       SystemClock.elapsedRealtime() - since >= limit * 1000L
     ) lock();
-    if (!locked) main.removeCallbacks(cameraCheck);
     // The page was lost while the app was out of sight.
     if (!locked && web == null) reveal();
   }
@@ -250,8 +255,19 @@ public class Main extends Activity {
   // permission dialog, Android would cancel the prompt straight away.
   protected void onResume() {
     super.onResume();
+    resumed = true;
     checkOnline();
-    if (locked && prompt == null) unlock();
+    // Unlocking tells the page itself.
+    if (!locked) resumeCamera();
+    else if (prompt == null) unlock();
+    if (answer != null) cameraAnswered(answer);
+  }
+
+  // In Recents the activity is only paused, with its live picture on show.
+  protected void onPause() {
+    resumed = false;
+    pauseCamera();
+    super.onPause();
   }
 
   protected void onStop() {
@@ -282,11 +298,15 @@ public class Main extends Activity {
     return checkSelfPermission(CAMERA) == 0;
   }
 
-  // Whether the page may be given the camera at this moment.
   private boolean showing() {
     return (
       web != null && started && !locked && !isFinishing() && !isDestroyed()
     );
+  }
+
+  // Whether the page may have the camera at this moment.
+  private boolean active() {
+    return resumed && showing();
   }
 
   private void askScanner(WebView v, PermissionRequest request) {
@@ -294,7 +314,7 @@ public class Main extends Activity {
     String[] wanted = request.getResources();
     if (
       v != web ||
-      !showing() ||
+      !active() ||
       // Without the watch, nothing could make sure the camera is let go.
       !watching ||
       asked != 0 ||
@@ -329,12 +349,17 @@ public class Main extends Activity {
 
   // decided is false if the question was interrupted, not answered.
   private void cameraAnswered(boolean decided) {
+    if (!resumed) {
+      answer = decided;
+      return;
+    }
+    answer = null;
     PermissionRequest request = scanner;
     boolean forPhoto = photo;
     asked = 0;
     scanner = null;
     photo = false;
-    boolean allowed = showing() && cameraAllowed();
+    boolean allowed = active() && cameraAllowed();
     if (request != null) {
       if (allowed) grant(request);
       else request.deny();
@@ -358,6 +383,7 @@ public class Main extends Activity {
     PermissionRequest request = scanner;
     boolean forPhoto = photo;
     asked = 0;
+    answer = null;
     scanner = null;
     photo = false;
     if (request != null) request.deny();
@@ -370,11 +396,42 @@ public class Main extends Activity {
     if (cb != null) cb.onReceiveValue(null);
   }
 
-  // Asks the page to let go of the camera, then checks that it is off.
+  // The app has gone out of sight or been locked.
   private void releaseCamera() {
     dropAsk();
     // An open question suspends the page's scripts.
     if (question != null) question.cancel();
+    stopCamera();
+  }
+
+  private void pauseCamera() {
+    // Our own permission dialog pauses the activity too. The page is still
+    // waiting for the answer, and being told to stop would make it give up.
+    // Without the permission no camera is running.
+    if (asked != 0 && held.isEmpty()) return;
+    // Only a question in the way of stopping the camera has to go.
+    if (
+      question != null &&
+      (!held.isEmpty() ||
+        (granted && SystemClock.elapsedRealtime() < openingUntil))
+    ) question.cancel();
+    stopCamera();
+  }
+
+  // Tells the page it may start the camera again, if it had to stop it.
+  private void resumeCamera() {
+    if (!active()) return;
+    main.removeCallbacks(cameraCheck);
+    // A page whose request is about to be answered was never told to stop,
+    // and one that is still loading has nothing to resume.
+    if (asked == 0 && connected) web.evaluateJavascript(
+      "window.resumeVaultCamera?.()",
+      null
+    );
+  }
+
+  // Asks the page to let go of the camera, then checks that it is off.
+  private void stopCamera() {
     if (web != null) web.evaluateJavascript(STOP_CAMERA, null);
     if (!held.isEmpty()) expectRelease();
   }
@@ -388,7 +445,7 @@ public class Main extends Activity {
 
   // Closing the page takes the camera from it, whatever its scripts are doing.
   private void checkCamera() {
-    if (web == null || held.isEmpty() || showing()) return;
+    if (web == null || held.isEmpty() || active()) return;
     // The phone slept through the wait, so news of the camera being let go may
     // still be on its way.
     if (SystemClock.elapsedRealtime() - checkAt > CAMERA_GRACE) expectRelease();
@@ -408,10 +465,10 @@ public class Main extends Activity {
 
   private void reveal() {
     locked = false;
-    main.removeCallbacks(cameraCheck);
     if (web == null) openVault();
     web.setVisibility(View.VISIBLE);
     cover.setVisibility(View.GONE);
+    resumeCamera();
   }
 
   // Used for the first unlock and every relock.
@@ -620,6 +677,7 @@ public class Main extends Activity {
           if (request != scanner) return;
           scanner = null;
           asked = 0;
+          answer = null;
         }
 
         // The stock dialog is a separate window: it would ignore the
@@ -691,7 +749,7 @@ public class Main extends Activity {
         ) {
           if (
             p.isCaptureEnabled() &&
-            (page != web || !showing() || asked != 0)
+            (page != web || !active() || asked != 0)
           ) {
             cb.onReceiveValue(null);
             return true;
