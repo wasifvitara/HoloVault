@@ -68,9 +68,14 @@ function fakeCamera(art) {
       getUserMedia: async (want) => {
         window.asked.push(want);
         const { fail, hold } = window.camera;
-        if (hold) await new Promise((go) => (window.camera.give = go));
-        if (fail) throw new DOMException("simulated", fail);
-        return open();
+        window.most = Math.max(window.most || 0, (window.pending = (window.pending || 0) + 1));
+        try {
+          if (hold) await new Promise((go) => (window.camera.give = go));
+          if (fail) throw new DOMException("simulated", fail);
+          return open();
+        } finally {
+          window.pending--;
+        }
       },
     },
   });
@@ -158,20 +163,23 @@ try {
   await p.locator("nav").waitFor();
   // The app checks prices once a day by itself: done, so any request from now
   // on comes from these flows.
-  await p.evaluate(
-    () =>
-      new Promise((done) => {
-        indexedDB.open("HoloVault").onsuccess = (e) => {
-          const tx = e.target.result.transaction("meta", "readwrite");
-          tx.objectStore("meta").put({ id: "checked", time: Date.now() });
-          tx.oncomplete = () => (e.target.result.close(), done());
-        };
-      }),
-  );
+  const noPriceCheck = () =>
+    p.evaluate(
+      () =>
+        new Promise((done) => {
+          indexedDB.open("HoloVault").onsuccess = (e) => {
+            const tx = e.target.result.transaction("meta", "readwrite");
+            tx.objectStore("meta").put({ id: "checked", time: Date.now() });
+            tx.oncomplete = () => (e.target.result.close(), done());
+          };
+        }),
+    );
+  await noPriceCheck();
   await p.reload();
   await p.locator("nav").waitFor();
+  let home = root;
   p.on("request", (r) => {
-    if (!r.url().startsWith(root) && !/^(blob|data):/.test(r.url())) outside.push(r.url());
+    if (home && !r.url().startsWith(home) && !/^(blob|data):/.test(r.url())) outside.push(r.url());
   });
 
   const shoot = async (name) => {
@@ -466,9 +474,11 @@ try {
   assert.equal((await tray())[0].taken, first[0].taken, "retaken without a tap");
   await shoot("retake");
   // Cancelled before the shutter: nothing changes. After it, there is no cancel.
-  await button("Cancel retake").click();
   await show({ card: null });
   await p.waitForTimeout(800);
+  await button("Cancel retake").click();
+  await p.waitForTimeout(800);
+  assert.equal((await tray()).length, 5);
   assert.equal((await tray())[0].taken, first[0].taken);
   await thumbs.nth(0).click();
   await button("Retake").click();
@@ -591,6 +601,8 @@ try {
   await back();
   await enter();
   await says("Finishing the last photo");
+  assert(await shutter.isDisabled(), "the shutter before the last photo is stored");
+  assert(await thumbs.nth(0).isDisabled(), "the tray before the last photo is stored");
   assert(await button("Save 9 for review").isDisabled());
   await until(async () => (await tray()).length === 10, "the photo of the closed scanner");
   await p.evaluate(() => (window.slow = {}));
@@ -867,6 +879,113 @@ try {
   assert.equal((await rows("captures")).filter((r) => r.thumbs).length, 1);
   ok("a full tray says so and takes no more; it can be discarded");
 
+  // ---- What is in view when the shutter is tapped ----
+  // While a sharper photo of the last card is being fetched.
+  await camera({ still: "never" });
+  await p.evaluate(() => (window.hide(true), window.hide(false)));
+  await line.waitFor();
+  await show({ card: "C", tall: 0.72 });
+  await has(2);
+  await says("Hold steady for a sharper photo");
+  await show({ card: "B" });
+  await p.waitForTimeout(150);
+  await shutter.click();
+  await until(async () => (await tray()).length === 3, "the card in view at the tap", 1500);
+  await settled();
+  const sides = async (n) => (await photo("captures", "part/" + (await tray())[n].id + "/card")).side;
+  near(await sides(1), [240, 240, 238], "the first card stays");
+  near(await sides(2), SILVER, "the card in view at the tap");
+  // While the photo before it is still being made.
+  await camera({ still: null });
+  await p.getByRole("switch", { name: "Auto capture" }).click();
+  await show({ card: "A" });
+  await p.waitForTimeout(300);
+  await p.evaluate(() => (window.slow.develop = 700));
+  await shutter.click();
+  await show({ card: "C" });
+  await p.waitForTimeout(200);
+  await shutter.click();
+  await has(5);
+  await settled();
+  near(await sides(3), YELLOW, "the first of two taps");
+  near(await sides(4), [240, 240, 238], "the second of two taps");
+  // The same card both times is a double tap.
+  await shutter.click();
+  await p.waitForTimeout(150);
+  await shutter.click();
+  await has(6);
+  await settled();
+  await p.waitForTimeout(500);
+  await has(6);
+  ok("the shutter always takes what is in view, whatever else is being made");
+
+  // ---- A capture that changed under an older retake ----
+  const touched = (await tray())[0];
+  await thumbs.nth(0).click();
+  await button("Retake").click();
+  await button("Retake capture 1").click();
+  await p.evaluate(
+    (id) =>
+      new Promise((done) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const db = e.target.result,
+            tx = db.transaction("captures", "readwrite"),
+            store = tx.objectStore("captures");
+          store.get(id).onsuccess = (g) => store.put({ ...g.target.result, stamp: "newer" });
+          tx.oncomplete = () => (db.close(), done());
+        };
+      }),
+    touched.id,
+  );
+  await p.locator(".liveDone", { hasText: "Captured 7" }).waitFor();
+  assert.equal((await tray())[0].taken, touched.taken, "an older retake replaced a newer photo");
+  assert.equal((await tray())[0].stamp, "newer");
+  await p.evaluate(() => (window.slow = {}));
+  await has(7);
+  await settled();
+  ok("a retake of a capture that has changed since is kept as a new one");
+
+  // ---- One capture after another in the viewer ----
+  const one = p.locator(".liveOne"),
+    named = (n) => p.getByRole("group", { name: "Capture " + n, exact: true });
+  await thumbs.nth(1).click();
+  await button("Turn a quarter turn").click();
+  await until(async () => (await tray())[1].turn.card === 1, "turned");
+  await thumbs.nth(3).click();
+  await named(4).locator("img").waitFor();
+  await p.evaluate(() => window.block());
+  await thumbs.nth(1).click();
+  await named(2).getByText("Opening the photo").waitFor();
+  assert.equal(await one.locator("img").count(), 0, "another capture's picture");
+  await p.evaluate(() => window.pass());
+  await named(2).locator("img").waitFor();
+  await p.evaluate(
+    (id) =>
+      new Promise((done) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const db = e.target.result,
+            tx = db.transaction("captures", "readwrite");
+          tx.objectStore("captures").delete("part/" + id + "/card");
+          tx.oncomplete = () => (db.close(), done());
+        };
+      }),
+    (await tray())[2].id,
+  );
+  await thumbs.nth(2).click();
+  await named(3).getByText("This photo cannot be read").waitFor();
+  assert.equal(await one.locator("img").count(), 0, "a picture for a photo that cannot be read");
+  await button("Remove").click();
+  await has(6);
+  ok("the viewer shows a capture's own picture, or says it is opening or unreadable");
+  p.once("dialog", (d) => d.accept());
+  await button("Discard all").click();
+  await has(0);
+  await p.getByRole("switch", { name: "Auto capture" }).click();
+  await show({ card: null });
+  await p.waitForTimeout(800);
+  await show({ card: "A" });
+  await has(1);
+
   // ---- Fits, and is quick enough ----
   await show({ card: "B" });
   await has(2);
@@ -892,15 +1011,23 @@ try {
   assert.equal(await running(), 0);
 
   // ---- Inside the app ----
-  // With the shell's message channel in place, it says when to go on.
-  await p.setViewportSize({ width: 390, height: 844 });
-  await p.evaluate(() => {
-    const { port1, port2 } = new MessageChannel();
-    window.heard = [];
-    port1.onmessage = (e) => window.heard.push(String(e.data));
-    window.postMessage("vault", "*", [port2]);
+  // On the app's own origin the shell says when to go on, also before its message
+  // channel is there.
+  const APP = "https://appassets.androidplatform.net/";
+  assert.equal(await p.evaluate(() => window.most), 1, "two requests at once");
+  await p.route(APP + "**", async (r) => {
+    const from = await fetch(r.request().url().replace(APP, root));
+    r.fulfill({ status: from.status, headers: Object.fromEntries(from.headers), body: Buffer.from(await from.arrayBuffer()) });
   });
-  await p.waitForTimeout(100);
+  // A new origin has an empty database, so its first visit checks prices once.
+  home = "";
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto(APP);
+  await p.locator("nav").waitFor();
+  await noPriceCheck();
+  await p.reload();
+  await p.locator("nav").waitFor();
+  home = APP;
   let count = await asked();
   const resumeAll = () => p.evaluate(() => (window.resumeVaultCamera(), window.resumeVaultCamera()));
   const quiet = async (what) => {
@@ -911,6 +1038,7 @@ try {
   await quiet("started with no scanner open");
   await show({ card: null });
   await enter();
+  await button("Turn on the camera").click();
   await line.waitFor();
   await until(async () => (await running()) === 1, "running in the app");
   count = await asked();
@@ -927,6 +1055,73 @@ try {
   await line.waitFor();
   await until(async () => (await running()) === 1, "resumed by the shell");
   assert.equal(await asked(), count + 1, "started more than once");
+  // Really off the screen: the shell stops twice, and its resume comes a moment
+  // before the page is visible again.
+  const shell = (...steps) =>
+    p.evaluate((steps) => {
+      for (const s of steps)
+        if (s === "stop") window.stopVaultCamera();
+        else if (s === "resume") window.resumeVaultCamera();
+        else window.hide(s === "hidden");
+    }, steps);
+  const onceMore = async (what) => {
+    await until(async () => (await running()) === 1, what);
+    await line.waitFor();
+    count++;
+    await quiet(what + ", more than once");
+    assert.equal(await running(), 1);
+  };
+  count = await asked();
+  await shell("stop", "hidden", "stop", "resume");
+  await quiet("started while hidden");
+  await shell("visible");
+  await onceMore("started once visible");
+  await shell("stop", "hidden", "stop", "visible");
+  await quiet("started under the lock cover");
+  await card.getByText("Camera paused").waitFor();
+  await shell("resume");
+  await onceMore("started once unlocked");
+  await shell("stop", "hidden", "resume", "resume", "visible", "visible", "resume");
+  await onceMore("started after resuming twice");
+  await shell("stop", "hidden", "resume", "stop", "visible");
+  await quiet("started although stopped again");
+  assert.equal(await running(), 0);
+  await shell("resume");
+  await onceMore("started after the last stop");
+  await p.evaluate(() => {
+    const { port1, port2 } = new MessageChannel();
+    window.heard = [];
+    port1.onmessage = (e) => window.heard.push(String(e.data));
+    window.postMessage("vault", "*", [port2]);
+  });
+  await p.waitForTimeout(100);
+  await shell("stop", "hidden", "stop", "visible");
+  await quiet("started under the lock cover, with the message channel there");
+  await shell("resume");
+  await onceMore("started with the message channel there");
+  // Stopped and resumed while the first request is still unanswered: the next one
+  // waits for it. Then the scanner is closed and opened again meanwhile.
+  const give = () => p.evaluate(() => (window.camera.give(), (window.camera.give = null)));
+  const held = () => until(() => p.evaluate(() => !!window.camera.give), "a request on its way");
+  await shell("stop");
+  await camera({ hold: true });
+  await shell("resume");
+  await held();
+  count++;
+  await shell("stop", "resume", "stop", "resume");
+  await quiet("asked while the last request was unanswered");
+  await give();
+  await held();
+  count++;
+  await quiet("asked once the last request was answered, more than once");
+  assert.equal(await running(), 0, "the late stream was left running");
+  await back();
+  await enter();
+  await quiet("a reopened scanner asked while the last request was unanswered");
+  await camera({ hold: false });
+  await give();
+  await onceMore("started by the reopened scanner");
+  assert.equal(await p.evaluate(() => window.most), 1, "two requests at once");
   // Refused by the shell while it started by itself: not the owner's refusal.
   await p.evaluate(() => window.stopVaultCamera());
   await card.waitFor();
@@ -960,11 +1155,12 @@ try {
   await camera({ fail: "" });
   await button("Try again").click();
   await line.waitFor();
+  await until(async () => !(await shutter.isDisabled()), "ready");
   await shutter.click();
   await until(() => p.evaluate(() => window.heard.includes("haptic")), "the shell's haptic");
   await back();
   assert.equal(await running(), 0);
-  ok("in the app the camera goes on when the shell says so, and only then");
+  ok("in the app the camera goes on when the shell says so and the page is visible, in either order");
   ok("the controls fit small and large screens and are large enough to tap");
   assert.deepEqual(outside, []);
   assert.deepEqual(errors, []);

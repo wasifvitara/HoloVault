@@ -80,15 +80,16 @@ export const addCapture = (shot) =>
     return { ...(await write(uid(), (all.at(-1)?.n || 0) + 1, shot)), at: all.length + 1 };
   });
 
-// A new photo for one capture, which keeps its place. If the capture has gone
-// meanwhile the photo is added as a new one: a photo taken is never dropped.
-export const retakeCapture = (id, shot) =>
+// A new photo for one capture, which keeps its place. { id, stamp } is the capture
+// as it was when the photo was taken: if it has gone or changed since, nothing is
+// replaced and the photo is added as a new one. A photo taken is never dropped.
+export const retakeCapture = ({ id, stamp }, shot) =>
   db.transaction("rw", db.captures, async () => {
     const row = await db.captures.get(id);
-    if (!row) return addCapture(shot);
+    if (row?.stamp !== stamp) return addCapture(shot);
     await drop(id);
     const made = await write(id, row.n, shot);
-    return { ...made, at: (await listCaptures()).findIndex((r) => r.id === id) + 1 };
+    return { ...made, replaced: true, at: (await listCaptures()).findIndex((r) => r.id === id) + 1 };
   });
 // A sharper photo of the same moment. Only for the capture exactly as it was
 // stored: one that was removed, changed or saved meanwhile is left alone.

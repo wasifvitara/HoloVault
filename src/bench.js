@@ -1,11 +1,12 @@
 // The live scanner's worker, and the order in which it is given things to do.
 // It has one job at a time. A frame of the preview is only looked at when there
 // is nothing else to do; a photo goes ahead of everything that has not begun.
-// A worker that fails or hangs is replaced, a few times at most. After that there
-// is none, `onGone` is called, and nothing heavy ever runs on the page instead.
+// A worker that fails or hangs is replaced, a few times at most, and one that
+// answers nothing but errors is given up as well. After that there is none, `onGone` is called, and nothing heavy ever runs on the page instead.
 //
 // No page in here: the worker comes from make(), so this runs in Node.
-export const RESTARTS = 3;
+export const RESTARTS = 3,
+  ERRORS = 5;
 export const PATIENCE = { look: 4000, develop: 15000 };
 
 export class BenchError extends Error {
@@ -19,6 +20,8 @@ export function bench(make, { onGone = () => {}, patience = PATIENCE, restarts =
     // { id, message, transfer, ok, no, timer }
     current = null,
     gone = false,
+    // Jobs in a row that came to nothing.
+    errors = 0,
     closed = false;
   const line = [];
 
@@ -54,14 +57,22 @@ export function bench(make, { onGone = () => {}, patience = PATIENCE, restarts =
       onGone();
     }
   }
+  // The worker is alive, but this job came to nothing.
+  function wrong(e) {
+    finish("no", e);
+    if (++errors < ERRORS) return next();
+    giveUp();
+    onGone();
+  }
   function start() {
     try {
       const made = (worker = make());
       made.onerror = made.onmessageerror = () => worker === made && failed();
       made.onmessage = ({ data }) => {
         if (worker !== made || data.id !== current?.id) return;
-        if (data.error) finish("no", Error(data.error));
-        else finish("ok", data.result);
+        if (data.error) return wrong(Error(data.error));
+        errors = 0;
+        finish("ok", data.result);
         next();
       };
       return true;
@@ -84,8 +95,7 @@ export function bench(make, { onGone = () => {}, patience = PATIENCE, restarts =
       worker.postMessage({ ...job.message, id: job.id }, job.transfer);
     } catch (e) {
       // It never left: nothing will answer, and the worker is as good as before.
-      finish("no", e);
-      next();
+      wrong(e);
     }
   }
   const add = (message, transfer) =>

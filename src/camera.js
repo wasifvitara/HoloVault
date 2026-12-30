@@ -1,13 +1,19 @@
 // The camera, for as long as the live scanner shows it and not a moment longer.
 // Loaded with the page, so that the Android shell always finds
-// window.stopVaultCamera and window.resumeVaultCamera. The stream is only ever held together with the <video>
-// it plays in: the shell's own fallback looks for tracks there.
+// window.stopVaultCamera and window.resumeVaultCamera. The stream is only ever
+// held together with the <video> it plays in: the shell's own fallback looks for
+// tracks there.
 let stream = null,
   screen = null,
   // Raised by every start and stop. A stream that arrives for an older turn is
   // stopped at once and never shown.
   turn = 0,
-  waiting = null;
+  waiting = null,
+  // The request not answered yet, if any: resolves once it has been, and a stream
+  // nobody wants any more has been stopped. There is never more than one.
+  outstanding = null,
+  // Between the shell's resume and its next stop.
+  inUse = false;
 const told = new Set(),
   back = new Set();
 
@@ -56,6 +62,7 @@ export function stopCamera() {
     }
 }
 window.stopVaultCamera = () => {
+  inUse = false;
   try {
     stopCamera();
   } catch (e) {
@@ -63,9 +70,12 @@ window.stopVaultCamera = () => {
   }
 };
 // The shell calls this whenever the app is on screen, unlocked and resumed, also
-// after the owner was in a file picker. Only an open scanner listens, and it
-// goes on only if its camera was stopped from outside.
+// after the owner was in a file picker. It holds until the shell says stop: after
+// a real stop it comes a moment before the page itself becomes visible. Only an
+// open scanner listens, and it goes on only if its camera was stopped from outside.
+export const appInUse = () => inUse;
 window.resumeVaultCamera = () => {
+  inUse = true;
   for (const fn of [...back])
     try {
       fn();
@@ -98,7 +108,11 @@ export async function startCamera(el) {
   release();
   const mine = turn;
   if (!navigator.mediaDevices?.getUserMedia) throw new CameraError("none");
-  let s;
+  while (outstanding) await outstanding;
+  const unwanted = () => mine !== turn || document.hidden || !el.isConnected;
+  if (unwanted()) throw new CameraError("stopped");
+  let s, answered;
+  outstanding = new Promise((ok) => (answered = ok));
   try {
     s = await navigator.mediaDevices.getUserMedia({
       video: {
@@ -109,11 +123,15 @@ export async function startCamera(el) {
     });
   } catch (e) {
     throw new CameraError(mine !== turn ? "stopped" : REASONS[e?.name] || "failed");
+  } finally {
+    if (s && unwanted()) {
+      end(s);
+      s = null;
+    }
+    outstanding = null;
+    answered();
   }
-  if (mine !== turn || document.hidden || !el.isConnected) {
-    end(s);
-    throw new CameraError("stopped");
-  }
+  if (!s) throw new CameraError("stopped");
   stream = s;
   screen = el;
   el.srcObject = s;
@@ -139,19 +157,21 @@ export async function startCamera(el) {
     release();
     throw new CameraError("failed");
   }
-  let shooter = null;
+  let shooter = null,
+    asking = false;
   prepare(track).then((found) => (shooter = found));
   const running = () => stream === s;
   return {
     running,
     // Whether still() is worth asking for.
-    sharper: () => !!shooter && running(),
+    sharper: () => !!shooter && !asking && running(),
     // Resolves with a photo file, or null if there is none within a moment.
     // After one failure the video frame is used for the rest of the session.
     async still(ms = 2500) {
       const mine = shooter;
-      if (!mine || !running()) return null;
+      if (!mine || asking || !running()) return null;
       let timer;
+      asking = true;
       try {
         const file = await Promise.race([
           mine.capture.takePhoto(mine.options),
@@ -163,6 +183,7 @@ export async function startCamera(el) {
         return null;
       } finally {
         clearTimeout(timer);
+        asking = false;
       }
     },
   };

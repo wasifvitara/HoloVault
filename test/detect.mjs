@@ -296,15 +296,21 @@ const line = (name, t) =>
     most = Math.max(most, alike(a, e), alike(a, g), alike(c, g));
     assert(inverted(a, c) && !inverted(a, b), "which way up");
     // Neither a photo of another card nor a sharper one may take its place.
-    const shot = (look, height, issues = []) => ({ look, card: { height, issues } });
+    const at = (pose) => place(W, H, pose).map(([x, y]) => [(x + 0.5) / W, (y + 0.5) / H]);
+    const corners = at({ tall: 0.7 }),
+      shot = (look, height, issues = [], more) => ({ look, corners, card: { height, issues }, ...more });
     for (const other of [e, g])
       for (const one of [a, c]) {
         assert(!improves(shot(one, 700), shot(other, 1400)), "a still of another card replaced it");
-        const corners = place(1, 1, { tall: 0.7 });
         assert(mismatch({ look: one, corners }, { ...shot(other, 700), corners }), "another card stored for it");
       }
     assert(improves(shot(a, 700), shot(b, 1400)) && improves(shot(a, 700), shot(c, 1400)));
     assert(!improves(shot(a, 700), shot(b, 600)) && !improves(shot(a, 700), shot(b, 1400, ["blur"])));
+    // Larger, but with part of the card outside the picture, or small in it.
+    const out = at({ tall: 0.7, y: 0.66 });
+    assert(!improves(shot(a, 700), shot(b, 1400, [], { corners: out })), "a clipped still replaced a whole photo");
+    assert(!improves(shot(a, 700), shot(b, 1400, [], { cut: true })));
+    assert(!improves(shot(a, 700), shot(b, 1400, [], { corners: at({ tall: 0.4 }) })));
   }
   console.log("    the same card again: at least " + least.toFixed(2) + ", with a reflection on it " +
     half.toFixed(2) + "; another card of its series, either way up: at most " + most.toFixed(2));
@@ -431,6 +437,15 @@ const line = (name, t) =>
     assert.equal(one(51300).shoot, false);
     assert.equal(one(51950).shoot, false, "two glimpses are not a card held still");
     assert.equal(one(52050).shoot, true);
+    // Frames without the card in between do not bridge the time it was not seen.
+    const none = (time) => w.step({ time, light: 200, scene: like(500), there: bare, found: null });
+    w.pause();
+    one(60000);
+    one(60125);
+    none(60250);
+    assert.equal(one(61200).shoot, false, "a missed frame bridged a second without the card");
+    assert.equal(one(61325).shoot, false);
+    assert.equal(one(61725).shoot, true);
     // The last card is remembered over any gap.
     w.taken({ look: A.look, corners: square() });
     w.pause();
@@ -588,6 +603,32 @@ const line = (name, t) =>
     await assert.rejects(none.develop({}));
     assert.equal(starts, 4);
     ok("a worker that keeps failing is replaced three times and then given up");
+  }
+  {
+    // Alive, but answering nothing but errors.
+    const { b, made, gone } = lab(() => undefined, {});
+    const answers = [];
+    const broken = bench(
+      () => {
+        const w = { terminate() {}, postMessage: (m) => setTimeout(() => w.onmessage({ data: answers.shift() ? { id: m.id, result: 1 } : { id: m.id, error: "no" } })) };
+        made.push(w);
+        return w;
+      },
+      { onGone: () => answers.push("gone") },
+    );
+    answers.push(0, 0, 0, 0, 1);
+    for (let k = 0; k < 4; k++) await assert.rejects(broken.look({}));
+    assert.equal(await broken.look({}), 1);
+    // The count starts again after one that worked.
+    for (let k = 0; k < 4; k++) await assert.rejects(broken.look({}));
+    assert.equal(broken.gone, false);
+    await assert.rejects(broken.develop({}));
+    assert.equal(broken.gone, true);
+    assert.deepEqual(answers, ["gone"]);
+    assert.equal(made.length, 1, "restarted for an error that it answered itself");
+    assert.equal(gone(), 0);
+    b.close();
+    ok("a worker that answers only errors is given up after five in a row");
   }
   {
     const { b, made } = lab((m) => m.name);

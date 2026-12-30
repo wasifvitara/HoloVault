@@ -19,10 +19,10 @@ import {
   X,
 } from "lucide-react";
 import { ISSUES, STORED } from "./quality";
-import { FRAME } from "./detect";
+import { FRAME, alike } from "./detect";
 import { RULES, SAY, improves, mismatch, watcher } from "./live";
 import { bench } from "./bench";
-import { onCamera, onResume, startCamera } from "./camera";
+import { appInUse, onCamera, onResume, startCamera, stopCamera } from "./camera";
 import { encode } from "./media";
 import {
   MAX_CAPTURES,
@@ -39,7 +39,7 @@ import {
   usePhotoOf,
 } from "./tray";
 import { Flag } from "./ScanParts";
-import { post, hasPort } from "./native";
+import { post, hasPort, inApp } from "./native";
 import "./live.css";
 
 const newWorker = () =>
@@ -147,7 +147,11 @@ function useThumbs(tray) {
 
 // One capture up close, over the preview.
 function Capture({ row, at, close, remove, retake, say, busy }) {
-  const [url, show] = useState("");
+  // The picture and which capture it is of: nothing else is ever shown under
+  // this capture's name and buttons. url is "" if it cannot be read.
+  const [shown, show] = useState({});
+  const key = row.id + row.stamp,
+    url = shown.key === key ? shown.url : null;
   const panel = useRef(null);
   useEffect(() => {
     let made = "",
@@ -155,16 +159,14 @@ function Capture({ row, at, close, remove, retake, say, busy }) {
     captureBlob(row.id, row.use)
       .then((blob) => blob && turned(blob, row.turn?.[row.use]))
       .then((blob) => {
-        if (!live || !blob) return;
-        made = URL.createObjectURL(blob);
-        show(made);
+        if (live) show({ key, url: blob ? (made = URL.createObjectURL(blob)) : "" });
       })
-      .catch(() => {});
+      .catch(() => live && show({ key, url: "" }));
     return () => {
       live = false;
       if (made) URL.revokeObjectURL(made);
     };
-  }, [row.id, row.stamp]);
+  }, [key]);
   useEffect(() => panel.current?.focus({ preventScroll: true }), [row.id]);
   const issue = row.issues[row.use][0];
   const change = (work) => work.catch(() => say("Could not keep this change. Check device space."));
@@ -177,7 +179,18 @@ function Capture({ row, at, close, remove, retake, say, busy }) {
         </button>
       </div>
       <div className="liveOnePhoto">
-        {url && <img src={url} alt={"Capture " + at + (row.use === "card" ? ", straightened" : ", whole photo")} />}
+        {url ? (
+          <img
+            key={key}
+            src={url}
+            alt={"Capture " + at + (row.use === "card" ? ", straightened" : ", whole photo")}
+            onError={() => show({ key, url: "" })}
+          />
+        ) : (
+          <p role="status">
+            {url === null ? "Opening the photo…" : "This photo cannot be read. Retake or remove it."}
+          </p>
+        )}
       </div>
       {issue && <p className="liveWarn">{"This photo " + ISSUES[issue][1] + "."}</p>}
       <div className="liveOneButtons">
@@ -252,7 +265,8 @@ export function LiveScan({ say, go, blank, back, closing }) {
     [frame, setFrame] = useState([3, 4]),
     [chosen, choose] = useState(null),
     [retaking, setRetaking] = useState(null),
-    // "new" or "again" while a photo is being made
+    // "new" or "again" while a photo is being made, "better" while a sharper one is
+    // fetched for a photo already stored
     [taking, setTaking] = useState(""),
     [ready, setReady] = useState(false),
     [manual, setManual] = useState(false),
@@ -264,8 +278,11 @@ export function LiveScan({ say, go, blank, back, closing }) {
     watch = useRef(null),
     work = useRef(null),
     session = useRef(null),
-    // The capture being made: { sure }, sure once the shutter was tapped.
+    // The capture being made: { sure, next }, sure once the shutter was tapped,
+    // next the view at a later tap.
     job = useRef(null),
+    // The stored capture a sharper photo is being fetched for: { off }.
+    polish = useRef(null),
     live = useRef(true);
   watch.current ||= watcher();
   // What the loop and a capture in progress need as it is now, not as it was
@@ -278,7 +295,7 @@ export function LiveScan({ say, go, blank, back, closing }) {
     phase.current = next;
     showCam(next);
   };
-  now.current = { auto, chosen, retaking, saving, closing, full, tray, stuck };
+  now.current = { auto, chosen, retaking, saving, closing, full, tray, stuck, ready };
 
   useEffect(() => {
     live.current = true;
@@ -286,7 +303,8 @@ export function LiveScan({ say, go, blank, back, closing }) {
     return () => {
       live.current = false;
       // A capture on its way is still finished and stored.
-      Promise.resolve(job.current?.over).finally(() => mine.close());
+      if (polish.current) polish.current.off = true;
+      Promise.allSettled([job.current?.over, polish.current?.over]).finally(() => mine.close());
     };
   }, []);
   // Captures of a scanner closed a moment ago come first. Then the card captured
@@ -337,10 +355,12 @@ export function LiveScan({ say, go, blank, back, closing }) {
     }
   };
   // Only a camera that was paused starts by itself. If that fails it is left to
-  // the owner.
+  // the owner. In the app the page can be visible under the lock cover, so the
+  // shell must have said that the app is in use as well, before or after. In a
+  // browser, being visible again is all there is.
   const resume = () => {
-    if (live.current && phase.current === "paused" && !document.hidden && !now.current.closing)
-      start(false);
+    if (!live.current || phase.current !== "paused" || now.current.closing) return;
+    if (!document.hidden && (!inApp() || appInUse())) start(false);
   };
   useLayoutEffect(() => {
     // A request cut short may have been Android's question, or a refusal, so it is
@@ -350,14 +370,11 @@ export function LiveScan({ say, go, blank, back, closing }) {
       const starting = phase.current === "starting";
       if (!starting && phase.current !== "on") return;
       if (why === "failed") return setCam("failed");
-      const known = !starting || allowed || (hasPort() && answer() === "ok");
+      const known = !starting || allowed || (inApp() && answer() === "ok");
       setCam(known ? "paused" : "stopped");
     });
-    // In the app the page can be visible under the lock cover, so the shell says
-    // when to go on. In a browser, being visible again is all there is.
-    const seen = () => !hasPort() && resume();
     const stopResume = onResume(resume);
-    document.addEventListener("visibilitychange", seen);
+    document.addEventListener("visibilitychange", resume);
     if (phase.current === "starting") {
       if (document.hidden) setCam("stopped");
       else start();
@@ -365,13 +382,13 @@ export function LiveScan({ say, go, blank, back, closing }) {
     return () => {
       off();
       stopResume();
-      document.removeEventListener("visibilitychange", seen);
-      window.stopVaultCamera();
+      document.removeEventListener("visibilitychange", resume);
+      stopCamera();
     };
   }, []);
   // The sheet takes a moment to slide away. The camera does not wait for it.
   useLayoutEffect(() => {
-    if (closing) window.stopVaultCamera();
+    if (closing) stopCamera();
   }, [closing]);
 
   // ---- Watching ----
@@ -392,7 +409,7 @@ export function LiveScan({ say, go, blank, back, closing }) {
         el = video.current,
         { chosen, saving, closing, stuck } = now.current;
       try {
-        if (el?.videoWidth && !job.current && !chosen && !saving && !closing && !stuck) {
+        if (el?.videoWidth && !job.current && !polish.current && !chosen && !saving && !closing && !stuck) {
           const k = FRAME / Math.max(el.videoWidth, el.videoHeight);
           const w = Math.max(1, Math.round(el.videoWidth * k)),
             h = Math.max(1, Math.round(el.videoHeight * k));
@@ -409,7 +426,7 @@ export function LiveScan({ say, go, blank, back, closing }) {
           if (stop) return;
           if (seen) el.dataset.ms = seen.ms.toFixed(1);
           const { auto, retaking, full, chosen, saving } = now.current;
-          if (seen && !job.current && !chosen && !saving) {
+          if (seen && !job.current && !polish.current && !chosen && !saving) {
             const alone = auto && !retaking && !full;
             const { say: next, shoot: take } = watch.current.step({ time: begin, ...seen }, alone);
             if (seen.found) {
@@ -440,30 +457,56 @@ export function LiveScan({ say, go, blank, back, closing }) {
   // ---- Capturing ----
   // judged: the card in the frame that was good enough, for a photo by itself.
   function shoot(sure, judged = null) {
+    const { retaking, full, saving, closing, chosen, stuck, tray, ready } = now.current;
+    if (phase.current !== "on" || saving || closing || chosen || stuck || !ready) return;
     if (job.current) {
-      // A tap while it is taking one by itself means: keep that one.
-      if (sure) job.current.sure = true;
+      // A tap while a photo is being made: that one is wanted, and so is what is in
+      // view now, unless it turns out to be the same thing.
+      if (!sure) return;
+      job.current.sure = true;
+      job.current.next?.then((img) => img.close(), () => {});
+      job.current.next = createImageBitmap(video.current);
+      job.current.next.catch(() => {});
       return;
     }
-    const { retaking, full, saving, closing, chosen, stuck } = now.current;
-    if (phase.current !== "on" || saving || closing || chosen || stuck || (full && !retaking)) return;
-    const mine = (job.current = { sure });
+    if (full && !retaking) return;
+    // A sharper photo of the last card is not worth missing this one for.
+    if (polish.current) polish.current.off = true;
+    polish.current = null;
+    const row = retaking && tray.find((r) => r.id === retaking);
+    run({ sure }, createImageBitmap(video.current), row && { id: row.id, stamp: row.stamp }, judged);
+  }
+  // before: the capture during which this was tapped.
+  function run(mine, view, target, judged, before) {
+    job.current = mine;
     // From here on a retake can no longer be cancelled.
-    setTaking(retaking ? "again" : "new");
-    if (sure) setLine("busy");
-    const over = (mine.over = capture(mine, retaking, judged)
-      .catch((e) => {
-        console.error("Capture failed", e?.name || e);
-        // Not over and over by itself.
-        if (live.current) setAuto(false);
-        say("Could not take this photo. Try the shutter again.");
-      })
-      .finally(() => {
-        unfinished.delete(over);
-        job.current = null;
-        if (live.current) setTaking("");
-      }));
-    unfinished.add(over);
+    setTaking(target ? "again" : "new");
+    if (mine.sure) setLine("busy");
+    let shot = null;
+    mine.over = track(
+      capture(mine, view, target, judged, before)
+        .then((made) => (shot = made))
+        .catch((e) => {
+          console.error("Capture failed", e?.name || e);
+          // Not over and over by itself.
+          if (live.current) setAuto(false);
+          say("Could not take this photo. Try the shutter again.");
+        })
+        .then(() => {
+          job.current = null;
+          // The view at the last tap was kept for this moment, also if the scanner
+          // has closed since. A photo that could not be stored comes first.
+          if (mine.next && !unkept) return run({ sure: true }, mine.next, null, null, shot || before);
+          mine.next?.then((img) => img.close(), () => {});
+          if (live.current) setTaking(polish.current ? "better" : "");
+        }),
+    );
+    return mine.over;
+  }
+  function track(work) {
+    unfinished.add(work);
+    work.finally(() => unfinished.delete(work));
+    return work;
   }
   // The photos made from a frame. A photo by hand is tried twice, and is then kept
   // as it is; one by itself is simply tried again later.
@@ -478,12 +521,15 @@ export function LiveScan({ say, go, blank, back, closing }) {
       }
   }
   const put = (shot, target) => (target ? retakeCapture(target, shot) : addCapture(shot));
-  async function capture(mine, target, judged) {
+  const sameView = (a, b) =>
+    !a.look === !b.look && alike(a.look || a.scene, b.look || b.scene) >= RULES.returns;
+  // Resolves with the photos made, or undefined if nothing was kept.
+  async function capture(mine, view, target, judged, before) {
     const begin = performance.now(),
       watching = watch.current,
       // This camera session and no later one.
       from = session.current;
-    const img = await createImageBitmap(video.current);
+    const img = await view;
     let shot;
     try {
       shot = await develop(mine, img, judged?.look);
@@ -493,8 +539,10 @@ export function LiveScan({ say, go, blank, back, closing }) {
     if (!mine.sure) {
       const here = live.current && !now.current.closing && from.running();
       const issue = !here || watching.isLast(shot?.look) ? "hold" : mismatch(judged, shot);
-      if (issue) return watching.refuse(issue, performance.now());
+      if (issue) return void watching.refuse(issue, performance.now());
     }
+    // The second tap of a double tap.
+    if (before && sameView(before, shot)) return void (live.current && setLine("taken"));
     // Stored before anything else is tried with it.
     let stored;
     try {
@@ -508,38 +556,53 @@ export function LiveScan({ say, go, blank, back, closing }) {
     watching.taken(shot);
     if (live.current) {
       buzz();
-      announce(stored.at, target);
+      announce(stored);
       if (video.current) video.current.dataset.took = Math.round(performance.now() - begin);
     }
-    // A still has more pixels, but is taken a moment later and may be framed
-    // differently: it is used only if it surely shows the same card, no worse.
-    if (!shot.card || shot.card.height >= 1400 || !from.sharper()) return;
+    if (shot.card && shot.card.height < 1400 && !mine.next && from.sharper()) improve(shot, stored, from);
+    return shot;
+  }
+  // A still has more pixels, but is taken a moment later and may be framed
+  // differently: it is used only if it surely shows the same card, no worse. The
+  // photo is stored already, so this may be given up at any point.
+  function improve(shot, stored, from) {
+    const mine = (polish.current = { off: false });
     if (live.current) setLine("better");
-    const file = await from.still();
-    const better =
-      file && (await work.current.develop({ img: file, like: shot.look }).catch(() => null));
-    if (improves(shot, better)) {
+    const sharpen = async () => {
+      const file = await from.still();
+      if (!file || mine.off) return;
+      const better = await work.current.develop({ img: file, like: shot.look });
+      if (mine.off || !improves(shot, better)) return;
       const { look, corners, scene } = shot;
       // The first photo stays if this one cannot be stored.
-      await improveCapture(stored, { ...better, look, corners, scene }).catch(() => {});
-    }
-    if (live.current) setLine("taken");
+      await improveCapture(stored, { ...better, look, corners, scene });
+    };
+    mine.over = track(
+      sharpen()
+        .catch(() => {})
+        .then(() => {
+          if (polish.current === mine) polish.current = null;
+          if (!live.current || mine.off) return;
+          setLine("taken");
+          setTaking("");
+        }),
+    );
   }
-  function announce(at, again) {
+  function announce({ at, replaced }) {
     setLine("taken");
     setRetaking(null);
-    setDone({ at, text: (again ? "Replaced " : "Captured ") + at, key: performance.now() });
+    setDone({ at, text: (replaced ? "Replaced " : "Captured ") + at, key: performance.now() });
   }
   // A photo the database would not take the first time.
   async function keep() {
     const { shot, target } = unkept;
     setSaving(true);
     try {
-      const { at } = await put(shot, target);
+      const stored = await put(shot, target);
       unkept = null;
       if (live.current) {
         setStuck(null);
-        announce(at, target);
+        announce(stored);
       }
     } catch (e) {
       say(e?.name === "TrayFullError" ? SAY.full : "Still not stored. Check device space.");
@@ -554,7 +617,7 @@ export function LiveScan({ say, go, blank, back, closing }) {
   }, [done]);
 
   async function save() {
-    if (job.current || saving) return;
+    if (job.current || polish.current || saving) return;
     now.current.saving = true;
     setSaving(true);
     try {
@@ -690,7 +753,7 @@ export function LiveScan({ say, go, blank, back, closing }) {
             row={tray[open]}
             at={open + 1}
             say={say}
-            busy={saving || !!taking}
+            busy={saving || !!taking || !ready}
             close={() => leave(".liveTray li:nth-child(" + (open + 1) + ") button")}
             remove={() => {
               leave(".liveShutter");
@@ -741,7 +804,7 @@ export function LiveScan({ say, go, blank, back, closing }) {
                       "Capture " + (i + 1) + (issues[0] ? ", " + ISSUES[issues[0]][0].toLowerCase() : "")
                     }
                     aria-pressed={r.id === chosen || r.id === retaking}
-                    disabled={saving || taking === "again"}
+                    disabled={saving || taking === "again" || !ready}
                     onClick={() => {
                       setRetaking(null);
                       choose(r.id === chosen ? null : r.id);
@@ -774,13 +837,19 @@ export function LiveScan({ say, go, blank, back, closing }) {
         <button
           className="liveShutter"
           aria-label={again >= 0 ? "Retake capture " + (again + 1) : "Take photo"}
-          disabled={cam !== "on" || saving || !!chosen || !!stuck || (full && !retaking)}
+          disabled={cam !== "on" || !ready || saving || !!chosen || !!stuck || (full && !retaking)}
           onClick={() => shoot(true)}
         >
-          <i className={taking ? "busy" : ""} />
+          <i className={taking && taking !== "better" ? "busy" : ""} />
         </button>
         {again >= 0 ? (
-          <button className="soft" disabled={!!taking} onClick={() => setRetaking(null)}>
+          <button className="soft" disabled={taking === "again"}
+            onClick={() => {
+              setRetaking(null);
+              // The card lined up for the retake is not taken the moment it is off.
+              watch.current.pause();
+            }}
+          >
             Cancel retake
           </button>
         ) : (

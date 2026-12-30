@@ -10,8 +10,8 @@ export const RULES = {
   // than this share of the card's own size.
   steady: 500,
   still: 0.025,
-  // ... in at least this many frames, none of them this long after the one
-  // before: two glimpses with a gap between them are not a card held still.
+  // ... in at least this many frames with the card in them, none of them this
+  // long after the one before: two glimpses with a gap between them are not a card held still.
   frames: 3,
   gap: 1000,
   // Share of the frame the card must fill.
@@ -87,6 +87,9 @@ export function mismatch(judged, shot, rules = RULES) {
 // could be, so in any doubt the first one stays.
 export const improves = (shot, better, rules = RULES) =>
   !!better?.card &&
+  !!better.corners &&
+  whole(better, rules) &&
+  areaOf(better.corners) >= rules.fill &&
   !!shot.card &&
   better.card.height > shot.card.height &&
   better.card.issues.length <= shot.card.issues.length &&
@@ -173,6 +176,8 @@ export function watcher(rules = RULES) {
         if (same) return { say: "taken", shoot: false };
         return { say: f.light < rules.dark ? "dark" : "none", shoot: false };
       }
+      // Frames without the card do not bridge the time it was not seen.
+      if (time - seenAt > rules.gap) anchor = null;
       seenAt = time;
       if (
         !anchor ||

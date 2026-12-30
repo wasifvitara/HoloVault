@@ -184,16 +184,28 @@ try {
     }, src);
   const near = (a, b, what) =>
     assert(a.every((v, k) => Math.abs(v - b[k]) < 45), what + ": " + a + " is not " + b);
-  const previews = () =>
-    p.locator(".pockets img").evaluateAll((all) =>
-      Promise.all(
-        all.map(async (el) => {
-          const b = new Uint8Array(await (await fetch(el.src)).arrayBuffer());
-          const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", b));
-          return sum.slice(0, 8).join();
-        }),
-      ),
-    );
+  // A preview is redrawn under a new address and the old one let go, so one
+  // listed a moment ago may be gone by the time it is read: look again.
+  const previews = async () => {
+    for (let n = 0; ; n++) {
+      const got = await p.locator(".pockets img").evaluateAll((all) =>
+        Promise.all(
+          all.map(async (el) => {
+            try {
+              const b = new Uint8Array(await (await fetch(el.src)).arrayBuffer());
+              const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", b));
+              return sum.slice(0, 8).join();
+            } catch {
+              return null;
+            }
+          }),
+        ),
+      );
+      if (!got.includes(null)) return got;
+      assert(n < 60, "a pocket preview could not be read");
+      await p.waitForTimeout(50);
+    }
+  };
   const picker = p.locator(".sheet input[type=file]").last();
   const scan = async (mode) => {
     await button("Scan").click();
