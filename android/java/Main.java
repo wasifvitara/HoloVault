@@ -310,6 +310,40 @@ public class Main extends Activity {
       new WebChromeClient() {
         // The stock dialog is a separate window: it would ignore the
         // screenshot setting and stay on top of the lock cover.
+        // The UI only ever asks yes-or-no questions. Any other script dialog
+        // would open as a stock window outside the lock cover and the
+        // screenshot setting, so it is refused.
+        public boolean onJsAlert(
+          WebView v,
+          String url,
+          String message,
+          JsResult result
+        ) {
+          result.cancel();
+          return true;
+        }
+
+        public boolean onJsPrompt(
+          WebView v,
+          String url,
+          String message,
+          String value,
+          JsPromptResult result
+        ) {
+          result.cancel();
+          return true;
+        }
+
+        public boolean onJsBeforeUnload(
+          WebView v,
+          String url,
+          String message,
+          JsResult result
+        ) {
+          result.confirm();
+          return true;
+        }
+
         public boolean onJsConfirm(
           WebView v,
           String url,
