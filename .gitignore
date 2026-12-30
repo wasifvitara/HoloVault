@@ -4,6 +4,8 @@ dist
 .vercel
 .DS_Store
 *.backup.json
+*.hvault
+!test/fixtures/*.hvault
 .local/
 *.jks
 *.keystore

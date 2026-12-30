@@ -1,0 +1,14 @@
+{
+  "digest": "ba2419c0de657e77e76940fa10563add46a2ffada9fa1482595be7a39f355c2f",
+  "counts": {
+    "cards": 40,
+    "watch": 12,
+    "alerts": 20,
+    "meta": 2,
+    "history": 400,
+    "items": 8,
+    "photos": 14
+  },
+  "passphrase": "golden fixture passphrase",
+  "note": "Synthetic data. Regenerate only when adding a new format."
+}

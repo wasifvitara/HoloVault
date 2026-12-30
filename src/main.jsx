@@ -44,20 +44,32 @@ import {
   refresh,
   value,
   median,
-  crops,
   readPhoto,
+  hasPhoto,
+  removeItem,
 } from "./data";
+import {
+  crops,
+  saveItem,
+  addItems,
+  photosOf,
+  thumbUrls,
+  tend,
+} from "./media";
+import { backupBusy, discardStaged } from "./backup";
+import { post } from "./native";
+import { Backup } from "./BackupPanel";
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { Sheet, Chart, CaptureGuide } from "./Motion";
 const cats = ["Pokémon", "Console", "Game", "Beyblade", "Bakugan", "Other"];
-const blank = (c, photos = []) => ({
+const blank = (c) => ({
   id: uid(),
   name: c?.name || "",
   category: "Pokémon",
   ref: c?.id || "",
   detail: c ? c.set + " #" + c.localId : "",
-  photos,
+  photoIds: [],
   auth: "Unchecked",
   condition: "Unknown",
   sales: [],
@@ -111,22 +123,17 @@ function Guide({ c, open, money, fx }) {
     </button>
   );
 }
-function Thumb({ c }) {
-  return art(c) ? (
-    <img className="thumb" src={art(c)} alt="" loading="lazy" />
+// src: an owner photo thumbnail. c: a catalogue card to fall back on.
+function Thumb({ c, src }) {
+  const url = src || art(c);
+  return url ? (
+    <img className="thumb" src={url} alt="" loading="lazy" decoding="async" />
   ) : (
     <span className="thumb">
       <Layers />
     </span>
   );
 }
-let nativePort;
-window.addEventListener("message", (e) => {
-  if (e.data === "vault" && e.ports.length && !nativePort) {
-    nativePort = e.ports[0];
-    window.dispatchEvent(new Event("connected"));
-  }
-});
 function App() {
   const [page, setPage] = state("Home"),
     [modal, setModal] = state(null),
@@ -191,10 +198,25 @@ function App() {
     fx = rates,
     history = [],
   ] = data || [];
+  // Thumbnails are small Blobs in their own table, so item rows stay light.
+  const thumbRows = useLiveQuery(() => db.thumbs.toArray());
+  const thumbs = React.useMemo(() => thumbUrls(thumbRows || []), [thumbRows]);
+  // An item's own photo: its thumbnail, or the inline 0.2 photo until moved.
+  const shot = (i) => thumbs.get(i.id)?.url || i.photos?.[0];
+  const cover = (i) => (
+    <Thumb src={shot(i)} c={hasPhoto(i) ? null : catalog.get(i.ref)} />
+  );
+  useEffect(() => {
+    // Leftovers from a restore that was interrupted, then photo upkeep.
+    discardStaged()
+      .catch(() => {})
+      .then(() => tend())
+      .catch(() => {});
+  }, []);
   const watches = JSON.stringify(watch);
   useEffect(() => {
     const send = () => {
-      if (data) nativePort?.postMessage("watch:" + watches);
+      if (data) post("watch:" + watches);
     };
     send();
     window.addEventListener("connected", send);
@@ -229,7 +251,8 @@ function App() {
     setPage(p);
     window.scrollTo(0, 0);
   };
-  const edit = (i) => show({ type: "item", i });
+  // pics: freshly captured photos for an item that is not saved yet.
+  const edit = (i, pics) => show({ type: "item", i, pics });
   const open = async (c) => {
     if (catalog.has(c.id)) return show({ type: "guide", c: catalog.get(c.id) });
     try {
@@ -243,7 +266,7 @@ function App() {
     }
   };
   async function sync(manual = false) {
-    if (busy || !data) return;
+    if (busy || !data || backupBusy()) return;
     spin(true);
     try {
       const n = await refresh([
@@ -493,7 +516,7 @@ function App() {
                       .slice(0, 6)
                       .map((i) => (
                         <button key={i.id} onClick={() => edit(i)}>
-                          <Thumb c={i.photos.length ? i : catalog.get(i.ref)} />
+                          {cover(i)}
                           <b>{i.name}</b>
                           <small>{money(value(i))}</small>
                         </button>
@@ -535,7 +558,7 @@ function App() {
               <div className="grid" key={filter}>
                 {visible.map((i) => (
                   <button key={i.id} onClick={() => edit(i)}>
-                    <Thumb c={i.photos.length ? i : catalog.get(i.ref)} />
+                    {cover(i)}
                     <b>{i.name}</b>
                     <small>
                       {i.sold
@@ -708,7 +731,16 @@ function App() {
             {modal.type === "scan" && <Scan {...{ say, edit, go, choose }} />}
             {modal.type === "item" && (
               <Item
-                {...{ initial: modal.i, items, say, show, money, catalog, fx }}
+                {...{
+                  initial: modal.i,
+                  captured: modal.pics,
+                  items,
+                  say,
+                  show,
+                  money,
+                  catalog,
+                  fx,
+                }}
               />
             )}
             {modal.type === "settings" && <Settings {...{ say, fx, go }} />}
@@ -830,19 +862,29 @@ function Photo({ on, label = "Choose photos", camera = false }) {
 }
 function Scan({ edit, go, choose, say }) {
   const [mode, set] = state("Single"),
-    [pics, put] = state([]),
+    [pics, setPics] = state([]),
     [skip, toggle] = state([]),
     [busy, spin] = state(false);
+  // Pocket previews are object URLs: release the old set whenever it changes.
+  const shown = React.useRef([]);
+  const put = (next) => {
+    shown.current.forEach((p) => URL.revokeObjectURL(p.url));
+    shown.current = next;
+    setPics(next);
+  };
+  useEffect(() => () => shown.current.forEach((p) => URL.revokeObjectURL(p.url)), []);
   async function load(files) {
     if (!files.length) return;
     spin(true);
     try {
       if (mode === "Single") {
         const a = [];
-        for (const f of files.slice(0, 6)) a.push(...(await crops(f)));
-        edit(blank(null, a));
+        for (const f of files.slice(0, 6))
+          for (const blob of await crops(f)) a.push({ id: uid(), blob });
+        edit(blank(), a);
       } else {
-        put(await crops(files[0], mode === "2 × 2" ? 2 : 3, 0.025));
+        const cut = await crops(files[0], mode === "2 × 2" ? 2 : 3, 0.025);
+        put(cut.map((blob) => ({ blob, url: URL.createObjectURL(blob) })));
         toggle([]);
       }
     } catch {
@@ -889,7 +931,7 @@ function Scan({ edit, go, choose, say }) {
               )
             }
           >
-            <img alt="" src={p} />
+            <img alt="" src={p.url} />
             <span>{skip.includes(i) ? <X /> : <Check />}</span>
           </button>
         ))}
@@ -901,12 +943,15 @@ function Scan({ edit, go, choose, say }) {
           onClick={async () => {
             spin(true);
             try {
-              await db.items.bulkAdd(
+              await addItems(
                 pics
                   .map((p, i) => ({
-                    ...blank(null, [p]),
-                    name: "Pocket " + (i + 1),
-                    auth: "Needs review",
+                    item: {
+                      ...blank(),
+                      name: "Pocket " + (i + 1),
+                      auth: "Needs review",
+                    },
+                    pics: [{ id: uid(), blob: p.blob }],
                   }))
                   .filter((_, i) => !skip.includes(i)),
               );
@@ -931,13 +976,34 @@ function Scan({ edit, go, choose, say }) {
     </>
   );
 }
-function Item({ initial, items, say, show, money, catalog, fx }) {
+function Item({ initial, captured, items, say, show, money, catalog, fx }) {
   const [i, set] = state(initial),
     [amount, amt] = state(""),
     [date, day] = state(today()),
     [text, read] = state(""),
     [busy, spin] = state(false);
   const patch = (o) => set((prev) => ({ ...prev, ...o }));
+  // The item's photos in order: { id, blob, url, row? }. null until a saved
+  // item's photos have loaded, and saving then leaves its photos untouched.
+  const urls = React.useRef([]);
+  const view = (p) => {
+    const url = p.blob ? URL.createObjectURL(p.blob) : "";
+    if (url) urls.current.push(url);
+    return { ...p, url };
+  };
+  const [pics, setPics] = state(() => (captured ? captured.map(view) : null));
+  useEffect(() => {
+    let live = true;
+    if (!captured)
+      photosOf(initial).then(
+        (list) => live && setPics(list.map(view)),
+        () => live && say("Photos could not be loaded"),
+      );
+    return () => {
+      live = false;
+      urls.current.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, []);
   const [matches, setMatches] = state([]);
   const saved = items.some((x) => x.id === i.id);
   const linked = catalog.get(i.ref);
@@ -1002,25 +1068,32 @@ function Item({ initial, items, say, show, money, catalog, fx }) {
     )
       return;
     try {
-      await db.items.put(i);
+      await saveItem(i, pics);
       show(null);
       say("Saved to vault");
     } catch {
       say("Save failed. Check device space.");
     }
   }
+  const shots = pics || [];
   return (
     <>
       <div className="strip">
-        {i.photos.map((p, j) => (
+        {shots.map((p) => (
           <button
-            key={j}
+            key={p.id}
             onClick={() => {
               if (confirm("Remove this photo?"))
-                patch({ photos: i.photos.filter((_, k) => j !== k) });
+                setPics(shots.filter((x) => x.id !== p.id));
             }}
           >
-            <img className="thumb" src={p} />
+            {p.url ? (
+              <img className="thumb" src={p.url} alt="" />
+            ) : (
+              <span className="thumb">
+                <Layers />
+              </span>
+            )}
             Remove
           </button>
         ))}
@@ -1028,24 +1101,26 @@ function Item({ initial, items, say, show, money, catalog, fx }) {
       <div className="links">
         <Photo
           on={async (files) => {
+            if (!pics) return say("Photos are still loading");
             try {
-              const a = [...i.photos];
+              const a = [...pics];
               for (const f of files.slice(0, 6 - a.length))
-                a.push(...(await crops(f)));
-              patch({ photos: a });
+                for (const blob of await crops(f))
+                  a.push(view({ id: uid(), blob }));
+              setPics(a);
             } catch {
               say("Photo unavailable");
             }
           }}
         />
-        {i.photos.length > 0 && (
+        {shots[0]?.blob && (
           <button
             className="soft"
             disabled={busy}
             onClick={async () => {
               spin(true);
               try {
-                const t = await readPhoto(i.photos[0]);
+                const t = await readPhoto(shots[0].blob);
                 read(t || "No text found");
                 const match = starter.find(
                   (c) => t.includes(c.name) && t.includes(c.localId),
@@ -1118,9 +1193,7 @@ function Item({ initial, items, say, show, money, catalog, fx }) {
           {linked && (
             <>
               <div className="compare">
-                {i.photos.length > 0 && (
-                  <img src={i.photos[0]} alt="Your photo" />
-                )}
+                {shots[0]?.url && <img src={shots[0].url} alt="Your photo" />}
                 <img src={art(linked)} alt="Catalogue reference" />
               </div>
               <button onClick={() => patch({ ref: "" })}>
@@ -1215,7 +1288,7 @@ function Item({ initial, items, say, show, money, catalog, fx }) {
             className="down"
             onClick={async () => {
               if (confirm("Delete this copy and photos?")) {
-                await db.items.delete(i.id);
+                await removeItem(i.id);
                 show(null);
               }
             }}
@@ -1250,112 +1323,7 @@ function MotionSettings() {
 function Settings({ say, fx, go }) {
   return (
     <>
-      <p>
-        HoloVault stores your collection on this phone. Uninstalling or clearing
-        storage deletes it. Back up regularly and protect the exported file.
-        Exports are unencrypted and include photos and values. Use a private
-        destination.
-      </p>
-      <button
-        className="soft wide"
-        onClick={async () => {
-          const data = { version: 1 };
-          for (const t of db.tables) data[t.name] = await t.toArray();
-          if (nativePort)
-            return nativePort.postMessage("backup:" + JSON.stringify(data));
-          const file = new File(
-            [JSON.stringify(data)],
-            "HoloVault.backup.json",
-            { type: "application/json" },
-          );
-          if (navigator.canShare?.({ files: [file] }))
-            await navigator.share({ files: [file] });
-          else {
-            const a = document.createElement("a");
-            a.download = file.name;
-            a.href = URL.createObjectURL(file);
-            a.click();
-          }
-        }}
-      >
-        Export backup
-      </button>
-      <label className="file soft wide">
-        Restore backup
-        <input
-          type="file"
-          accept=".json,application/json"
-          onChange={async (e) => {
-            try {
-              const b = JSON.parse(await e.target.files[0].text());
-              if (
-                !db.tables.every(
-                  (t) =>
-                    Array.isArray(b[t.name]) &&
-                    b[t.name].every((r) => typeof r.id === "string"),
-                ) ||
-                !b.cards.every(
-                  (c) =>
-                    typeof c.name === "string" &&
-                    typeof c.set === "string" &&
-                    (!c.image || typeof c.image === "string"),
-                ) ||
-                !b.watch.every(
-                  (w) =>
-                    typeof w.base === "number" && typeof w.target === "number",
-                ) ||
-                !b.alerts.every((a) => typeof a.text === "string") ||
-                !b.meta.every(
-                  (m) =>
-                    m.id === "checked" ||
-                    (m.id === "rates" && m.rates?.EUR > 0 && m.rates.USD > 0),
-                )
-              )
-                throw Error();
-              if (
-                b.version !== 1 ||
-                !Array.isArray(b.items) ||
-                !b.items.every(
-                  (i) =>
-                    typeof i.name === "string" &&
-                    typeof i.detail === "string" &&
-                    typeof i.notes === "string" &&
-                    [i.cost, i.manual].every(
-                      (x) => x == null || Number.isFinite(x),
-                    ) &&
-                    Array.isArray(i.sales) &&
-                    i.sales.every(
-                      (s) =>
-                        Number.isFinite(s.amount) && typeof s.date === "string",
-                    ) &&
-                    i.photos.every((p) =>
-                      p.startsWith("data:image/jpeg;base64,"),
-                    ),
-                )
-              )
-                throw Error();
-              if (
-                !confirm(
-                  "Replace all local data with " +
-                    b.items.length +
-                    " backed-up items?",
-                )
-              )
-                return;
-              await db.transaction("rw", db.tables, async () => {
-                for (const t of db.tables) {
-                  await t.clear();
-                  await t.bulkPut(b[t.name]);
-                }
-              });
-              go("Home");
-              say("Restored");
-            } catch {
-              say("Invalid backup");
-            }
-          }}
-        />
-      </label>
+      <Backup say={say} go={go} />
       <h2>Motion</h2>
       <MotionSettings />
       <h2>Android notifications</h2>
@@ -1364,15 +1332,10 @@ function Settings({ say, fx, go }) {
         timing. Only card IDs are sent to TCGdex.
       </p>
       <div className="links">
-        <button
-          className="soft"
-          onClick={() => nativePort?.postMessage("enable")}
-        >
+        <button className="soft" onClick={() => post("enable")}>
           Enable alerts
         </button>
-        <button onClick={() => nativePort?.postMessage("disable")}>
-          Turn off
-        </button>
+        <button onClick={() => post("disable")}>Turn off</button>
       </div>
       <p>
         Prices and card art from TCGdex. Currency via Frankfurter · {fx.date}.
