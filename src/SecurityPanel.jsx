@@ -65,7 +65,7 @@ export function Security({ say }) {
         </p>
       )}
       <p id="lock-after">Lock after</p>
-      <div className="tabs" role="group" aria-labelledby="lock-after">
+      <div className="tabs choices" role="group" aria-labelledby="lock-after">
         {LOCKS.map(([lock, label]) => (
           <button
             key={lock}

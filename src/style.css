@@ -1205,3 +1205,11 @@ aside svg {
 .sheet [role="alert"] {
   font-weight: 650;
 }
+/* A short fixed set of options: wrap onto a second line instead of scrolling out of view. */
+.tabs.choices {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+.tabs.choices button {
+  flex: 1 1 calc(50% - 4px);
+}

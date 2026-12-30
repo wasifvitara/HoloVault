@@ -320,20 +320,29 @@ is safe to repeat.
 
 ## 7. Local stack and hosted Supabase
 
-Everything above was observed on the local stack. The hosted project has not been tested, so treat
-these as things to check there:
+The functions and Storage rules behave the same on the local stack and on a hosted project: the
+migration applies as written (the migration role has BYPASSRLS and may create the policies and
+triggers on `storage.objects`), and `security.mjs` passes against both. What differs:
 
-- Hosted Storage may answer with the real HTTP status instead of 400, or with only `code` and
-  `message` in the body. Handle both shapes.
+- **Hosted downloads go through an edge cache.** It is keyed by URL and access token and replays
+  the last answer for that pair, a success or a refusal, for a while after the object or the
+  caller's access has changed. It never serves one token's object to another token. Three rules
+  follow for a client:
+  1. Add a unique query string to every object download (Storage ignores unknown parameters), so
+     the answer comes from the server and not the cache. Without it a phone that asked for a photo
+     before it was uploaded can keep receiving the cached refusal afterwards.
+  2. Never treat a successful download as proof that an object still exists. Decide existence and
+     upload state only from `photo_status`, `push_photo` and `mark_photo_uploaded`.
+  3. Accept downloaded bytes only after they authenticate under the vault keys.
+- Hosted Storage answers refusals as HTTP 400 with the real status in the body, as the local stack
+  does. Handle a plain HTTP status as well, in case that changes.
 - Hosted access tokens may be signed with a different algorithm. The client should not parse or
   verify them.
 - Hosted has request rate limits (429). On the Free plan it also pauses inactive projects and can
   answer 402 when the organisation is over quota. Treat all of these as "cloud unavailable" and keep
   working from the phone.
-- The schema relies on the migration role having BYPASSRLS and being allowed to create policies and
-  triggers on `storage.objects`. The migration fails as a whole if it may not create them. Run
-  `security.mjs` against the project before using it.
 - `security.mjs` needs `SUPABASE_DB_URL` for the budget and lock cases, and skips them without it.
+  It cannot mint an expired token for a hosted project, so that one case runs locally only.
 
 Hosted auth settings come from `cloud/supabase/config.jsonc`, pushed with `--workdir supabase/cloud`.
 Never push `config.jsonc` from this folder.
