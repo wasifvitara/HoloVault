@@ -1,10 +1,14 @@
 // Photo measurements against generated photos. Pure Node: no browser.
 import assert from "node:assert/strict";
-import { measure, SIDE, METHOD, ISSUES, LIMITS } from "../src/quality.js";
-import { card, drawCard, picture, blurred, glared, dimmed, noisy, smaller } from "./cards.js";
+import { measure, SIDE, WINDOW, METHOD, ISSUES, LIMITS } from "../src/quality.js";
+import {
+  card, drawCard, picture, print, blank, blurred, glared, dimmed, noisy, smaller, middle,
+} from "./cards.js";
 
-// As the app does it: drawn smaller first, then measured.
-const check = (p) => measure(smaller(p, SIDE), Math.max(p.width, p.height));
+// As the app does it: a small copy of the whole photo, and the middle of it as
+// it is stored. Every picture here is within the stored size already.
+const check = (p) =>
+  measure(smaller(p, SIDE), Math.max(p.width, p.height), middle(p, WINDOW));
 let passed = 0;
 const is = (name, p, wanted) => {
   const got = check(p);
@@ -30,15 +34,39 @@ is("one pocket of a 3 × 3 page", card(500, 700), []);
 is("an empty grey pocket", noisy(picture(1000, 1400, [90, 90, 96]), 20), []);
 is("a sheet of white paper", picture(1000, 1400, [255, 255, 255]), []);
 
-// Blur, at every strength past mild, and measured as rising with it.
-let before = clean.edge;
-for (const sigma of [2, 5, 8, 12, 20]) {
-  const got = is("blur " + sigma, blurred(sharp, sigma), sigma > 2 ? ["blur"] : []);
-  assert(got.edge > before, "blur " + sigma + " measured as " + got.edge);
-  before = got.edge;
+is("small print", print(), []);
+is("small print with sensor noise", noisy(print(), 20), []);
+
+// Blur in pixels of the stored photo: 2 is quiet and 3 is not, whatever the
+// size of the card or its print, and it is measured as rising.
+for (const [name, p] of [["card", sharp], ["pocket", card(857, 1200)], ["small print", print()]]) {
+  let before = check(p).edge;
+  for (const sigma of [1, 2, 3, 4, 6]) {
+    const got = is(name + ", blur " + sigma, blurred(p, sigma), sigma > 2 ? ["blur"] : []);
+    assert.equal(got.from, "middle");
+    assert(got.edge > before, name + ", blur " + sigma + " measured as " + got.edge);
+    before = got.edge;
+  }
 }
-is("blur with sensor noise", noisy(blurred(sharp, 8), 20), ["blur"]);
-is("a hand that moved sideways", blurred(sharp, 10, true), ["blur"]);
+for (const sigma of [8, 12, 20]) is("blur " + sigma, blurred(sharp, sigma), ["blur"]);
+is("blur 2 with sensor noise", noisy(blurred(sharp, 2), 20), []);
+for (const sigma of [3, 8])
+  is("blur " + sigma + " with sensor noise", noisy(blurred(sharp, sigma), 20), ["blur"]);
+is("a hand that moved a little", blurred(sharp, 2, true), []);
+for (const sigma of [3, 10])
+  is("a hand that moved sideways " + sigma, blurred(sharp, sigma, true), ["blur"]);
+
+// Nothing to go by in the middle: the whole photo decides, by its own limit.
+for (const [sigma, issues] of [[0, []], [2, []], [5, ["blur"]]]) {
+  const p = blank(sharp, 800);
+  const got = is("bare middle, blur " + sigma, sigma ? blurred(p, sigma) : p, issues);
+  assert.equal(got.from, "whole");
+}
+// The same without the detail pixels, and at the same scale.
+const alone = (p) => measure(smaller(p, SIDE), Math.max(p.width, p.height));
+assert.deepEqual([alone(sharp).from, alone(sharp).issues], ["whole", []]);
+assert.deepEqual(alone(blurred(sharp, 5)).issues, ["blur"]);
+
 // White print out of focus is not a reflection.
 is("blurred white print", blurred(card(1000, 1400, undefined, 7, 255), 6), ["blur"]);
 
@@ -53,5 +81,6 @@ is("tiny and dark", dimmed(card(245, 337), 0.2), ["small", "dark"]);
 
 // Awkward sizes are measured, not refused.
 for (const [w, h] of [[1, 1], [3, 900], [900, 3]]) check(picture(w, h));
-assert.deepEqual(Object.keys(ISSUES).sort(), Object.keys(LIMITS).sort());
+// Every issue has a limit; blur has a second one for the whole photo.
+assert.deepEqual([...Object.keys(ISSUES), "soft"].sort(), Object.keys(LIMITS).sort());
 console.log("quality tests passed: " + passed);

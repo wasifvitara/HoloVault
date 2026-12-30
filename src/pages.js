@@ -18,7 +18,7 @@ export const RANGE = { margin: [-10, 20], x: [-30, 30], y: [-30, 30] };
 export const STEP = { margin: 2.5, x: 3, y: 3 };
 // Longest side of a pocket cut from a page. The page photo is kept large enough
 // for that and no larger.
-const POCKET = 1200;
+export const POCKET = 1200;
 const PART = "part/";
 const part = (page, key) => PART + page + "/" + key;
 const parts = (page) => db.pages.where("id").startsWith(part(page, ""));

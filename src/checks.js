@@ -5,7 +5,7 @@
 //        is not saved yet, since saving does not change a photo's id.
 import { useEffect, useRef, useState } from "react";
 import { db } from "./data";
-import { METHOD, measureBlob } from "./quality";
+import { METHOD, idle, measureBlob } from "./quality";
 
 export const checkId = (photo) => "q:" + photo;
 
@@ -23,6 +23,7 @@ async function issuesOf(p) {
   const have = await db.checks.get(checkId(p.id)).catch(() => null);
   if (have?.kept) return [];
   if (have?.v === METHOD) return have.issues;
+  await idle();
   const found = await measureBlob(p.blob);
   if (!found) return [];
   if (p.row) await merge(p.id, found).catch(() => {});

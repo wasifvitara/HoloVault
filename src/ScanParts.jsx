@@ -20,9 +20,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { ISSUES, measureImage, measureBlob } from "./quality";
+import { ISSUES, idle, measureImage, measureBlob } from "./quality";
 import {
   CUT,
+  POCKET,
   RANGE,
   cutPocket,
   discardPage,
@@ -224,14 +225,15 @@ function usePockets(page) {
       old.forEach((v) => URL.revokeObjectURL(v.url));
       // Measuring waits until the owner stops adjusting, and lets taps through.
       for (const [i, view] of next.entries()) {
-        await new Promise((ok) => setTimeout(ok, i ? 0 : 200));
+        if (!i) await new Promise((ok) => setTimeout(ok, 200));
+        await idle();
         if (stale()) return;
         if (view.issues) continue;
         try {
           view.issues =
             (view.blob
               ? await measureBlob(view.blob)
-              : measureImage(img, pocketArea(img.width, img.height, page, i))
+              : measureImage(img, pocketArea(img.width, img.height, page, i), POCKET)
             )?.issues || [];
         } catch {
           view.issues = [];

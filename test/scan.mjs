@@ -23,6 +23,10 @@ try {
     [240, 130, 30], [120, 70, 30], [130, 130, 220],
   ];
   const NEW = [255, 160, 190];
+  // Blur in pixels of the stored photo, which these pictures are small enough to
+  // keep: enough to be marked, and too little to be.
+  const SOFT = 4,
+    MILD = 2;
   const file = async (name, p) => {
     const path = join(temp, name + ".bmp");
     await writeFile(path, bmp(p));
@@ -36,7 +40,7 @@ try {
     for (let i = 0; i < n * n; i++) {
       const k = twins && i === 1 ? 0 : i;
       let one = drawCard(picture(w, h, [30, 32, 38]), 40, 45, w - 80, h - 90, COLOURS[k], k + 1);
-      if (soft.includes(i)) one = blurred(one, 9);
+      if (soft.includes(i)) one = blurred(one, SOFT);
       for (let y = 0; y < h; y++)
         page.data.set(
           one.data.subarray(4 * y * w, 4 * (y + 1) * w),
@@ -48,8 +52,8 @@ try {
   const NINE = await file("nine", binder(3, { soft: [4], twins: true }));
   const FOUR = await file("four", binder(2));
   const SHARP = await file("sharp", card(900, 1260, NEW));
-  const BLURRED = await file("blurred", blurred(card(900, 1260, COLOURS[0]), 12));
-  const OTHER = await file("other", card(900, 1260, COLOURS[1]));
+  const BLURRED = await file("blurred", blurred(card(900, 1260, COLOURS[0]), SOFT));
+  const OTHER = await file("other", blurred(card(900, 1260, COLOURS[1]), MILD));
   const BROKEN = join(temp, "broken.jpg");
   await writeFile(BROKEN, "not a picture");
 

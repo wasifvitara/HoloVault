@@ -3,10 +3,15 @@
 
 // Raise this whenever a measurement or a limit below changes: results saved
 // under an older version are then worked out again.
-export const METHOD = 1;
+export const METHOD = 2;
 
-// Longest side, in pixels, that a photo is drawn at before it is measured.
+// Longest side, in pixels, that a photo is drawn at to measure everything but
+// its sharpness. Shrinking hides blur, so that is measured on a window of up to
+// WINDOW pixels each way in the middle of the photo at the size it is stored.
 export const SIDE = 720;
+export const WINDOW = 720;
+// Longest side that crops() in media.js stores a photo at.
+export const STORED = 1500;
 
 // Where the lines are drawn, all in one place. Set with the generated photos in test/quality.mjs
 // and PROVISIONAL until tried on real ones. They lean towards saying nothing: a
@@ -16,20 +21,35 @@ export const LIMITS = {
   small: 480,
   // dark    brightness (0 to 255) that only the lightest 5% of the photo exceeds
   dark: 72,
-  // blur    pixels that the sharpest edges take to go from dark to light
-  blur: 4.5,
+  // blur    pixels of the stored photo that the sharpest edges in the middle
+  //         take to go from dark to light
+  blur: 5.5,
+  // soft    the same for the whole photo, used only if the middle has too few
+  //         clear edges to tell. Looser, as the small copy tells less
+  soft: 7.5,
   // glare   share of the photo that is blown out
   glare: 0.05,
 };
 // How the measurements are taken.
 // EDGE   short runs of pixels along rows and columns; only those with a clear
-//        change from dark to light count, and there must be enough of them
+//        change from dark to light count, and they must be at least `enough`
+//        of all runs. Two things keep sensor noise from passing for sharpness:
+//        a run is the average of `lines` neighbours, and at the stored size
+//        steepness is taken over `span` pixels, so nothing measures under that
 // GLARE  patches where every channel is blown out (`clipped`), solid across at
 //        least `solid` of the photo's longest side each way, so white boxes
 //        with print in them do not count; still bright (`still`) for `fade`
 //        pixels past most (`soft`) of their rim; and not lying along much of
 //        the edge of the photo (`frame`)
-const EDGE = { run: 24, step: 4, contrast: 48, enough: 40, sharpest: 0.1 };
+const EDGE = {
+  run: 24,
+  step: 8,
+  lines: 5,
+  span: 3,
+  contrast: 48,
+  enough: 0.01,
+  sharpest: 0.1,
+};
 const GLARE = { clipped: 250, solid: 0.05, fade: 5, still: 195, soft: 0.55, frame: 0.2 };
 
 // The fixed vocabulary, most serious first: badge word, then a plain sentence.
@@ -42,28 +62,33 @@ export const ISSUES = {
 
 const at = (sorted, q) => sorted[Math.floor(q * (sorted.length - 1))];
 
-// How many pixels the sharpest edges take, along rows (dx 1) or columns. null
+// How many pixels the sharpest edges take, along rows or down columns. null
 // if there are too few clear edges to tell, as with an empty pocket.
-function edgeWidth(luma, w, h, across) {
+function edgeWidth(luma, w, h, across, span) {
+  const calm = (o, line) => {
+    let sum = 0;
+    for (let k = 0; k < EDGE.lines; k++) sum += luma[o + k * line];
+    return sum / EDGE.lines;
+  };
   const [long, wide, next, line] = across ? [w, h, 1, w] : [h, w, w, 1];
-  const widths = [];
-  for (let b = 0; b < wide; b += EDGE.step)
+  let runs = 0;
+  const widths = [],
+    run = new Float32Array(EDGE.run);
+  for (let b = 0; b + EDGE.lines <= wide; b += EDGE.step)
     for (let a = 0; a + EDGE.run <= long; a += EDGE.run / 2) {
-      let o = b * line + a * next,
-        last = luma[o],
-        min = last,
-        max = last,
+      runs++;
+      let min = 255,
+        max = 0,
         jump = 0;
-      for (let k = 1; k < EDGE.run; k++) {
-        const v = luma[(o += next)];
-        jump = Math.max(jump, Math.abs(v - last));
+      for (let k = 0; k < EDGE.run; k++) {
+        const v = (run[k] = calm(b * line + (a + k) * next, line));
         if (v < min) min = v;
         if (v > max) max = v;
-        last = v;
+        if (k >= span) jump = Math.max(jump, Math.abs(v - run[k - span]) / span);
       }
       if (max - min >= EDGE.contrast) widths.push((max - min) / jump);
     }
-  if (widths.length < EDGE.enough) return null;
+  if (!widths.length || widths.length < Math.max(20, EDGE.enough * runs)) return null;
   return at(widths.sort((x, y) => x - y), EDGE.sharpest);
 }
 
@@ -159,25 +184,41 @@ const SIDES = [
   [0, -1],
 ];
 
-// data     RGBA bytes of the photo as measured, width by height
-// full     the longest side of the photo itself, if it was drawn smaller
-export function measure({ data, width, height }, full = Math.max(width, height)) {
-  const luma = new Float32Array(width * height),
-    counts = new Uint32Array(256);
-  for (let i = 0; i < luma.length; i++) {
-    const o = 4 * i;
+function lumaOf({ data, width, height }) {
+  const luma = new Float32Array(width * height);
+  for (let i = 0, o = 0; i < luma.length; i++, o += 4)
     luma[i] = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-    counts[Math.round(luma[i])]++;
-  }
+  return luma;
+}
+// The worse direction, so a hand that moved sideways is noticed too.
+function edgeOf(luma, w, h, span) {
+  const across = edgeWidth(luma, w, h, true, span),
+    down = edgeWidth(luma, w, h, false, span);
+  return across || down ? Math.max(across || 0, down || 0) : null;
+}
+
+// The first argument is the photo drawn at SIDE at most, as RGBA pixels.
+// full     the longest side of the photo as stored, if it was drawn smaller
+// detail   the middle of the photo at its stored size, as RGBA pixels. Without
+//          it sharpness comes from the whole photo alone
+export function measure(whole, full = Math.max(whole.width, whole.height), detail = null) {
+  const { data, width, height } = whole;
+  const luma = lumaOf(whole),
+    counts = new Uint32Array(256);
+  for (const v of luma) counts[Math.round(v)]++;
   let light = 255;
   for (let over = counts[255]; light > 0 && over < luma.length * 0.05; )
     over += counts[--light];
-  const across = edgeWidth(luma, width, height, true),
-    down = edgeWidth(luma, width, height, false);
-  // The worse direction, so a hand that moved sideways is noticed too.
-  const edge = across || down ? Math.max(across || 0, down || 0) : null;
+  // Both in pixels of the stored photo.
+  let edge = detail && edgeOf(lumaOf(detail), detail.width, detail.height, EDGE.span),
+    limit = LIMITS.blur;
+  if (edge === null) {
+    edge = edgeOf(luma, width, height, 1);
+    if (edge !== null) edge *= full / Math.max(width, height);
+    limit = LIMITS.soft;
+  }
   const glare = glareShare(data, luma, width, height);
-  const blur = edge !== null && edge > LIMITS.blur;
+  const blur = edge !== null && edge > limit;
   const found = {
     small: full < LIMITS.small,
     dark: light < LIMITS.dark,
@@ -190,26 +231,53 @@ export function measure({ data, width, height }, full = Math.max(width, height))
     size: full,
     light,
     edge: edge && +edge.toFixed(2),
+    from: edge === null ? null : limit === LIMITS.blur ? "middle" : "whole",
     glare: +glare.toFixed(4),
     issues: Object.keys(ISSUES).filter((k) => found[k]),
   };
 }
 
-// Measures a decoded picture, or only the part of it inside `area`.
-export function measureImage(img, area) {
-  const { x, y, w, h } = area || { x: 0, y: 0, w: img.width, h: img.height };
-  const k = Math.min(1, SIDE / Math.max(w, h));
+function pixels(img, x, y, w, h, width, height) {
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(w * k));
-  canvas.height = Math.max(1, Math.round(h * k));
+  canvas.width = Math.max(1, Math.round(width));
+  canvas.height = Math.max(1, Math.round(height));
   const g = canvas.getContext("2d", { willReadFrequently: true });
   g.imageSmoothingQuality = "high";
   g.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
-  return measure(
-    g.getImageData(0, 0, canvas.width, canvas.height),
-    Math.round(Math.max(w, h)),
-  );
+  return g.getImageData(0, 0, canvas.width, canvas.height);
 }
+
+// Measures a decoded picture, or only the part of it inside `area`, as it is or
+// will be stored: its longest side at most `stored`, never enlarged.
+export function measureImage(img, area, stored = STORED) {
+  const { x, y, w, h } = area || { x: 0, y: 0, w: img.width, h: img.height };
+  const long = Math.max(w, h),
+    k = Math.min(1, stored / long),
+    small = Math.min(1, SIDE / long);
+  const whole = pixels(img, x, y, w, h, w * small, h * small);
+  // The window, in pixels of the stored photo, then where that is on `img`.
+  const across = Math.min(WINDOW, Math.round(w * k)),
+    down = Math.min(WINDOW, Math.round(h * k));
+  const detail = pixels(
+    img,
+    x + (w - across / k) / 2,
+    y + (h - down / k) / 2,
+    across / k,
+    down / k,
+    across,
+    down,
+  );
+  return measure(whole, Math.round(long * k), detail);
+}
+
+// Resolves when the page has nothing better to do. One photo or pocket is
+// measured per turn, so a tap never waits for more than one.
+export const idle = () =>
+  new Promise((ok) =>
+    window.requestIdleCallback
+      ? requestIdleCallback(() => ok(), { timeout: 1000 })
+      : setTimeout(ok, 30),
+  );
 
 // null for a photo that cannot be measured: it simply gets no badge.
 export async function measureBlob(blob) {

@@ -49,17 +49,33 @@ export function drawCard(p, x, y, w, h, border = [225, 190, 60], seed = 7, paper
 export const card = (width = 1000, height = 1400, border, seed, paper) =>
   drawCard(picture(width, height), width * 0.05, height * 0.04, width * 0.9, height * 0.92, border, seed, paper);
 
-// Three box blurs are close to a Gaussian of the given strength in pixels.
+// Blur of the given strength (standard deviation) in pixels: a Gaussian, or for
+// strong blurs three box blurs, which are close to one and much quicker.
 // across: only sideways, as when the hand moves.
 export function blurred(p, sigma, across = false) {
   const out = { ...p, data: p.data.slice() };
-  const r = Math.max(1, Math.round((Math.sqrt(4 * sigma * sigma + 1) - 1) / 2));
+  const exact = sigma <= 6;
+  const r = exact
+    ? Math.ceil(3 * sigma)
+    : Math.round((Math.sqrt(4 * sigma * sigma + 1) - 1) / 2);
+  const kernel = Array.from({ length: 2 * r + 1 }, (_, k) =>
+    Math.exp(-((k - r) ** 2) / (2 * sigma * sigma)),
+  );
+  const weight = kernel.reduce((a, b) => a + b);
   const pass = (n, lines, step, line) => {
     const src = out.data.slice();
     for (let l = 0; l < lines; l++)
       for (let ch = 0; ch < 3; ch++) {
         const o = 4 * l * line + ch,
           px = (k) => src[o + 4 * step * Math.min(n - 1, Math.max(0, k))];
+        if (exact) {
+          for (let k = 0; k < n; k++) {
+            let sum = 0;
+            for (let j = 0; j <= 2 * r; j++) sum += kernel[j] * px(k + j - r);
+            out.data[o + 4 * step * k] = sum / weight;
+          }
+          continue;
+        }
         let sum = 0;
         for (let k = -r; k <= r; k++) sum += px(k);
         for (let k = 0; k < n; k++) {
@@ -68,7 +84,7 @@ export function blurred(p, sigma, across = false) {
         }
       }
   };
-  for (let k = 0; k < 3; k++) {
+  for (let k = 0; k < (exact ? 1 : 3); k++) {
     pass(p.width, p.height, 1, p.width);
     if (!across) pass(p.height, p.width, p.width, 1);
   }
@@ -94,6 +110,32 @@ export const dimmed = (p, by) => each(p, (v) => v * by);
 export function noisy(p, amount, seed = 3) {
   const r = rng(seed);
   return each(p, (v) => v + amount * (r() + r() + r() - 1.5));
+}
+// The same photo with nothing but grey in the middle.
+export function blank(p, side) {
+  const out = { ...p, data: p.data.slice() };
+  box(out, (p.width - side) / 2, (p.height - side) / 2, side, side, [120, 124, 128]);
+  return out;
+}
+// The middle of a photo, untouched, at most `side` each way.
+export function middle(p, side) {
+  const out = picture(Math.min(side, p.width), Math.min(side, p.height));
+  const x = (p.width - out.width) >> 1,
+    y = (p.height - out.height) >> 1;
+  for (let j = 0; j < out.height; j++) {
+    const o = 4 * ((y + j) * p.width + x);
+    out.data.set(p.data.subarray(o, o + 4 * out.width), 4 * j * out.width);
+  }
+  return out;
+}
+// A sheet of small print: strokes 2 to 4 pixels wide.
+export function print(width = 1000, height = 1400) {
+  const r = rng(11),
+    p = picture(width, height, [232, 230, 224]);
+  for (let y = 60; y < height - 60; y += 22)
+    for (let x = 60; x < width - 60; x += 6 + 4 * r())
+      if (r() < 0.8) box(p, x, y, 2 + 2 * r(), 6 + 6 * r(), [30, 30, 34]);
+  return p;
 }
 // Averages whole blocks of pixels, as drawing a photo smaller does.
 export function smaller(p, longest) {
