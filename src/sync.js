@@ -66,6 +66,8 @@ export const tuning = {
 // write over. They then leave the item alone.
 const FORMAT = 1;
 const PAGE = 100;
+// Pages of unfinished uploads looked at in one run: more than there can be rows.
+const PENDING_PAGES = 50;
 const AUDIT = 86400000;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -104,13 +106,19 @@ const commit = (on, fn) =>
   });
 async function log(text, code, key) {
   await db.synclog.add({ time: Date.now(), text, code, key, seen: false });
-  const extra = (await db.synclog.count()) - 500;
-  if (extra > 0)
-    await db.synclog.bulkDelete(await db.synclog.orderBy("n").limit(extra).primaryKeys());
+  // Full: the oldest go, and those the owner has read before any other.
+  for (const read of [true, false]) {
+    const extra = (await db.synclog.count()) - 500;
+    if (extra <= 0) return;
+    const old = db.synclog.orderBy("n").filter((r) => !!r.seen === read);
+    await db.synclog.bulkDelete(await old.limit(extra).primaryKeys());
+  }
 }
 const quote = (s) => "“" + String(s || "Unnamed").slice(0, 80) + "”";
 const many = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 const bytesOf = async (blob) => new Uint8Array(await blob.arrayBuffer());
+// Photo ids come from outside, and one may be the name of an inherited property.
+const has = (p, k) => !!p && Object.hasOwn(p, k);
 const wholeRev = (n) => Number.isSafeInteger(n) && n > 0;
 const oddAnswer = () => new CloudError("server");
 const rowsOf = (kind) =>
@@ -181,7 +189,7 @@ async function unmoved(s) {
 // downloaded again. True if the item must be looked at afresh.
 async function mend(ctx, s) {
   const have = new Set(s.rows.map((r) => r.id));
-  const lacking = (s.it?.photoIds || []).filter((k) => !have.has(k) && s.sr?.p?.[k]);
+  const lacking = (s.it?.photoIds || []).filter((k) => !have.has(k) && has(s.sr?.p, k));
   if (!lacking.length) return false;
   let n = 0;
   await commit(ctx.on, async () => {
@@ -230,17 +238,18 @@ async function localHash(s) {
 // next time this phone wrote the item back.
 async function readPayload(b, id) {
   try {
-    if (!(b.v <= FORMAT) || !wholeRev(b.v) || !wholeRev(b.r) || typeof b.t !== "number")
+    if (!(b.v <= FORMAT) || !wholeRev(b.v) || !wholeRev(b.r) || !Number.isFinite(b.t))
       return null;
     if (Object.keys(b).sort().join() !== "d,p,r,t,v") return null;
+    if (b.p === null || typeof b.p !== "object" || Array.isArray(b.p)) return null;
     if (b.d === null) return Object.keys(b.p).length ? null : { r: b.r, ...GONE };
-    // checkRow also refuses a photo listed twice.
     const d = checkRow("items", b.d);
+    if (new Set(d.photoIds).size !== d.photoIds.length) return null;
     if (d.id !== id || Object.keys(b.p).length !== d.photoIds.length) return null;
     if ((await contentHash(d)) !== (await contentHash(b.d))) return null;
-    const p = {};
+    const p = Object.create(null);
     for (const k of d.photoIds) {
-      if (!ID.test(k) || !Object.hasOwn(b.p, k) || !HASH.test(b.p[k])) return null;
+      if (!ID.test(k) || !has(b.p, k) || !HASH.test(b.p[k])) return null;
       p[k] = b.p[k];
     }
     return { r: b.r, d, p };
@@ -349,10 +358,22 @@ async function decide(ctx, row, s) {
   if (!ID.test(id))
     return () => log("A cloud entry with an invalid name was ignored.", "damaged", id);
 
+  // Written by a newer app. Its revision is noted only as one to look at again,
+  // never as one to write over.
+  const leave = async () => {
+    await log(
+      "The cloud copy of " + (it ? title : "an item") + " needs a newer version of HoloVault. It was left alone.",
+      "newer",
+      id,
+    );
+    await db.syncrow.put({ ...sr, kind: "item", key: id, skip: row.rev, soft: undefined });
+    if (entry) await db.outbox.update(key, { aside: "newer" });
+  };
   let body;
   try {
     body = await openRow(ctx.keys, "item", id, row.data);
   } catch (e) {
+    if (e?.code === "newer") return leave;
     if (e?.code !== "tampered") throw e;
     return heal(
       it
@@ -373,16 +394,7 @@ async function decide(ctx, row, s) {
   }
 
   const c = await readPayload(body, id);
-  if (!c)
-    return async () => {
-      await log(
-        "The cloud copy of " + (it ? title : "an item") + " needs a newer version of HoloVault. It was left alone.",
-        "newer",
-        id,
-      );
-      await db.syncrow.put({ ...sr, kind: "item", key: id, skip: row.rev, soft: undefined });
-      if (entry) await db.outbox.update(key, { aside: "newer" });
-    };
+  if (!c) return leave;
   c.hash = await hashOf(c);
   const live = !!c.d;
   const mine = await localHash(s);
@@ -475,11 +487,14 @@ async function decide(ctx, row, s) {
   let unsent = false;
   if (it && live)
     for (const p of s.rows)
-      if (p.blob && !Object.hasOwn(c.p, p.id) && (await db.outbox.get(["photo", p.id]))?.op === "put")
+      if (p.blob && !has(c.p, p.id) && (await db.outbox.get(["photo", p.id]))?.op === "put")
         unsent = true;
+  // Changed back to what was last agreed, after sending something else that may
+  // have been received: the other phone's edit was made on top of that.
+  const undone = !!entry && !!sr?.sent?.length;
   // Nothing changed here since the last sync: follow the cloud. That includes an
   // item that has gone missing here without anyone deleting it.
-  if (missing || (!fork && !unsent && (it ? sr?.hash === mine : !entry)))
+  if (missing || (!fork && !unsent && (it ? sr?.hash === mine && !undone : !entry)))
     return act(async () => {
       if (live) {
         const { v } = await take(c, sr?.v);
@@ -558,11 +573,11 @@ async function decide(ctx, row, s) {
           ? { ...p.row, id: uid(), item: copyId, was: p.id }
           : { ...(await photoRow(copyId, uid(), p.blob)), was: p.id },
       );
-    else if (!Object.hasOwn(c.p, p.id) && !never.includes(p.id))
+    else if (!has(c.p, p.id) && !never.includes(p.id))
       // Only our version lists it, so it goes along under its own id and can
       // still be downloaded.
       rows.push({ ...p.row, item: copyId, was: p.id });
-  const lost = pics.filter((p) => never.includes(p.id) && !Object.hasOwn(c.p, p.id)).length,
+  const lost = pics.filter((p) => never.includes(p.id) && !has(c.p, p.id)).length,
     short = pics.length - rows.length - lost;
   const thumb = await db.thumbs.get(id);
   const { v: _v, photos: _photos, ...fields } = it;
@@ -659,6 +674,13 @@ async function pushItem(ctx, id) {
       return setAside(ctx, entry, "photo", "The photos of " + title + " could not be prepared, so the item is only on this phone.");
 
     if (!entry.sealed) {
+      // One added since this run listed the queue: it goes ahead of the item too.
+      if (!ctx.itemsFirst)
+        for (const { id: k, blob } of s.rows) {
+          if (!blob || ctx.full.has("photos")) continue;
+          const e = await db.outbox.get(["photo", k]);
+          if (e?.op === "put" && !e.aside) await pushPhoto(ctx, e);
+        }
       const r = Math.max(sr?.r || 0, sr?.top || 0) + 1;
       let sealed, h, p, lost;
       try {
@@ -759,6 +781,7 @@ async function clearPhoto(ctx, id) {
 }
 
 // info: what the registry said about this id a moment ago, if it was asked.
+// True if there was no room for it.
 async function pushPhoto(ctx, entry, info) {
   const id = entry.key;
   const now = await db.outbox.get(["photo", id]);
@@ -801,8 +824,8 @@ async function pushPhoto(ctx, entry, info) {
         return setAside(ctx, entry, "photo-size", "A photo of " + title + " is too large for the cloud copy." + only);
       ctx.full.add("photos");
       // Removing photos makes room for bytes, but never for more entries.
-      if (a.reason === "photo_bytes") ctx.tight = true;
-      return;
+      ctx.tight = a.reason === "photo_bytes";
+      return true;
     }
     // Another item list may rely on what is there, so it is not ours to delete.
     if (a.status === "conflict" && a.uploaded !== false)
@@ -842,6 +865,8 @@ async function pushPhoto(ctx, entry, info) {
         await clearPhoto(ctx, id);
         continue;
       }
+      // It had reserved the largest size, so there is more room than before.
+      if (ctx.full.has("photos")) ctx.freed = true;
     }
     await drop(ctx, entry);
     ctx.pushed = true;
@@ -895,17 +920,24 @@ async function unreachable(ctx, ids) {
 async function reclaim(ctx) {
   const listed = new Set();
   await db.items.each((it) => it.photoIds?.forEach((k) => listed.add(k)));
+  const met = new Set();
   let freed = 0;
   try {
-    for (let after = null, more = true; more; ) {
+    for (let after = null, more = true, n = 0; more && n < PENDING_PAGES; n++) {
       const page = await call(ctx, "pending_photos", { p_after: after, p_limit: 500 });
       if (page.status !== "ok" || !Array.isArray(page.rows)) throw oddAnswer();
       if (page.more && !page.rows.length) throw oddAnswer();
       for (const { id, age } of page.rows) {
+        // Must move forward. The order is the database's own, which a comparison
+        // here would get wrong, but no id may come round twice.
+        if (typeof id !== "string" || met.has(id)) throw oddAnswer();
+        met.add(id);
         after = id;
         // Listed: this phone or the one that has the image will send it. Recent:
         // another phone may be sending it now, ahead of the item that lists it.
         if (!ID.test(id) || listed.has(id) || !(age > tuning.abandoned)) continue;
+        // Deleted here: that has its own time to wait.
+        if ((await db.outbox.get(["photo", id]))?.op === "del") continue;
         const a = await buryPhoto(ctx, id);
         if (a.status === "object_exists") {
           // Uploaded but never confirmed, unless that has just changed.
@@ -936,7 +968,7 @@ async function audit(ctx) {
   for (let o = 0; o < ids.length; o += 500) {
     const batch = ids.slice(o, o + 500);
     const known = await statusOf(ctx, batch);
-    const absent = batch.filter((k) => !known.get(k)?.uploaded);
+    const absent = batch.filter((k) => !known.get(k)?.uploaded || known.get(k).deleted);
     if (!absent.length) continue;
     await commit(ctx.on, async () => {
       for (const id of absent) {
@@ -989,23 +1021,24 @@ async function push(ctx) {
   const step = () => ctx.step("push", ++done, total);
   const photos = async (list) => {
     for (const e of list) {
-      if (!ctx.full.has("photos")) {
-        if (next >= asked) {
-          asked = next + 500;
-          known = await statusOf(
-            ctx,
-            order.slice(next, asked).map((x) => x.key).filter((k) => ID.test(k)),
-          );
-        }
-        await pushPhoto(ctx, e, known.get(e.key));
-        step();
+      if (next >= asked) {
+        asked = next + 500;
+        known = await statusOf(
+          ctx,
+          order.slice(next, asked).map((x) => x.key).filter((k) => ID.test(k)),
+        );
       }
-      if (ctx.full.has("photos")) unsent.push(e);
       next++;
+      const info = known.get(e.key);
+      // With no room left, one that is registered already has its space, and
+      // finishing it gives some back.
+      if (ctx.full.has("photos") && !(info && !info.deleted)) unsent.push(e);
+      else if (await pushPhoto(ctx, e, info)) unsent.push(e);
+      else step();
     }
   };
   // Photos before the item that lists them, so no other phone sees a gap.
-  const itemsFirst = uploadTrouble;
+  const itemsFirst = (ctx.itemsFirst = uploadTrouble);
   for (const u of units) {
     if (!itemsFirst) await photos(u.photos);
     if (!u.id) continue;
@@ -1014,21 +1047,36 @@ async function push(ctx) {
   }
   if (itemsFirst) for (const u of units) await photos(u.photos);
   uploadTrouble = false;
+  // Those there was no room for, as far as there is now.
+  const retry = async () => {
+    if (!ctx.freed || !unsent.length) return;
+    ctx.freed = false;
+    ctx.full.delete("photos");
+    while (unsent.length && !(await pushPhoto(ctx, unsent[0]))) unsent.shift();
+  };
+  await retry();
   // Deleted photos wait, unless the space is needed now.
+  dels.sort(byAge);
+  const early = [];
+  // Another phone may have brought an item back since this run began.
+  if (dels.some(ripe) || (unsent.length && ctx.tight && dels.length)) await pull(ctx);
   for (const e of dels) {
-    if (ctx.tight || ripe(e)) await pushRemoval(ctx, e);
+    if (ripe(e)) await pushRemoval(ctx, e);
     // The clock was wrong when it was marked: count from now.
     else if (e.at > Date.now() + 60000)
       await commit(ctx.on, async () => {
         const k = [e.kind, e.key];
         if ((await db.outbox.get(k))?.stamp === e.stamp) await db.outbox.update(k, { at: Date.now() });
       });
+    if (!ripe(e)) early.push(e);
   }
-  if (ctx.freed && ctx.full.delete("photos"))
-    for (const e of unsent) {
-      if (ctx.full.has("photos")) break;
-      await pushPhoto(ctx, e);
-    }
+  await retry();
+  // The oldest first, and no more of them than it takes.
+  for (const e of early) {
+    if (!unsent.length || !ctx.tight) break;
+    await pushRemoval(ctx, e);
+    await retry();
+  }
 }
 const ripe = (e) => Date.now() - (e.at || 0) >= tuning.linger;
 
@@ -1072,7 +1120,7 @@ async function fetchPhotos(ctx, ids, now) {
       continue;
     }
     const wanted = await db.syncrow.get(["photo", id]);
-    if (wanted?.bad === info.sha256 && !ctx.manual) {
+    if (info.sha256 && wanted?.bad === info.sha256 && !ctx.manual) {
       await later(ctx, id, row.item, "damaged");
       continue;
     }
@@ -1101,8 +1149,9 @@ async function fetchPhotos(ctx, ids, now) {
     }
     const good = bytes && isJpeg(bytes) && (await sha256hex(bytes)) === row.sha256;
     if (!good) {
-      await later(ctx, id, row.item, "damaged", { bad: info.sha256 });
-      if (wanted?.bad !== info.sha256)
+      const bad = info.sha256 || true;
+      await later(ctx, id, row.item, "damaged", { bad });
+      if (wanted?.bad !== bad)
         await commit(ctx.on, async () =>
           log(
             "A photo of " + quote((await db.items.get(row.item))?.name) + " in the cloud was damaged or altered. It was not used.",
@@ -1180,6 +1229,7 @@ async function work(config, manual, signal) {
     got: 0,
     pushed: false,
     tight: false,
+    itemsFirst: false,
     freed: false,
     step(step, done, total = 0) {
       if (Date.now() - told < 300) return;
@@ -1221,15 +1271,26 @@ async function movable(limits) {
   return any;
 }
 
+// How much longer the cloud asked to be left alone. Asking sooner, by hand or
+// not, only prolongs it.
+const holdLeft = (status) => {
+  const left = (status?.hold || 0) - Date.now();
+  return left > 0 && left <= cloud.MAX_WAIT ? left : 0;
+};
+// The same for the calls that set sync up or turn it on again.
+async function heed() {
+  const wait = holdLeft(await db.syncstate.get("status"));
+  if (wait) throw new CloudError("rate-limited", { wait });
+}
+
 async function once(manual, signal) {
   const config = await binding();
   if (!config?.enabled) return;
   if (backupBusy()) return schedule(15000);
   const before = await db.syncstate.get("status");
   if (!manual && before?.state === "blocked") return;
-  // The cloud named a time. Asking sooner, by hand or not, only prolongs it.
-  const hold = (before?.hold || 0) - Date.now();
-  if (hold > 0 && hold <= cloud.MAX_WAIT) {
+  const hold = holdLeft(before);
+  if (hold) {
     if (before.state !== "waiting")
       await setStatus(config.on, { state: "waiting", reason: "rate-limited", next: before.hold }).catch(() => {});
     return schedule(hold);
@@ -1383,26 +1444,36 @@ const queued = (kind) =>
   db.outbox.where("[kind+key]").between([kind, Dexie.minKey], [kind, Dexie.maxKey]);
 // Forgets this phone's place: keys, queue, cursor and every per-row note. The
 // collection is not touched. What had been waiting is returned as a count.
-const discard = (text, code, keepEmail = true) =>
+// when      asked about the binding first: false leaves everything as it is
+// leaving   run in the same transaction, for what else has to go
+const discard = (text, code, { keepEmail = true, when, leaving } = {}) =>
   db.transaction("rw", TABLES(), async () => {
     const waiting = await queued("item").count();
-    const { email } = (await db.syncstate.get("config")) || {};
+    const config = await db.syncstate.get("config");
+    if (when && !when(config)) return waiting;
+    const { email } = config || {};
+    const status = await db.syncstate.get("status");
+    await leaving?.();
     await db.outbox.clear();
     await db.syncrow.clear();
     for (const id of ["cursor", "audit", "status", "usage", "keys", "config"])
       await db.syncstate.delete(id);
     if (keepEmail) await db.syncstate.put({ id: "config", enabled: false, email });
+    if (holdLeft(status)) await db.syncstate.put({ id: "status", hold: status.hold });
     if (text) await log(text, code);
     return waiting;
   });
 // The saved binding. One made with another project means nothing here, and must
-// not be offered to this one.
+// not be offered to this one. The same goes for a session.
 async function binding() {
+  await cloud.currentSession();
+  const foreign = (c) => holds(c) && c.origin !== cloud.origin;
   const c = await db.syncstate.get("config");
-  if (!holds(c) || c.origin === cloud.origin) return c;
+  if (!foreign(c)) return c;
   await discard(
     "This version of HoloVault uses a different cloud project, so sync was turned off. Nothing on this phone was changed and nothing was sent.",
     "project",
+    { when: foreign },
   );
   return db.syncstate.get("config");
 }
@@ -1451,6 +1522,7 @@ async function open(session) {
 export async function connect(email, password) {
   const config = await binding();
   const owner = config?.enabled ? config.owner : undefined;
+  await heed();
   const s = await cloud.signIn(email, password, { owner });
   if (owner) {
     syncNow();
@@ -1463,8 +1535,10 @@ export const shownEpoch = () => setup?.epoch ?? null;
 // Carries on with a sign-in that is still valid, or resolves with null. If sync
 // was only paused and the cloud is as it was, that turns it on again: "bound".
 export async function resume() {
+  await binding();
   const s = await cloud.currentSession();
   if (!s) return null;
+  await heed();
   try {
     return await open(s);
   } catch (e) {
@@ -1485,6 +1559,7 @@ export const generatePassphrase = () =>
 // existing one uses a different passphrase.
 export async function createVault(passphrase) {
   if (passphrase.length < MIN_PASSPHRASE) throw new CloudError("short");
+  await heed();
   const kdf = newKdf();
   const { keys, wrapped } = await createVaultKeys(await deriveKek(passphrase, kdf));
   const a = await rpc("vault_init", { p_kdf: kdf, p_key_check: wrapped });
@@ -1502,7 +1577,9 @@ export async function openVault(passphrase) {
 }
 // Sync is on but this phone has lost its keys.
 export async function unlock(passphrase) {
-  const { kdf, wrapped } = await db.syncstate.get("config");
+  const config = await binding();
+  if (!config?.enabled) throw new CloudError("project");
+  const { kdf, wrapped } = config;
   const keys = await openVaultKeys(await deriveKek(passphrase, kdf), wrapped);
   await db.syncstate.put({ id: "keys", ...keys });
   return syncNow();
@@ -1511,6 +1588,7 @@ export async function unlock(passphrase) {
 // What a merge would do, worked out without changing anything here or there.
 // Each item and photo is counted once, however often it turns up while paging.
 export async function preview() {
+  await heed();
   await tend();
   const ctx = { epoch: setup.epoch };
   const seen = new Map(),
@@ -1598,6 +1676,7 @@ export async function enable() {
 // kept for turning on again. Resolves with how many changes had not been sent.
 export async function turnOff() {
   ctl?.abort();
+  await binding();
   const waiting = await db.transaction("rw", TABLES(), async () => {
     const config = await db.syncstate.get("config");
     if (config?.enabled) {
@@ -1608,16 +1687,23 @@ export async function turnOff() {
     return queued("item").count();
   });
   await halt();
+  uploadTrouble = false;
   return waiting;
 }
 // Leaves completely: signs out and keeps nothing about the cloud but the notes
-// for the owner. Joining again later is joining as a new phone.
+// for the owner. Joining again later is joining as a new phone. The session goes
+// together with the rest, so that being killed here cannot leave it behind.
 export async function disconnect() {
   ctl?.abort();
   setup = null;
-  const waiting = await discard(null, null, false);
+  let session;
+  const waiting = await discard(null, null, {
+    keepEmail: false,
+    leaving: async () => void (session = await cloud.takeSession()),
+  });
   await halt();
-  await cloud.signOut();
+  uploadTrouble = false;
+  await cloud.revoke(session);
   return waiting;
 }
 
@@ -1654,6 +1740,7 @@ export async function resetCloud(epoch, onProgress) {
   ctl?.abort();
   const waiting = await discard();
   await halt();
+  uploadTrouble = false;
   setup = null;
   const folder = folderOf({ owner, epoch });
   for (let i = 0, gone = 0; await ours(); i++) {
@@ -1674,6 +1761,9 @@ export async function resetCloud(epoch, onProgress) {
   await cloud.flushEgress();
   return waiting;
 }
+
+// Whatever was left by a build for another project goes now, run or no run.
+binding().catch(() => {});
 
 // ns: the notes that were on screen. Any other is still to be read.
 export const markSeen = (ns) => db.synclog.where("n").anyOf(ns).modify({ seen: true });

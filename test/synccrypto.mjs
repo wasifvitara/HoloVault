@@ -108,8 +108,9 @@ await test("oversized server text is refused before it is decoded", async () => 
     // The nonce is read first, so only its 16 characters are ever decoded.
     for (const c of [text(MAX_ROW + 17), huge]) {
       calls = 0;
-      await rejects("tampered", () => openRow(key, "item", "a", { ...row, c }));
+      await rejects("newer", () => openRow(key, "item", "a", { ...row, c }));
       assert.equal(calls, 1);
+      await rejects("tampered", () => openRow(key, "item", "a", { ...row, c: "!" + c.slice(1) }));
     }
   } finally {
     globalThis.atob = real;
@@ -217,7 +218,7 @@ await test("row tampering", async () => {
     for (const cut of [0, 1, 11, 15, 16, b.length - 1].filter((n) => n < b.length))
       await bad({ ...good, [field]: toBase64(b.subarray(0, cut)) }, field + cut);
     await bad({ ...good, [field]: toBase64(b.subarray(1)) });
-    for (const extra of [1, 16, MAX_ROW])
+    for (const extra of [1, 16, MAX_ROW - b.length])
       await bad({ ...good, [field]: toBase64(Buffer.concat([b, Buffer.alloc(extra)])) });
     for (const t of [good[field] + "\n", " " + good[field], good[field].slice(0, -1)])
       await bad({ ...good, [field]: t });
@@ -232,9 +233,24 @@ await test("row tampering", async () => {
   await bad({ ...good, extra: 1 });
   await bad({ n: good.n, c: good.c });
   await bad({ n: good.n, c: good.c, x: 1 });
-  for (const v of [2, 0, "1", null, true]) await bad({ ...good, v });
+  for (const v of [0, -2, 1.5, "1", "2", null, true]) await bad({ ...good, v });
   for (const e of [null, undefined, "x", 1, [], [1, good.n, good.c], {}]) await bad(e);
   assert.deepEqual(await openRow(key, "item", "a", good), payload);
+});
+
+await test("a later format, or a longer row than this version writes, is newer and not tampered", async () => {
+  const good = await sealRow(key, "item", "a", payload);
+  const newer = (e) => rejects("newer", () => openRow(key, "item", "a", e));
+  await newer({ ...good, v: 2 });
+  await newer({ v: 3, sealed: "in some other way" });
+  const long = toBase64(Buffer.alloc(MAX_ROW + 17));
+  await newer({ ...good, c: long });
+  const bad = (e) => rejects("tampered", () => openRow(key, "item", "a", e));
+  await bad({ ...good, c: toBase64(Buffer.alloc(MAX_ROW + 16)) });
+  await bad({ ...good, c: long.slice(0, -1) });
+  await bad({ ...good, c: long + "\n\n\n\n" });
+  await bad({ ...good, n: "AAAA", c: long });
+  await bad({ ...good, c: long, extra: 1 });
 });
 
 await test("authentic plaintext that is not JSON is refused", async () => {

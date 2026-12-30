@@ -4,15 +4,15 @@ import { Cloud, CloudOff, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { db } from "./data";
 
 const READY = typeof __CLOUD__ !== "undefined" && !!__CLOUD__;
-// The sync code is fetched only when it is on, or being set up. A place kept
-// with another project has to be cleared away, which it also does.
+// The sync code is fetched only when it is on, or being set up. A place or a
+// session kept with another project has to be cleared away, which it also does.
 const load = () => import("./sync");
 if (READY)
   db.syncstate
-    .get("config")
+    .bulkGet(["config", "auth:session"])
     .then(
-      (c) =>
-        (c?.enabled || (c?.paused && c.origin !== __CLOUD__.url)) &&
+      ([c, s]) =>
+        (c?.enabled || [c?.paused && c, s].some((r) => r && r.origin !== __CLOUD__.url)) &&
         load().then((s) => s.start()),
     )
     .catch((e) => console.error("Sync could not start", e?.name));
@@ -38,6 +38,8 @@ const WHY = {
   "phone-full": "This phone is out of space. Free some space to continue.",
   passphrase: "Wrong passphrase. Nothing was sent.",
   invalid: "The cloud copy’s passphrase details are not safe to use. Nothing was sent.",
+  project:
+    "This version of HoloVault uses a different cloud project, so sync was turned off. Nothing on this phone was changed.",
   failed: "Sync did not finish. HoloVault will try again.",
 };
 const explain = (e) =>
@@ -94,6 +96,8 @@ const when = (t) =>
     hour: "numeric",
     minute: "2-digit",
   });
+
+const holdOn = (t) => "The cloud asked HoloVault to wait until " + when(t);
 
 function Field({ label, on, ...rest }) {
   return (
@@ -177,7 +181,7 @@ function Panel({ say }) {
     try {
       await fn(await load());
     } catch (e) {
-      setError(explain(e));
+      setError(e?.wait ? holdOn(Date.now() + e.wait) : explain(e));
     } finally {
       setBusy("");
     }
@@ -372,7 +376,7 @@ function Panel({ say }) {
           <p>
             {plural(plan.unreadable, "cloud entry", "cloud entries")} could not be
             read. If this phone has the same items, its versions will be sent
-            instead.
+            instead, except over anything a newer version of HoloVault wrote.
           </p>
         )}
         <p>
@@ -612,7 +616,7 @@ function Panel({ say }) {
             disabled={working}
             onClick={() =>
               status?.hold > Date.now()
-                ? say("The cloud asked HoloVault to wait until " + when(status.hold))
+                ? say(holdOn(status.hold))
                 : load().then((s) => s.syncNow())
             }
           >

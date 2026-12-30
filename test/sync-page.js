@@ -145,6 +145,8 @@ export async function sealAs(id, change = {}, more = {}) {
   const sr = await db.syncrow.get(["item", id]);
   const { v, ...d } = await db.items.get(id);
   const payload = { v: 1, r: sr.r + 1, t: Date.now(), d: { ...d, ...change }, p: sr.p, ...more };
+  // A number that JSON can hold and a reader turns into Infinity.
+  if (payload.t === "huge") payload.t = JSON.rawJSON("1e999");
   return sealRow({ enc, mac }, "item", id, payload);
 }
 export async function forge(id, change) {
@@ -177,6 +179,8 @@ export const kept = async () => ({
 });
 export const notes = (n) =>
   db.synclog.bulkAdd(Array.from({ length: n }, (_, i) => ({ time: i + 1, text: "Note " + i, code: "x", seen: false })));
+export const readNotes = (from, to) =>
+  db.synclog.filter((r) => r.time > from && r.time <= to).modify({ seen: true });
 export const unseen = () => db.synclog.filter((r) => !r.seen).count();
 
 // A large vault: n items, every fourth with a second photo.
@@ -205,6 +209,43 @@ export async function measured() {
   clearInterval(timer);
   return { ...s, before, peak, ms: performance.now() - from };
 }
+// ---- Sessions and other projects
+// What is in the database, without asking the code that would tidy it.
+export const stored = async () => {
+  const { enabled, paused } = (await db.syncstate.get("config")) || {};
+  return { on: !!enabled, paused: !!paused, session: !!(await db.syncstate.get("auth:session")) };
+};
+export async function moveElsewhere() {
+  const origin = "http://127.0.0.1:59999";
+  await db.syncstate.update("config", { origin });
+  await db.syncstate.update("auth:session", { origin });
+}
+// Disconnects, and says what a phone killed right after the place was forgotten
+// would find. Overlapping transactions run in the order they were asked for.
+export async function leaveWatched() {
+  const left = sync.disconnect();
+  const then = db.transaction("r", db.syncstate, stored);
+  await left;
+  return then;
+}
+// Two requests that need the same new token; the one that asked first gives up.
+export async function giveUpFirst() {
+  await expire();
+  const ctl = new AbortController();
+  const first = attempt(() => cloud.rpc("vault_open", {}, ctl.signal));
+  const second = attempt(() => cloud.rpc("vault_open", {}, new AbortController().signal));
+  await new Promise((ok) => setTimeout(ok, 300));
+  ctl.abort();
+  const from = performance.now();
+  const { code } = await first;
+  return { code, early: performance.now() - from < 400, second: (await second).ok };
+}
+// A photo whose id is also the name of an inherited property.
+export async function addOddPhoto(id) {
+  const [{ blob }] = await pics(1);
+  await writeItem(await db.items.get(id), [await photoRow(id, "__proto__", blob)]);
+}
+
 // The item vanishes without the owner deleting it, with a change queued.
 export async function lose(id) {
   await edit(id, { notes: "about to vanish" });

@@ -33,6 +33,7 @@ const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
 
 // code: passphrase | tampered | invalid
+//       newer   a row in a format, or of a size, only a later version writes
 export class SyncCryptoError extends Error {
   constructor(code, message) {
     super(message || code);
@@ -258,9 +259,22 @@ export async function sealRow(keys, kind, id, payload) {
   return { v: 1, n: toBase64(nonce), c: toBase64(sealed) };
 }
 
+// Well-formed base64 of more than `max` bytes, told without decoding it.
+function isLonger(text, max) {
+  if (typeof text !== "string" || text.length % 4) return false;
+  const pad = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  return (
+    (text.length / 4) * 3 - pad > max &&
+    !/[^A-Za-z0-9+/]/.test(text.slice(0, text.length - pad))
+  );
+}
+
 export async function openRow(keys, kind, id, envelope) {
   needKeys(keys, "decrypt");
   const aad = rowAad(kind, id);
+  // Not authenticated, so only ever a reason to leave the row alone. A later
+  // format may have other fields, so nothing else about it is judged.
+  if (Number.isSafeInteger(envelope?.v) && envelope.v > 1) fail("newer");
   if (
     envelope === null ||
     typeof envelope !== "object" ||
@@ -271,11 +285,16 @@ export async function openRow(keys, kind, id, envelope) {
   let nonce, sealed;
   try {
     nonce = fromBase64(envelope.n, NONCE);
+  } catch {
+    fail("tampered");
+  }
+  if (nonce.length !== NONCE) fail("tampered");
+  if (isLonger(envelope.c, MAX_ROW + TAG)) fail("newer");
+  try {
     sealed = fromBase64(envelope.c, MAX_ROW + TAG);
   } catch {
     fail("tampered");
   }
-  if (nonce.length !== NONCE || sealed.length > MAX_ROW + TAG) fail("tampered");
   const plain = await open(keys.enc, aad, nonce, sealed);
   try {
     return JSON.parse(dec.decode(plain));

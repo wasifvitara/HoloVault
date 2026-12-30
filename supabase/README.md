@@ -79,6 +79,10 @@ between versions of the app:
 - `d`: the item, or null for a deletion. `d.id` must be the row's id.
 - `p`: the SHA-256 of each unencrypted photo, with exactly the ids in `d.photoIds`. Empty for a deletion.
 
+The same `v` in the envelope is the format of the envelope itself. A reader must not judge an envelope
+with a higher number, or with more ciphertext than its own version seals (32784 bytes, tag included),
+as damaged: it needs a newer version too.
+
 A reader leaves the row alone, as "needs a newer version", if `v` is higher than it knows, if there is
 any field it does not know at any level, or if a photo id is listed twice. Dropping an unknown field
 instead would erase it for every phone the next time the item was written back.
@@ -218,10 +222,11 @@ it is confirmed or tombstoned, so one left behind by a lost phone would hold tha
 
 Rows are in id order, with ids greater than `p_after`; null means from the start. Page with the last
 row's `id` while `more` is true. The order is the database's text order, so do not compare ids
-yourself. `p_limit` is clamped to 1 to 500, and null means 500. `bytes` and `sha256` are the
+yourself. To be sure of moving forward, refuse an id that has already come up and limit the pages. `p_limit` is clamped to 1 to 500, and null means 500. `bytes` and `sha256` are the
 registered values. `age` is the whole seconds since the row last changed.
 
 - If this phone holds the image and one of its items lists the id, upload it (section 4).
+- If this phone has a deletion of its own waiting for the id, leave it: that has its own time (section 4).
 - If no item lists the id and `age` is over 24 hours, tombstone it with `push_photo`. On
   `object_exists`, check that `photo_status` still says it is not uploaded, then follow Delete in
   section 4.
@@ -299,8 +304,9 @@ step 3 is done. A tombstoned id can be registered again.
 
 The app waits 30 days between steps 1 and 2. Another phone may have edited the item before it had
 received the photo: then the item comes back, and the object is still there to download. If the item
-returns within that time the photo's deletion is dropped. It does not wait when the photo budget is
-full. A phone that disconnects forgets its waiting deletions, so those photos stay until a reset or
+returns within that time the photo's deletion is dropped, so pull once more just before deleting. When
+the photo budget is full, waiting deletions go early: the oldest first, and only until the photos that
+were refused fit. A photo that is already registered is still uploaded then, since it holds its space. A phone that disconnects forgets its waiting deletions, so those photos stay until a reset or
 until another phone removes them.
 
 ### Reset
@@ -372,8 +378,8 @@ The local stack answers most errors as **HTTP 400**, with the real status as a s
 { "statusCode": "403", "error": "Unauthorized", "message": "...", "code": "AccessDenied" }
 ```
 
-Use `statusCode` from the body when it is present, otherwise the HTTP status. Do not depend on
-`error` or `message`.
+On a Storage request answered with HTTP 400, use `statusCode` from the body when it is present.
+Otherwise, and for every other service, use the HTTP status. Do not depend on `error` or `message`.
 
 | Status | `code` | Meaning |
 | --- | --- | --- |
@@ -390,12 +396,14 @@ Body: `{"code","error_code","msg"}`. Wrong password: 400 `invalid_credentials`. 
 
 Read `error_code` first: `code` can be just the HTTP status. When a refresh fails, only
 `refresh_token_not_found`, `refresh_token_already_used`, `session_not_found`, `session_expired` and
-`user_banned` end the session. Keep it after anything else, and try again later.
+`user_banned` end the session, and only with HTTP 400, 401 or 403. Keep it after anything else, and try
+again later.
 
 ### Retrying
 
 Network failures, 429 and 5xx: retry the same request with exponential backoff. Every sequence above
-is safe to repeat. Honour `Retry-After`, in seconds or as a date, up to an hour.
+is safe to repeat. Honour `Retry-After`, in seconds or as a date, up to an hour, also when sync is
+being set up or turned on again.
 
 ## 7. Local stack and hosted Supabase
 

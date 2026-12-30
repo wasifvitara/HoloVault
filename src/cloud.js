@@ -12,7 +12,9 @@ const SESSION = "auth:session";
 const EARLY = 90000;
 export const MAX_WAIT = 3600000;
 // The refusals that mean a refresh token will never work again, from Supabase
-// Auth's list of error codes. Any other failure may pass, so it changes nothing.
+// Auth's list of error codes. Any other failure may pass, so it changes nothing,
+// and neither does one of these under a status that is not a refusal.
+const REFUSED = [400, 401, 403];
 const ENDED = new Set([
   "refresh_token_not_found",
   "refresh_token_already_used",
@@ -134,8 +136,9 @@ async function send(path, { method = "POST", token, json, bytes, ms = 20000, sig
   try {
     body = JSON.parse(new TextDecoder().decode(data));
   } catch {}
-  // Storage may answer HTTP 400 with the real status inside the body.
-  throw classify(Number(body?.statusCode) || res.status, body, res.headers);
+  // Storage, and nothing else, may answer 400 with the real status in the body.
+  const inner = path.startsWith("/storage/") && res.status === 400 && Number(body?.statusCode);
+  throw classify(inner || res.status, body, res.headers);
 }
 function parse(data) {
   if (!data.length) return null;
@@ -205,11 +208,22 @@ export async function signIn(email, password, { owner } = {}) {
 export async function signOut() {
   const s = await currentSession();
   await db.syncstate.delete(SESSION);
-  if (s) await logout(s.access_token);
+  await revoke(s);
 }
+// For a caller that forgets more than the session: takes it out of the database
+// inside the caller's transaction. The result is for `revoke`, afterwards.
+export async function takeSession() {
+  const s = await db.syncstate.get(SESSION);
+  await db.syncstate.delete(SESSION);
+  return s;
+}
+// Best effort, and never with a token from another project.
+export const revoke = async (s) => void (s?.origin === origin && (await logout(s.access_token)));
 
+// Shared by everyone who needs it, so no caller's signal reaches it: a token
+// that was rotated but never stored would be lost.
 let refreshing = null;
-const refresh = (signal) =>
+const refresh = () =>
   (refreshing ||= (async () => {
     const s = await currentSession();
     if (!s) throw new CloudError("signed-out");
@@ -220,12 +234,11 @@ const refresh = (signal) =>
         parse(
           await send("/auth/v1/token?grant_type=refresh_token", {
             json: { refresh_token: s.refresh_token },
-            signal,
           }),
         ),
       );
     } catch (e) {
-      if (!(e.status >= 400 && e.status < 500 && ENDED.has(e.detail))) {
+      if (!(REFUSED.includes(e.status) && ENDED.has(e.detail))) {
         // Not a verdict on this session, so not reported as one.
         if (["bad-request", "signed-out", "not-owner"].includes(e.code))
           throw new CloudError("server", { status: e.status, wait: e.wait });
@@ -251,13 +264,19 @@ const refresh = (signal) =>
     refreshing = null;
   }));
 
-// The refresh is shared, so it may stop because a different caller was told to.
+// Each caller stops waiting on its own signal.
 async function renew(signal) {
+  if (!signal) return refresh();
+  if (signal.aborted) throw new CloudError("aborted");
+  let stop;
+  const stopped = new Promise((_, no) => {
+    stop = () => no(new CloudError("aborted"));
+    signal.addEventListener("abort", stop);
+  });
   try {
-    return await refresh(signal);
-  } catch (e) {
-    if (e.code !== "aborted" || signal?.aborted) throw e;
-    return refresh(signal);
+    return await Promise.race([refresh(), stopped]);
+  } finally {
+    signal.removeEventListener("abort", stop);
   }
 }
 

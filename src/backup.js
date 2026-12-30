@@ -138,6 +138,7 @@ export async function exportBackup(
 ) {
   running++;
   try {
+    await haltSync();
     const w = await encryptor(
       passphrase,
       (b) => {
