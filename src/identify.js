@@ -58,26 +58,35 @@ const digits = (s) =>
     .replace(/B/g, "8")
     .replace(/Z/g, "2");
 const D = "[0-9OQIL|SBZ]";
+// Prefixes that are part of a number, as read: "TG12" also comes out as "T612"
+// or "1G12". H is one too, on e-Card holos (H1/H32).
+const REAL = "TG|T6|1G|IG|GG|G6|6G|SV|5V|RC";
 const SLASHED = new RegExp(
-  // A gallery prefix is matched loosely: "TG12" is also read "T612" or "1G12".
-  "(?<![0-9A-Z/])(TG|T6|1G|IG|GG|G6|6G|SV|5V|RC|H)?\\s?(" +
+  // Any other single letter is a neighbour that ran into the number. On current
+  // cards that is the boxed regulation mark, D to I so far.
+  "(?<![0-9A-Z/])(?:[D-I](?=" +
+    REAL +
+    "))?(" +
+    REAL +
+    "|[A-Z])?\\s?(" +
     D +
-    "{1,3})" +
-    "\\s?[/⁄]\\s?(?:TG|T6|1G|IG|GG|G6|6G|SV|5V|RC|H)?\\s?(" +
+    "{1,3})\\s?[/⁄]\\s?(" +
+    REAL +
+    "|[A-Z])?\\s?(" +
     D +
     "(?: ?" +
     D +
-    "){1,4})",
+    "){0,4})",
   "g",
 );
 const PROMO = new RegExp(
-  "(?<![0-9A-Z])I?([S5]W[S5]H|HG[S5][S5]|[S5]M|XY|BW|DP)[ -]?(" +
+  "(?<![0-9A-Z])[D-I]?([S5]W[S5]H|HG[S5][S5]|[S5]M|XY|BW|DP)[ -]?(" +
     D +
     "{1,4})(?![0-9A-Z/])",
   "g",
 );
 const CODED = new RegExp(
-  "(?<![0-9A-Z])([S5]VP|[S5]VE|MEP|MEE)\\s?(?:EN)?\\s?(" +
+  "(?<![0-9A-Z])[D-I]?([S5]VP|[S5]VE|MEP|MEE)\\s?(?:EN)?\\s?(" +
     D +
     "{3})(?![0-9A-Z/])",
   "g",
@@ -99,38 +108,66 @@ const mostly = (s) => {
   return real > 0 && real * 2 >= s.replace(/\s/g, "").length;
 };
 
+// The total in what follows the slash, or null.
+function totalIn(b, pre) {
+  const rest = digits(b);
+  // A rarity mark after the total is often read as one more digit. Three
+  // digits are cut to two only if they cannot be a total themselves: no set
+  // reaches 300, and one newer than the index may have any other.
+  const three = rest.slice(0, 3),
+    two = rest.slice(0, 2);
+  const whole = /^\S{3}/.test(b) && +three < 300 && !pre;
+  return known.has(+three)
+    ? three
+    : !whole && known.has(+two)
+      ? two
+      : rest.length > 1 && rest.length <= 3
+        ? rest
+        : null;
+}
+const LOOKALIKE = /^[OQIL|SBZ]$/;
+
 // Every number found in one piece of text:
-// { number, total, set, text }   number as the catalogue writes it, total and
-// set null when not printed or not readable, text as it reads on the card.
+// { number, total, set, text, digits }   number as the catalogue writes it,
+// total and set null when not printed or not readable, text as it reads on the
+// card. digits is the text without any letters: a number with a letter in front
+// is given both with it and without, as only the cards themselves can say
+// whether the letter belongs. The likelier one comes first.
 export function numbersIn(text) {
   const t = cut(text, TEXT_MAX).toUpperCase(),
     out = [];
   for (const line of t.split("\n")) {
-    for (const [, p, a, b] of line.matchAll(SLASHED)) {
-      if (!mostly(a) || !mostly(b)) continue;
-      const pre = p ? PREFIX[p] || p : "",
-        n = digits(a),
-        rest = digits(b);
-      // A rarity mark after the total is often read as one more digit. Three
-      // digits are cut to two only if they cannot be a total themselves: no set
-      // reaches 300, and one newer than the index may have any other.
-      const three = rest.slice(0, 3),
-        two = rest.slice(0, 2);
-      const whole = /^\S{3}/.test(b) && +three < 300 && !pre;
-      const total = known.has(+three)
-        ? three
-        : !whole && known.has(+two)
-          ? two
-          : rest.length <= 3
-            ? rest
-            : null;
-      if (!+n || (total && !known.has(+total) && +n > +total * 3)) continue;
-      out.push({
-        number: pre ? pad(pre, n) : String(+n),
-        total: total && +total ? +total : null,
-        set: null,
-        text: pre + n + (total ? "/" + pre + total : ""),
-      });
+    for (const [, p = "", a, q = "", b] of line.matchAll(SLASHED)) {
+      const add = (pre, a, b) => {
+        if (a.length > 3 || !mostly(a) || !mostly(b)) return;
+        const n = digits(a),
+          total = totalIn(b, pre);
+        if (!+n || !total) return;
+        if (!known.has(+total) && +n > +total * 3) return;
+        const text = pre + n + "/" + pre + total;
+        if (out.some((x) => x.text === text)) return;
+        out.push({
+          number: pre ? pad(pre, n) : String(+n),
+          total: +total || null,
+          set: null,
+          text,
+          digits: n + "/" + total,
+        });
+      };
+      const pre = PREFIX[p] || p,
+        real = pre.length === 2;
+      // A letter that looks like a digit may be the first one: "I73/l65".
+      const joined = digits(q + b);
+      const second =
+        LOOKALIKE.test(q) && joined.length === 3 && known.has(+joined)
+          ? q + b
+          : b;
+      if (real) add(pre, a, b);
+      if (LOOKALIKE.test(p)) add("", p + a, second);
+      add("", a, second);
+      // e-Card holos are always numbered H1/H32 to H32/H32.
+      if (p === "H" && /^32/.test(digits(b)) && +digits(a) <= 32)
+        add("H", a, digits(b).slice(0, 2));
     }
     for (const [, p, a] of line.matchAll(PROMO)) {
       if (!mostly(a)) continue;
@@ -179,6 +216,8 @@ export function pickNumbers(texts) {
 function plausible({ number, total, text }) {
   if (!text.includes("/")) return true;
   const n = +number.replace(/\D/g, "");
+  // e-Card holos count to 32 apart from the rest of their set.
+  if (/^H/.test(number)) return total === 32 && n <= 32;
   return known.has(total) && n <= total * (total < 100 ? 3 : 1.7);
 }
 
@@ -425,7 +464,10 @@ export function parse(reading, cards, typed = null) {
   const strips = (texts) => (texts || []).map((t) => cut(t, STRIP_MAX));
   const names = strips(reading.name);
   const inStrip = typed ? [typed] : pickNumbers(strips(reading.number));
-  const numbers = inStrip.length ? inStrip : pickNumbers([reading.whole]);
+  const numbers = lettersFirst(
+    inStrip.length ? inStrip : pickNumbers([reading.whole]),
+    cards,
+  );
   const numbersIn = inStrip.length ? "strip" : numbers.length ? "whole" : "";
   for (const [nameIn, texts] of [
     ["strip", names],
@@ -465,9 +507,22 @@ const idOf = (s) => {
   return x;
 };
 const numberFits = (c, n) => idOf(c.localId) === idOf(n.number);
+// A number whose letters a card in the index or the vault really has. Without
+// one the letters were a neighbour's, and the plain digits are the better guess.
+function lettersFirst(numbers, cards) {
+  const place = (n) =>
+    !/^[A-Z]/.test(n.number) ? 1 : cards.some((c) => pointsAt(c, n)) ? 0 : 2;
+  const twins = (a, b) => a.digits && a.digits === b.digits;
+  const out = [...numbers];
+  for (let i = 0; i < out.length; i++)
+    for (let j = i + 1; j < out.length; j++)
+      if (twins(out[i], out[j]) && place(out[j]) < place(out[i]))
+        [out[i], out[j]] = [out[j], out[i]];
+  return out;
+}
 // The number alone names the set as well: by its total, its code or its letters.
 const pointsAt = (c, n) =>
-  numberFits(c, n) && (setFits(c, n) === true || /^[A-Z]{2}/.test(n.number));
+  numberFits(c, n) && (setFits(c, n) === true || /^[A-Z]/.test(n.number));
 // true, false, or null when it cannot be told.
 function setFits(c, n) {
   if (!n) return null;

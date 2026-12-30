@@ -4,6 +4,7 @@
 import { chromium } from "playwright";
 import { preview } from "vite";
 import assert from "node:assert/strict";
+import { BANDS } from "../src/bands.js";
 import { checkRow } from "../src/schema.js";
 
 const server = await preview({
@@ -243,6 +244,24 @@ const identify = async () => {
   await button("Identify card").click();
   await panel.waitFor({ timeout: 60000 });
 };
+// The part of the photo each strip really shows, from where things are drawn.
+const strips = () =>
+  panel.locator(".idStrip").evaluateAll((list) =>
+    list.map((el) => {
+      const f = el.getBoundingClientRect(),
+        i = el.querySelector("img").getBoundingClientRect();
+      return [
+        (f.left - i.left) / i.width,
+        (f.top - i.top) / i.height,
+        f.width / i.width,
+        f.height / i.height,
+      ];
+    }),
+  );
+const isBand = (shown, of) =>
+  BANDS.some(
+    (b) => b.of === of && b.box.every((v, k) => Math.abs(v - shown[k]) < 0.002),
+  );
 const close = async () => {
   p.once("dialog", (d) => d.accept());
   await field("Close").click();
@@ -288,7 +307,12 @@ try {
     await panel.getByText(t, { exact: true }).waitFor();
   const others = await panel.locator(".idOther").count();
   assert(others >= 1 && others <= 4, "alternatives: " + others);
-  assert((await panel.locator(".idStrip").count()) >= 2);
+  const [top, bottom] = await strips();
+  assert(isBand(top, "name"), "name strip shows " + top);
+  assert(
+    isBand(bottom, "number") && bottom[0] < 0.5,
+    "number strip shows " + bottom,
+  );
   assert.deepEqual(calls, []);
   assert.equal(await p.evaluate(() => window.workers), 1);
   ok("a read card is matched to a saved one with no request");
@@ -370,6 +394,11 @@ try {
   await capture("Pikachu", "58/102", { right: true });
   await identify();
   assert.equal(await field("Number on the card").inputValue(), "58/102");
+  const right = (await strips())[1];
+  assert(
+    isBand(right, "number") && right[0] > 0.5,
+    "number strip shows " + right,
+  );
   await panel.getByText("Base Set · #58", { exact: true }).first().waitFor();
   await button("Use this printing").click();
   await panel.waitFor({ state: "detached" });
@@ -378,6 +407,24 @@ try {
   assert.equal(await finish.count(), 0);
   await close();
   ok("one finish: no question");
+
+  // ---- The regulation mark read as part of the number ----
+  await capture("Pikachu ex", "H238/H191");
+  await identify();
+  assert.equal(await field("Number on the card").inputValue(), "238/191");
+  await panel.getByText(/^Possibly 238\/191\. Check it/).waitFor();
+  await panel
+    .locator(".idName + small", { hasText: "Surging Sparks · #238" })
+    .waitFor();
+  // Typing replaces the reading, in words as well.
+  await field("Number on the card").fill("238/19");
+  await panel.getByText(/^Using the number you typed\./).waitFor();
+  assert.equal(await panel.getByText(/Possibly 238/).count(), 0);
+  await field("Name on the card").fill("Pikachu");
+  await panel.getByText(/^Using the name you entered\./).waitFor();
+  assert.equal(await panel.getByText(/Possibly/).count(), 0);
+  await close();
+  ok("a stray letter is left out, and a typed value replaces the reading");
 
   // ---- Name read, number not: typing it is enough ----
   calls.length = 0;
@@ -502,7 +549,7 @@ try {
 
   // ---- Online, only when asked ----
   calls.length = 0;
-  await capture("Zorblax", "007/250");
+  await capture("Zorblax", "H007/H250");
   await identify();
   assert.equal(await field("Name on the card").inputValue(), "Zorblax");
   await head("Nothing on this phone fits “Zorblax” 007/250");
@@ -646,17 +693,25 @@ try {
     await capture("Pikachu", "025/165");
     await identify();
     await head("Possible match");
-    if (how === "offline") await ctx.setOffline(true);
-    else reachable = false;
-    await send().click();
-    await panel
-      .getByText(
-        how === "offline"
-          ? /You are offline, so nothing was sent/
-          : /Could not reach TCGdex/,
-      )
-      .waitFor();
-    if (how === "offline") assert.deepEqual(calls, []);
+    if (how === "offline") {
+      // Said before any tap, and taken back when the connection returns.
+      const off = button("Offline: online search unavailable");
+      const why = panel.getByText(/^You are offline, so nothing can be sent/);
+      await ctx.setOffline(true);
+      await off.waitFor();
+      assert(await off.isDisabled());
+      await why.waitFor();
+      await ctx.setOffline(false);
+      await send().waitFor();
+      assert.equal(await why.count(), 0);
+      await ctx.setOffline(true);
+      await off.waitFor();
+      assert.deepEqual(calls, []);
+    } else {
+      reachable = false;
+      await send().click();
+      await panel.getByText(/Could not reach TCGdex/).waitFor();
+    }
     await head("Possible match");
     await button("Use this printing").click();
     assert.equal((await values())[1], "151 #025");

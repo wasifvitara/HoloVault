@@ -19,12 +19,14 @@
   position: relative;
   width: 100%;
   overflow: hidden;
-  border: 1px solid var(--edge);
+  outline: 1px solid var(--edge);
   border-radius: 8px;
   background: var(--ink);
 }
 .idStrip img {
   position: absolute;
+  top: 0;
+  left: 0;
   max-width: none;
 }
 .idSides {

@@ -68,7 +68,7 @@ const first = (t) => numbersIn(t)[0];
 console.log("numbers");
 ok("each printed form", () => {
   const is = (t, number, total, set = null) => {
-    const { text, ...n } = first(t);
+    const { text, digits, ...n } = first(t);
     assert.deepEqual(n, { number, total, set }, t);
   };
   is("173/165", "173", 165);
@@ -104,6 +104,23 @@ ok("each form through OCR noise", () => {
   is("A ISM 60, Knocked", "SM60", null);
   is("lus. 5ban Graphics XY174 15°14 i", "XY174", null);
   is("5VP EN O45 *", "45", null);
+});
+ok("a letter in front is offered both ways, on either part", () => {
+  const all = (t) => numbersIn(t).map((n) => n.text);
+  // The one single letter that can belong: e-Card holos, H1/H32 to H32/H32.
+  assert.deepEqual(all("H12/H32"), ["12/32", "H12/H32"]);
+  assert.deepEqual(all("H238/H191"), ["238/191"]);
+  for (const mark of "DEFGI")
+    for (const t of ["238/191", "238/ 191"])
+      assert.equal(all(mark + t)[0], "238/191", mark + t);
+  assert.equal(all("G 018/203")[0], "018/203");
+  assert.equal(all("I173/I165")[0], "173/165");
+  assert.equal(all("G238/G191")[0], "238/191");
+  assert.equal(all("238/H191")[0], "238/191");
+  assert.deepEqual(all("TG12/TG30"), ["TG12/TG30", "12/30"]);
+  assert.equal(all("FTG12/TG30")[0], "TG12/TG30");
+  assert.equal(all("GSWSH020")[0], "SWSH020");
+  assert.equal(all("H SVP EN 045")[0], "SVP 045");
 });
 ok("dates, moves and noise are not numbers", () => {
   for (const t of [
@@ -403,6 +420,32 @@ ok("known printings resolve from a name and a typed number", () => {
   }
 });
 
+ok("the cards decide whether a letter belongs to the number", () => {
+  const read = (name, number) => {
+    const p = parse({ name: [name], number: [number] }, real);
+    const r = rank({ name: p.name, sure: true, number: p.numbers[0] }, real);
+    return [p.numbers[0].text, r.best?.card.id];
+  };
+  assert.deepEqual(read("Pikachu ex 200", "H238/H191"), [
+    "238/191",
+    "sv08-238",
+  ]);
+  assert.deepEqual(read("Umbreon VMAX", "E215/203"), ["215/203", "swsh7-215"]);
+  // e-Card holos really are numbered H1 to H32.
+  const holo = real.find(
+    (x) => /^ecard2-H\d+$/.test(x.id) && x.name.length > 6,
+  );
+  const at = holo.localId + "/H32";
+  assert.deepEqual(read(holo.name, at)[0], at);
+  assert.match(read(holo.name, at)[1], /^ecard\d-H/);
+  const gallery = real.find((x) => x.id === "swsh9tg-TG12");
+  assert.deepEqual(read(gallery.name, "TG12/TG30"), [
+    "TG12/TG30",
+    "swsh9tg-TG12",
+  ]);
+  // Nothing fits: the plain digits, for the owner to check.
+  assert.deepEqual(read("Zorblax", "H007/H191"), ["007/191", undefined]);
+});
 ok("5/999 is not turned into the 99 of a set that has 99", () => {
   const five = real.find((x) => x.id === "pl4-5");
   assert.equal(look(five.name, "5/99", real).best.card.id, "pl4-5");

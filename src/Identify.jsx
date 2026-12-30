@@ -10,12 +10,14 @@ import React, {
   useState,
 } from "react";
 import { Check, Globe, Layers, TriangleAlert, X } from "lucide-react";
-import { db, art, card, search, readCard, READING } from "./data";
+import { db, art, card, search, readCard } from "./data";
+import { BANDS, READING } from "./bands.js";
 import {
   finishes,
   finishIn,
   NAME_MAX,
   NUMBER_MAX,
+  numbersIn,
   openIndex,
   parse,
   pickNumbers,
@@ -28,10 +30,17 @@ import "./identify.css";
 
 // Full cards looked up after one search: the suggestion and its alternatives.
 const LOOKUPS = 5;
-// The strips shown back to the owner, a little taller than what is read.
-const NAME = [0, 0.015, 1, 0.1],
-  LEFT = [0.02, 0.915, 0.48, 0.07],
-  RIGHT = [0.5, 0.915, 0.48, 0.07];
+// Where each text of a reading came from, in the same order.
+const boxes = (of) => BANDS.filter((b) => b.of === of).map((b) => b.box);
+const NAMES = boxes("name"),
+  NUMBERS = boxes("number");
+const onRight = ([x]) => x >= 0.5;
+// The tallest strip on each side: where to look when no number was read.
+const tallest = (list) => list.reduce((a, b) => (b[3] > a[3] ? b : a));
+const CORNERS = [
+  tallest(NUMBERS.filter((b) => !onRight(b))),
+  tallest(NUMBERS.filter(onRight)),
+];
 
 // The index of English cards is loaded the first time it is needed. Without it
 // saved and starter cards still work, and the next panel tries again.
@@ -126,6 +135,9 @@ export function Remember({ photo }) {
   return null;
 }
 
+// Exactly the part of the photo that was read. The picture is moved by a share of
+// its own size: a share of the frame's height would magnify any border or
+// rounding by how far down the card the strip is.
 function Strip({ url, size, box: [x, y, w, h], label }) {
   return (
     <div
@@ -139,8 +151,7 @@ function Strip({ url, size, box: [x, y, w, h], label }) {
         alt=""
         style={{
           width: 100 / w + "%",
-          left: (-100 * x) / w + "%",
-          top: (-100 * y) / h + "%",
+          transform: "translate(" + -100 * x + "%," + -100 * y + "%)",
         }}
       />
     </div>
@@ -182,6 +193,19 @@ export function Identify({ photo, name: typed, catalog, on }) {
     // Raised whenever the boxes change: an answer to earlier words is dropped.
     question = useRef(0),
     hint = useId();
+  const [connected, setConnected] = useState(navigator.onLine !== false);
+  useEffect(() => {
+    const check = () => {
+      setConnected(navigator.onLine !== false);
+      setNote("");
+    };
+    window.addEventListener("online", check);
+    window.addEventListener("offline", check);
+    return () => {
+      window.removeEventListener("online", check);
+      window.removeEventListener("offline", check);
+    };
+  }, []);
   // A layout effect, so this is false before anything else can run.
   useLayoutEffect(() => {
     live.current = true;
@@ -271,10 +295,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
   const asked = name.replace(/#/g, " ").replace(/[’‘]/g, "'").trim();
   const badNumber = !!number.trim() && !n;
   async function online() {
-    if (navigator.onLine === false)
-      return setNote(
-        "You are offline, so nothing was sent. Cards on this phone can still be matched.",
-      );
+    if (navigator.onLine === false) return setConnected(false);
     const mine = ++question.current;
     const current = () => live.current && question.current === mine;
     setAsking(true);
@@ -341,21 +362,24 @@ export function Identify({ photo, name: typed, catalog, on }) {
     }
   }
   const numbers = parsed.numbers;
-  // Nothing read: both corners, as the place to look. Read somewhere else in the
-  // photo: neither, since they are not where it came from.
+  // The other readings worth naming: not the same digits with a stray letter.
+  const readings = numbers.filter(
+    (x, k) => !k || !x.digits || x.digits !== numbers[0].digits,
+  );
+  // The strip whose text gave the number. Nothing read: both corners, as the
+  // place to look. Read somewhere else in the photo: neither.
+  const from = (reading?.number || []).findIndex((t) =>
+    numbersIn(t).some((x) => x.text === numbers[0]?.text),
+  );
   const side = !numbers.length
-    ? [LEFT, RIGHT]
-    : parsed.numbersIn === "whole"
+    ? CORNERS
+    : parsed.numbersIn === "whole" || from < 0
       ? []
-      : [
-          (reading?.number || [])
-            .slice(-2)
-            .some((t) =>
-              pickNumbers([t, t]).some((x) => x.text === numbers[0].text),
-            )
-            ? RIGHT
-            : LEFT,
-        ];
+      : [NUMBERS[from]];
+  const nameFrom = Math.max(
+    0,
+    (reading?.name || []).findIndex((t) => t.includes(parsed.read || "\n\n")),
+  );
 
   return (
     <section className="panel idPanel" aria-label="Card match">
@@ -383,7 +407,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
         <Strip
           url={photo.url}
           size={reading}
-          box={NAME}
+          box={NAMES[nameFrom]}
           label={
             "Top of your photo, where the name " +
             (parsed.name ? "was read" : "is printed")
@@ -392,18 +416,21 @@ export function Identify({ photo, name: typed, catalog, on }) {
       )}
       {reading && (
         <small>
-          {!parsed.name
-            ? "No name could be read. "
-            : parsed.exact
-              ? "Possibly “" + parsed.name + "”. "
-              : "Read as “" +
-                parsed.read.slice(0, 40) +
-                "”. The closest card name is " +
-                parsed.name +
-                ". "}
-          {parsed.nameIn === "whole" &&
+          {ownName
+            ? "Using the name you entered. "
+            : !parsed.name
+              ? "No name could be read. "
+              : parsed.exact
+                ? "Possibly “" + parsed.name + "”. "
+                : "Read as “" +
+                  parsed.read.slice(0, 40) +
+                  "”. The closest card name is " +
+                  parsed.name +
+                  ". "}
+          {!ownName &&
+            parsed.nameIn === "whole" &&
             "This came from the text of the whole photo, not the top of the card. "}
-          {parsed.name && "Check it against the card."}
+          {!ownName && parsed.name && "Check it against the card."}
         </small>
       )}
       <label>
@@ -439,14 +466,15 @@ export function Identify({ photo, name: typed, catalog, on }) {
         <div className="idSides">
           {side.map((b) => (
             <Strip
-              key={b[0]}
+              key={b.join()}
               url={photo.url}
               size={reading}
               box={b}
               label={
                 "Bottom " +
-                (b === LEFT ? "left" : "right") +
-                " of your photo, where the number is printed"
+                (onRight(b) ? "right" : "left") +
+                " of your photo, where the number " +
+                (numbers.length ? "was read" : "is printed")
               }
             />
           ))}
@@ -455,17 +483,23 @@ export function Identify({ photo, name: typed, catalog, on }) {
       <small id={hint}>
         {badNumber
           ? "That does not look like a card number. "
-          : numbers.length > 1
-            ? "Read as " +
-              numbers
-                .slice(0, 3)
-                .map((x) => x.text)
-                .join(" or ") +
-              ". Check it against the card. "
-            : numbers.length
-              ? "Possibly " + numbers[0].text + ". Check it against the card. "
-              : "No number could be read, so type it in. "}
-        {!badNumber &&
+          : ownNumber
+            ? n
+              ? "Using the number you typed. "
+              : "Type the number. "
+            : readings.length > 1
+              ? "Read as " +
+                readings
+                  .slice(0, 3)
+                  .map((x) => x.text)
+                  .join(" or ") +
+                ". Check it against the card. "
+              : numbers.length
+                ? "Possibly " +
+                  numbers[0].text +
+                  ". Check it against the card. "
+                : "No number could be read, so type it in. "}
+        {!ownNumber &&
           parsed.numbersIn === "whole" &&
           "This came from the text of the whole photo. "}
         It is in small print at the bottom left, like 173/165, or bottom right
@@ -570,27 +604,31 @@ export function Identify({ photo, name: typed, catalog, on }) {
       <button
         type="button"
         className="soft wide"
-        disabled={!asked || badNumber || asking || filling}
+        disabled={!connected || !asked || badNumber || asking || filling}
         onClick={online}
       >
         <Globe />
         <span className="grow">
-          {asking
-            ? "Looking online"
-            : asked
-              ? "Send “" +
-                asked +
-                (n ? "” and “" + n.number : "") +
-                "” to TCGdex"
-              : "Look online"}
+          {!connected
+            ? "Offline: online search unavailable"
+            : asking
+              ? "Looking online"
+              : asked
+                ? "Send “" +
+                  asked +
+                  (n ? "” and “" + n.number : "") +
+                  "” to TCGdex"
+                : "Look online"}
         </span>
       </button>
-      <small>
-        {asked
-          ? "Searches the public TCGdex catalogue, then gets up to " +
-            LOOKUPS +
-            " matching cards with their pictures and finishes. Your photo is not sent."
-          : "Type a name to look online."}
+      <small role="status">
+        {!connected
+          ? "You are offline, so nothing can be sent. Cards on this phone can still be matched."
+          : asked
+            ? "Searches the public TCGdex catalogue, then gets up to " +
+              LOOKUPS +
+              " matching cards with their pictures and finishes. Your photo is not sent."
+            : "Type a name to look online."}
       </small>
       {note && (
         <p className="idWarn" role="status">
