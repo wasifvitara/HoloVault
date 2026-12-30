@@ -146,6 +146,12 @@ public class Main extends Activity {
   // grant a camera can still be opening because of it.
   private static final long CAMERA_GRACE = 3000;
   private static final long CAMERA_OPENING = 10000;
+  // Once one has opened, how long a second id may still be the same start.
+  private static final long CAMERA_SETTLING = 2000;
+  // How long each further step may take to get the camera back.
+  private static final long CAMERA_STEP = 2000;
+  // How long the page opened after that may take to load.
+  private static final long LOAD_LIMIT = 15000;
   private static final long HAPTIC_GAP = 250;
   // Stops the preview even if the page's own function is missing or fails.
   private static final String STOP_CAMERA =
@@ -165,8 +171,8 @@ public class Main extends Activity {
   private Boolean answer;
 
   private final Handler main = new Handler(Looper.getMainLooper());
-  // This page has been given the camera. No camera has been seen to open for
-  // the latest grant yet, and one may until this time.
+  // This page has been given the camera, and one that opens before this time
+  // is taken to be opening because of the latest grant.
   private boolean granted;
   private long openingUntil;
   // Cameras that opened under this page's grant and have been in use ever
@@ -175,26 +181,38 @@ public class Main extends Activity {
   private boolean watching;
   private long checkAt;
   private final Runnable cameraCheck = this::checkCamera;
+  // How far taking the camera back has gone. No page is opened meanwhile: it
+  // would share the stuck renderer and keep it, and the camera, alive.
+  private static final int NOT_ENDING = 0;
+  // The renderer has been told to end, and its page is waiting for that.
+  private static final int RENDERER_ENDING = 1;
+  // It did not say it had, so the page has been closed without it.
+  private static final int PAGE_CLOSED = 2;
+  private int ending = NOT_ENDING;
+  // The next page follows one that was ended, and has yet to prove it loads.
+  private boolean unproven;
+  private long loadAt;
+  private final Runnable loadCheck = this::checkLoad;
   // Android reports every app's use of a camera and does not say whose it is,
-  // so when one opens decides whether it counts as this page's.
+  // so when one opens decides whether it counts as this page's. WebView asks
+  // again for every getUserMedia, so each start of the scanner has a grant
+  // just before it. (Not so a page's applyConstraints, which can reopen the
+  // camera without asking: the scanner must not use it.)
   private final CameraManager.AvailabilityCallback cameras =
     new CameraManager.AvailabilityCallback() {
       public void onCameraAvailable(String id) {
         held.remove(id);
+        settle();
       }
 
       public void onCameraUnavailable(String id) {
-        boolean active = active();
-        // Opened while this app was not in use: another app's, such as the
-        // camera app taking a photo for this one, unless a grant had yet to
-        // take effect.
-        if (
-          !granted ||
-          (!active && SystemClock.elapsedRealtime() >= openingUntil)
-        ) return;
+        // Being the app in use proves nothing: a video call in a corner of the
+        // screen takes its camera back as soon as the scanner stops.
+        long now = SystemClock.elapsedRealtime();
+        if (!granted || now >= openingUntil) return;
         held.add(id);
-        if (active) openingUntil = 0;
-        else expectRelease();
+        openingUntil = Math.min(openingUntil, now + CAMERA_SETTLING);
+        if (!active()) expectRelease(CAMERA_GRACE);
       }
     };
   private long hapticAt = -HAPTIC_GAP;
@@ -253,6 +271,7 @@ public class Main extends Activity {
     ) lock();
     // The page was lost while the app was out of sight.
     if (!locked && web == null) reveal();
+    if (unproven && web != null) expectLoad();
   }
 
   // Prompting waits for this: with another activity still on top, such as the
@@ -319,7 +338,12 @@ public class Main extends Activity {
 
   private boolean showing() {
     return (
-      web != null && started && !locked && !isFinishing() && !isDestroyed()
+      web != null &&
+      ending == NOT_ENDING &&
+      started &&
+      !locked &&
+      !isFinishing() &&
+      !isDestroyed()
     );
   }
 
@@ -453,23 +477,85 @@ public class Main extends Activity {
   // Asks the page to let go of the camera, then checks that it is off.
   private void stopCamera() {
     if (web != null) web.evaluateJavascript(STOP_CAMERA, null);
-    if (!held.isEmpty()) expectRelease();
+    if (!held.isEmpty()) expectRelease(CAMERA_GRACE);
   }
 
   // A check already on its way stands, so nothing can keep putting it off.
-  private void expectRelease() {
+  private void expectRelease(long wait) {
     if (main.hasCallbacks(cameraCheck)) return;
-    checkAt = SystemClock.elapsedRealtime() + CAMERA_GRACE;
-    main.postDelayed(cameraCheck, CAMERA_GRACE);
+    checkAt = SystemClock.elapsedRealtime() + wait;
+    main.postDelayed(cameraCheck, wait);
   }
 
-  // Closing the page takes the camera from it, whatever its scripts are doing.
+  // Takes the camera back one step at a time. Only Android's own word that it
+  // is free counts, never that a step should have worked.
   private void checkCamera() {
-    if (web == null || held.isEmpty() || active()) return;
     // The phone slept through the wait, so news of the camera being let go may
     // still be on its way.
-    if (SystemClock.elapsedRealtime() - checkAt > CAMERA_GRACE) expectRelease();
-    else pageGone();
+    if (SystemClock.elapsedRealtime() - checkAt > CAMERA_GRACE) {
+      expectRelease(CAMERA_STEP);
+    } else if (ending == NOT_ENDING) {
+      if (web == null || held.isEmpty() || active()) return;
+      ending = RENDERER_ENDING;
+      expectRelease(CAMERA_STEP);
+      // Its end arrives in onRenderProcessGone. Closing the page first would
+      // lose that, and with it any way to know the renderer is really gone.
+      if (!endRenderer() && web != null) closePage();
+    } else if (ending == RENDERER_ENDING && web != null) closePage();
+    else if (held.isEmpty()) ended();
+    else quit();
+  }
+
+  // False if there is no separate renderer, or none that can be ended.
+  private boolean endRenderer() {
+    WebViewRenderProcess renderer = web.getWebViewRenderProcess();
+    return renderer != null && renderer.terminate();
+  }
+
+  // Android ends a renderer no page uses. Nothing reports that here, so the
+  // whole step is waited out even if the camera is free sooner.
+  private void closePage() {
+    ending = PAGE_CLOSED;
+    main.removeCallbacks(cameraCheck);
+    expectRelease(CAMERA_STEP);
+    pageGone();
+  }
+
+  // The renderer is known to be gone and the camera to be free.
+  private void settle() {
+    if (
+      ending == RENDERER_ENDING && web == null && held.isEmpty()
+    ) ended();
+  }
+
+  private void ended() {
+    ending = NOT_ENDING;
+    main.removeCallbacks(cameraCheck);
+    unproven = true;
+    if (started && !locked && !isFinishing()) reveal();
+  }
+
+  private void expectLoad() {
+    main.removeCallbacks(loadCheck);
+    loadAt = SystemClock.elapsedRealtime() + LOAD_LIMIT;
+    main.postDelayed(loadCheck, LOAD_LIMIT);
+  }
+
+  // A page that cannot load, perhaps because the old renderer lives on, would
+  // leave the owner with an empty screen.
+  private void checkLoad() {
+    // Out of sight it can wait: onStart begins again.
+    if (web == null || !unproven || !started) return;
+    if (SystemClock.elapsedRealtime() - loadAt > CAMERA_GRACE) expectLoad();
+    else quit();
+  }
+
+  // The last resort. Finishing leaves the process running, and the camera
+  // with it; ending the process takes both away.
+  private void quit() {
+    toast("HoloVault had to close. Open it again to carry on.");
+    finish();
+    android.os.Process.killProcess(android.os.Process.myPid());
   }
 
   private void watchCameras() {
@@ -483,8 +569,17 @@ public class Main extends Activity {
     } catch (RuntimeException e) {}
   }
 
+  private void unwatchCameras() {
+    if (watching) getSystemService(
+      CameraManager.class
+    ).unregisterAvailabilityCallback(cameras);
+    watching = false;
+  }
+
   private void reveal() {
     locked = false;
+    // The cover stays until ended() comes back here.
+    if (ending != NOT_ENDING) return;
     if (web == null) openVault();
     web.setVisibility(View.VISIBLE);
     cover.setVisibility(View.GONE);
@@ -665,6 +760,8 @@ public class Main extends Activity {
           // Can be called more than once for one load.
           if (connected || !url.equals(ROOT + "/index.html")) return;
           connected = true;
+          unproven = false;
+          main.removeCallbacks(loadCheck);
           closeChannel();
           // A reloaded page knows nothing of an export it had started.
           cancelExport();
@@ -813,6 +910,7 @@ public class Main extends Activity {
       }
     );
     web.loadUrl(ROOT + "/index.html");
+    if (unproven) expectLoad();
     reportUnfinished();
   }
 
@@ -838,11 +936,15 @@ public class Main extends Activity {
     // Its file request went with it, so there is nobody to answer.
     photo = false;
     picker = null;
-    // The new page starts without a grant, so a camera still in use, here or
-    // in another app, never closes that one as well.
+    // The new page starts without a grant, so no camera opened from now on
+    // counts as its own.
     granted = false;
-    held.clear();
-    main.removeCallbacks(cameraCheck);
+    // Its renderer went by itself. The camera must still be seen to go.
+    if (ending == NOT_ENDING && !held.isEmpty()) {
+      ending = RENDERER_ENDING;
+      main.removeCallbacks(cameraCheck);
+      expectRelease(CAMERA_STEP);
+    }
     closeChannel();
     cancelExport();
     if (question != null) question.cancel();
@@ -862,7 +964,8 @@ public class Main extends Activity {
     }
     // Out of sight, the memory has only just been taken back: wait until the
     // owner returns. Locked, the page opens after the next unlock.
-    if (started && !locked) reveal();
+    if (ending != NOT_ENDING) settle();
+    else if (started && !locked) reveal();
   }
 
   // The page this belonged to has gone, or another has just loaded.
@@ -1524,10 +1627,18 @@ public class Main extends Activity {
     if (open != null) open.cancel();
     if (question != null) question.cancel();
     main.removeCallbacks(cameraCheck);
-    if (watching) getSystemService(
-      CameraManager.class
-    ).unregisterAvailabilityCallback(cameras);
-    watching = false;
+    main.removeCallbacks(loadCheck);
+    if (held.isEmpty()) unwatchCameras();
+    else {
+      // The process outlives the activity, so the camera could too.
+      if (web != null) endRenderer();
+      main.postDelayed(() -> {
+        if (!held.isEmpty()) android.os.Process.killProcess(
+          android.os.Process.myPid()
+        );
+        unwatchCameras();
+      }, CAMERA_STEP);
+    }
     if (listening) try {
       getSystemService(ConnectivityManager.class).unregisterNetworkCallback(
         network
