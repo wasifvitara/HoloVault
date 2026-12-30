@@ -24,6 +24,15 @@ db.version(2).stores({
   syncstate: "id",
   synclog: "++n",
 });
+// Additive again. Both stores are local to this phone: never backed up, never
+// synced, and safe to lose.
+// checks   what was measured or read from one photo, by photo id and method
+//          version, so the work is not repeated: { id, v, ... }
+// pages    binder pages being scanned and not saved yet: { id, created, ... }
+db.version(3).stores({
+  checks: "id",
+  pages: "id",
+});
 export const starter = seed,
   rates = fx;
 export const DAY = 86400000;

@@ -472,6 +472,7 @@ export async function commitRestore({ session, onProgress } = {}) {
       [
         ...TABLES.map((t) => db[t]),
         db.thumbs,
+        db.checks,
         db.staged,
         db.outbox,
         db.syncrow,
@@ -482,6 +483,9 @@ export async function commitRestore({ session, onProgress } = {}) {
         total = await checkStaged(session);
         for (const t of TABLES) await db[t].clear();
         await db.thumbs.clear();
+        // Worked out from photos that are being replaced. Unsaved binder pages
+        // (db.pages) are not part of the vault and are left alone.
+        await db.checks.clear();
         await db.outbox.clear();
         await db.syncrow.clear();
         await db.synclog.clear();
