@@ -23,6 +23,12 @@ const NONCE = 12;
 const TAG = 16;
 const VAULT = 64;
 
+const encodedLength = (n) => Math.ceil(n / 3) * 4;
+// Characters in the largest envelope sealRow produces, as JSON.stringify writes
+// it. The server's per-item budget must stay above this.
+export const MAX_ROW_ENVELOPE =
+  '{"v":1,"n":"","c":""}'.length + encodedLength(NONCE) + encodedLength(MAX_ROW + TAG);
+
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
 
@@ -51,8 +57,10 @@ export function toBase64(bytes) {
 // Accepts only the exact text toBase64 produces. atob alone also takes
 // whitespace, missing padding and stray trailing bits, which would let an
 // envelope be altered without changing the bytes that are authenticated.
-export function fromBase64(text) {
+// Text too long to hold `max` bytes is refused before anything is allocated.
+export function fromBase64(text, max = Infinity) {
   if (typeof text !== "string" || text.length % 4) fail("invalid", "Bad base64");
+  if (text.length > encodedLength(max)) fail("invalid", "Base64 too long");
   const pad = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
   if (/[^A-Za-z0-9+/]/.test(text.slice(0, text.length - pad)))
     fail("invalid", "Bad base64");
@@ -94,7 +102,7 @@ export async function deriveKek(
     iterations > MAX_ITERATIONS
   )
     fail("invalid", "Bad iteration count");
-  const salt = fromBase64(kdf.salt);
+  const salt = fromBase64(kdf.salt, 32);
   if (salt.length < 16 || salt.length > 32) fail("invalid", "Bad salt");
   const material = await crypto.subtle.importKey(
     "raw",
@@ -112,14 +120,16 @@ export async function deriveKek(
   );
 }
 
-// A wrong key object is a caller's bug and must not be reported as tampering.
-function needKey(key) {
+// A wrong key object, or one without the usage the caller needs, is a caller's
+// bug and must not be reported as tampering.
+function needKey(key, usage) {
   if (key?.algorithm?.name !== "AES-GCM" || key.algorithm.length !== 256)
     fail("invalid", "Bad key");
+  if (!key.usages?.includes(usage)) fail("invalid", "Key cannot " + usage);
 }
 
-function needKeys(keys) {
-  needKey(keys?.enc);
+function needKeys(keys, usage) {
+  needKey(keys?.enc, usage);
   const mac = keys.mac?.algorithm;
   if (mac?.name !== "HMAC" || mac.hash.name !== "SHA-256")
     fail("invalid", "Bad key");
@@ -190,7 +200,7 @@ async function importVault(raw) {
 }
 
 export async function createVaultKeys(kek) {
-  needKey(kek);
+  needKey(kek, "encrypt");
   const raw = crypto.getRandomValues(new Uint8Array(VAULT));
   const nonce = randomNonce();
   const wrapped = toBase64(join(nonce, await seal(kek, "hv1|wrap", nonce, raw)));
@@ -198,10 +208,10 @@ export async function createVaultKeys(kek) {
 }
 
 export async function openVaultKeys(kek, wrapped) {
-  needKey(kek);
+  needKey(kek, "decrypt");
   let raw;
   try {
-    const b = fromBase64(wrapped);
+    const b = fromBase64(wrapped, NONCE + VAULT + TAG);
     if (b.length !== NONCE + VAULT + TAG) fail("tampered");
     raw = await open(kek, "hv1|wrap", b.subarray(0, NONCE), b.subarray(NONCE));
   } catch {
@@ -223,7 +233,7 @@ function toJson(value) {
 }
 
 export async function sealRow(keys, kind, id, payload) {
-  needKeys(keys);
+  needKeys(keys, "encrypt");
   const aad = rowAad(kind, id);
   const plain = enc.encode(toJson(payload));
   if (plain.length > MAX_ROW) fail("invalid", "Row too large");
@@ -233,7 +243,7 @@ export async function sealRow(keys, kind, id, payload) {
 }
 
 export async function openRow(keys, kind, id, envelope) {
-  needKeys(keys);
+  needKeys(keys, "decrypt");
   const aad = rowAad(kind, id);
   if (
     envelope === null ||
@@ -244,8 +254,8 @@ export async function openRow(keys, kind, id, envelope) {
     fail("tampered");
   let nonce, sealed;
   try {
-    nonce = fromBase64(envelope.n);
-    sealed = fromBase64(envelope.c);
+    nonce = fromBase64(envelope.n, NONCE);
+    sealed = fromBase64(envelope.c, MAX_ROW + TAG);
   } catch {
     fail("tampered");
   }
@@ -273,19 +283,21 @@ async function photoNonce(mac, id, bytes) {
 }
 
 export async function sealPhoto(keys, id, bytes) {
-  needKeys(keys);
+  needKeys(keys, "encrypt");
+  if (!keys.mac.usages?.includes("sign")) fail("invalid", "Key cannot sign");
   needId(id);
   if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > MAX_PHOTO)
     fail("invalid", "Bad photo size");
   // A private copy: if the caller changed the buffer between hashing and
-  // encryption, two different photos would be sealed under one nonce.
-  const plain = bytes.slice();
+  // encryption, two different photos would be sealed under one nonce. Not
+  // slice(): on a Node Buffer that is a view of the same memory.
+  const plain = new Uint8Array(bytes);
   const nonce = await photoNonce(keys.mac, id, plain);
   return join(nonce, await seal(keys.enc, "hv1|blob|" + id, nonce, plain));
 }
 
 export async function openPhoto(keys, id, sealed) {
-  needKeys(keys);
+  needKeys(keys, "decrypt");
   needId(id);
   if (
     !(sealed instanceof Uint8Array) ||

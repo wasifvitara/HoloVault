@@ -12,10 +12,14 @@ export const MAX_PHOTOS = 24;
 const bad = (path) => {
   throw new BackupError("invalid", path);
 };
+// Cards and watch rules use catalogue ids, which contain dots.
 const ID = /^[A-Za-z0-9._:-]{1,64}$/;
+// Items and photos: the cloud's own rule, so whatever restores can also sync.
+const ROW_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const JPEG_URL = "data:image/jpeg;base64,";
+const MAX_JPEG_URL = JPEG_URL.length + Math.ceil(MAX_BIN / 3) * 4;
 
 const obj = (v, p) =>
   v && typeof v === "object" && !Array.isArray(v) ? v : bad(p);
@@ -32,6 +36,8 @@ const num = (v, p, min = -1e15, max = 1e15) =>
     ? v
     : bad(p);
 const id = (v, p) => (typeof v === "string" && ID.test(v) ? v : bad(p));
+const rowId = (v, p) =>
+  typeof v === "string" && ROW_ID.test(v) ? v : bad(p);
 // A real calendar date: 2026-11-31 rolls over to December and so differs.
 const date = (v, p) => {
   if (typeof v !== "string" || !DATE.test(v)) bad(p);
@@ -50,7 +56,7 @@ export function isJpeg(bytes) {
 function itemBase(r, p) {
   obj(r, p);
   const out = {
-    id: id(r.id, p + ".id"),
+    id: rowId(r.id, p + ".id"),
     name: str(r.name, 500, p + ".name"),
     category: none(r.category) ? "Other" : str(r.category, 40, p + ".category"),
     ref: none(r.ref) ? "" : str(r.ref, 64, p + ".ref"),
@@ -71,7 +77,7 @@ function itemBase(r, p) {
   if (!none(r.manual)) out.manual = num(r.manual, p + ".manual", 0, 1e9);
   if (r.sold === true) out.sold = true;
   else if (!none(r.sold) && r.sold !== false) bad(p + ".sold");
-  if (!none(r.conflictOf)) out.conflictOf = id(r.conflictOf, p + ".conflictOf");
+  if (!none(r.conflictOf)) out.conflictOf = rowId(r.conflictOf, p + ".conflictOf");
   return out;
 }
 
@@ -81,7 +87,7 @@ function item(r, p) {
   const out = itemBase(r, p);
   if (Object.hasOwn(r, "photos")) bad(p + ".photos");
   out.photoIds = list(r.photoIds ?? [], MAX_PHOTOS, p + ".photoIds").map((x, k) =>
-    id(x, p + ".photoIds." + k),
+    rowId(x, p + ".photoIds." + k),
   );
   if (new Set(out.photoIds).size !== out.photoIds.length) bad(p + ".photoIds");
   return out;
@@ -94,6 +100,8 @@ export function legacyItem(r, p = "items") {
   if (Object.hasOwn(r, "photoIds")) bad(p + ".photoIds");
   const photos = list(r.photos ?? [], MAX_PHOTOS, p + ".photos").map((u, k) => {
     if (typeof u !== "string" || !u.startsWith(JPEG_URL)) bad(p + ".photos." + k);
+    // Before atob, so an oversized photo is never decoded just to be refused.
+    if (u.length > MAX_JPEG_URL) bad(p + ".photos." + k);
     let bytes;
     try {
       const raw = atob(u.slice(JPEG_URL.length));
@@ -112,8 +120,8 @@ export function legacyItem(r, p = "items") {
 function photo(r, p) {
   obj(r, p);
   return {
-    id: id(r.id, p + ".id"),
-    item: id(r.item, p + ".item"),
+    id: rowId(r.id, p + ".id"),
+    item: rowId(r.item, p + ".item"),
     bytes: num(r.bytes, p + ".bytes", 4, MAX_BIN),
     sha256:
       typeof r.sha256 === "string" && HASH.test(r.sha256)

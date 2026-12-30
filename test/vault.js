@@ -348,6 +348,8 @@ export async function forge(name, passphrase, change) {
   const j = [tinyJpeg(1), tinyJpeg(2), tinyJpeg(3)];
   const p = [await pic("p1", "a", j[0]), await pic("p2", "a", j[1]), await pic("p3", "b", j[2])];
   const history = [{ id: "2026-12-01", time: 1, total: 5 }];
+  const cards = [],
+    watch = [];
   const counts = { cards: 0, watch: 0, alerts: 0, meta: 0, history: 1, items: 2, photos: 3 };
   let first = [p[0], j[0], p[1], j[1]];
   const tail = [];
@@ -379,12 +381,24 @@ export async function forge(name, passphrase, change) {
         history.push({ id: new Date(Date.UTC(1900, 0, 1 + n)).toISOString().slice(0, 10), time: 1, total: 1 });
       counts.history = history.length;
     },
+    itemId: (v) => (a.id = p[0].item = p[1].item = v),
+    photoId: (v) => (a.photoIds[0] = p[0].id = v),
+    photoRecordId: (v) => (p[0].id = v),
+    photoRecordItem: (v) => (p[0].item = v),
+    conflictOf: (v) => (a.conflictOf = v),
+    cardId(v) {
+      cards.push({ id: v, name: "Card", set: "Set" });
+      watch.push({ id: v, target: 1, base: 1 });
+      counts.cards = counts.watch = 1;
+    },
     loneSurrogate: () => (a.name = "Pika\ud83d chu"),
   };
   const [kind, value] = [].concat(change);
   await changes[kind](value);
   await writeRecords(name, passphrase, [
     manifest,
+    ...cards.map((c) => row("cards", c)),
+    ...watch.map((w) => row("watch", w)),
     ...history.map((h) => row("history", h)),
     row("items", a),
     ...first,
@@ -404,6 +418,17 @@ export function forgeLegacyPhoto(name, extra) {
     s += btoa(String.fromCharCode.apply(null, bytes.subarray(o, o + 30000)));
   const item = { id: "a", name: "x", photos: ["data:image/jpeg;base64," + s] };
   setFile(name, new TextEncoder().encode(JSON.stringify({ version: 1, items: [item] })));
+}
+// Restores a stored file and counts how often base64 was decoded on the way.
+export async function restoreCountingDecodes(name, options) {
+  const real = globalThis.atob;
+  let decodes = 0;
+  globalThis.atob = (s) => (decodes++, real(s));
+  try {
+    return { ...(await restoreFrom(name, "", options)), decodes };
+  } finally {
+    globalThis.atob = real;
+  }
 }
 // A JSON file that claims a size without occupying it, and records being read.
 export async function restoreHugeLegacy(size) {

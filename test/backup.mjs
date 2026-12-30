@@ -161,6 +161,9 @@ try {
       ["item with a negative cost", text('{"version":1,"items":[{"id":"a","name":"x","cost":-5,"photos":[]}]}'), "invalid"],
       ["item with a non-JPEG photo", text('{"version":1,"items":[{"id":"a","name":"x","photos":["data:image/png;base64,iVBORw0KGgo="]}]}'), "invalid"],
       ["item with a script-like id", text('{"version":1,"items":[{"id":"<img onerror=x>","name":"x","photos":[]}]}'), "invalid"],
+      ["item id with a dot", text('{"version":1,"items":[{"id":"a.1","name":"x","photos":[]}]}'), "invalid"],
+      ["item id with a colon", text('{"version":1,"items":[{"id":"a:1","name":"x","photos":[]}]}'), "invalid"],
+      ["conflict copy of an id with a dot", text('{"version":1,"items":[{"id":"a","name":"x","photos":[],"conflictOf":"a.1"}]}'), "invalid"],
       ["two items sharing an id", text('{"version":1,"items":[{"id":"a","name":"x","photos":[]},{"id":"a","name":"y","photos":[]}]}'), "invalid"],
       ["older item that also lists stored photo ids", text('{"version":1,"items":[{"id":"a","name":"x","photos":[],"photoIds":["p1"]}]}'), "invalid"],
       ["exchange rates with an impossible date", text('{"version":1,"items":[],"meta":[{"id":"rates","date":"2026-02-29","rates":{"EUR":0.6,"USD":0.7}}]}'), "invalid"],
@@ -224,6 +227,13 @@ try {
       ["saleDate", "items.sales.0.date"],
       ["historyDate", "history.id"],
       ["manyHistory", "too many rows in history"],
+      ...["x.1", "x:1"].flatMap((v) => [
+        [["itemId", v], "items.id"],
+        [["photoId", v], "items.photoIds.0"],
+        [["photoRecordId", v], "photo.id"],
+        [["photoRecordItem", v], "photo.item"],
+        [["conflictOf", v], "items.conflictOf"],
+      ]),
     ];
     for (const [change, reason, code = "invalid"] of cases) {
       const label = String(change);
@@ -240,6 +250,24 @@ try {
     assert(good.ok, "control file: " + JSON.stringify(good));
     assert.deepEqual([good.summary.counts.items, good.summary.counts.photos], [2, 3]);
     ok("the same file without the fault restores");
+
+    const catalogue = () =>
+      p.evaluate(async () => {
+        const { db } = await import("/test/vault.js");
+        return [await db.cards.toCollection().primaryKeys(), await db.watch.toCollection().primaryKeys()];
+      });
+    const dotted = "sv03.5-173";
+    await call("forge", "forged", PASS, ["cardId", dotted]);
+    const encrypted = await call("restoreFrom", "forged", PASS);
+    assert(encrypted.ok, JSON.stringify(encrypted));
+    assert.deepEqual(await catalogue(), [[dotted], [dotted]]);
+    await call("wipe");
+    const old = { version: 1, items: [], cards: [{ id: dotted, name: "Card", set: "Set" }], watch: [{ id: dotted, target: 1, base: 1 }] };
+    await call("setFile", "old", Array.from(Buffer.from(JSON.stringify(old))));
+    const legacy = await call("restoreFrom", "old", "");
+    assert(legacy.ok, JSON.stringify(legacy));
+    assert.deepEqual(await catalogue(), [[dotted], [dotted]]);
+    ok("card and watch ids with a dot still restore from both formats");
 
     await call("forge", "forged", PASS, "loneSurrogate");
     assert((await call("restoreFrom", "forged", PASS)).ok);
@@ -343,14 +371,16 @@ try {
     ok("cancel on the final progress step is honoured for encrypted and older backups");
 
     await call("forgeLegacyPhoto", "big", 1);
-    const over = await call("restoreFrom", "big", "");
+    const over = await call("restoreCountingDecodes", "big");
     assert.deepEqual([over.ok, over.at, over.code], [false, "stage", "invalid"], JSON.stringify(over));
     assert(over.message.includes("items.0.photos.0"), over.message);
+    assert.equal(over.decodes, 0, "an oversized photo was decoded before being refused");
     await unchanged(call, before, "oversized legacy photo");
     await call("forgeLegacyPhoto", "big", 0);
-    const at = await call("restoreFrom", "big", "", { stageOnly: true });
+    const at = await call("restoreCountingDecodes", "big", { stageOnly: true });
     assert(at.ok, "photo exactly at the limit: " + JSON.stringify(at));
-    ok("an older photo one byte over the limit is refused, one at the limit is read");
+    assert.equal(at.decodes, 1);
+    ok("an older photo one byte over the limit is refused without being decoded, one at the limit is read");
 
     const limit = 400 * 1048576;
     const huge = await call("restoreHugeLegacy", limit + 1);

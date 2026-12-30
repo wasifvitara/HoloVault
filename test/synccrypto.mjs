@@ -5,6 +5,7 @@ import {
   SyncCryptoError,
   MAX_PHOTO,
   MAX_ROW,
+  MAX_ROW_ENVELOPE,
   newKdf,
   deriveKek,
   createVaultKeys,
@@ -73,6 +74,46 @@ await test("row size limit is exact", async () => {
   await rejects("invalid", () => sealRow(key, "item", "a", fits + "x"));
   // The limit counts bytes, not characters.
   await rejects("invalid", () => sealRow(key, "item", "a", "é".repeat(MAX_ROW / 2)));
+});
+
+// The server's per-item budget: private.limits.max_item_bytes in
+// supabase/migrations. It and MAX_ROW_ENVELOPE must move together, or a row the
+// phone accepts could never be uploaded.
+const SERVER_ITEM_BYTES = 49152;
+await test("the largest row fits the server's budget", async () => {
+  const e = await sealRow(key, "item", "a", "x".repeat(MAX_ROW - 2));
+  const size = Buffer.byteLength(JSON.stringify(e));
+  assert.equal(size, MAX_ROW_ENVELOPE);
+  assert.ok(size <= SERVER_ITEM_BYTES);
+  // The server measures jsonb text, which adds a space after each of the three
+  // colons and two commas.
+  assert.ok(size + 5 <= SERVER_ITEM_BYTES);
+});
+
+await test("oversized server text is refused before it is decoded", async () => {
+  const row = await sealRow(key, "item", "a", payload);
+  const text = (n) => toBase64(new Uint8Array(n));
+  const huge = "A".repeat(8388608);
+  const real = globalThis.atob;
+  let calls = 0;
+  globalThis.atob = (s) => (calls++, real(s));
+  try {
+    for (const salt of [text(34), huge])
+      await rejects("invalid", () => deriveKek(PASS, { ...kdf, salt }, LOW));
+    for (const blob of [text(94), huge])
+      await rejects("passphrase", () => openVaultKeys(kek, blob));
+    for (const n of [text(13), huge])
+      await rejects("tampered", () => openRow(key, "item", "a", { ...row, n }));
+    assert.equal(calls, 0);
+    // The nonce is read first, so only its 16 characters are ever decoded.
+    for (const c of [text(MAX_ROW + 17), huge]) {
+      calls = 0;
+      await rejects("tampered", () => openRow(key, "item", "a", { ...row, c }));
+      assert.equal(calls, 1);
+    }
+  } finally {
+    globalThis.atob = real;
+  }
 });
 
 await test("photo round trips", async () => {
@@ -245,6 +286,16 @@ await test("photo nonces follow id and content", async () => {
   same(await pending, first);
 });
 
+await test("a Buffer changed after sealPhoto starts does not affect the result", async () => {
+  const bytes = bytesOf(5000);
+  const live = Buffer.from(bytes);
+  const pending = sealPhoto(key, "a", live);
+  live.fill(7);
+  const sealed = await pending;
+  same(await openPhoto(key, "a", sealed), bytes);
+  same(sealed, await sealPhoto(key, "a", bytes));
+});
+
 await test("keys are not extractable", async () => {
   const reopened = await openVaultKeys(kek, wrapped);
   for (const k of [kek, key.enc, key.mac, reopened.enc, reopened.mac]) {
@@ -334,6 +385,34 @@ await test("argument validation", async () => {
     await rejects("invalid", () => createVaultKeys(k));
     await rejects("invalid", () => openVaultKeys(k, wrapped));
   }
+});
+
+await test("keys without the needed usage are misuse, not tampering", async () => {
+  const aes = (...usages) =>
+    crypto.subtle.importKey("raw", new Uint8Array(32), "AES-GCM", false, usages);
+  const hmac = (usage) =>
+    crypto.subtle.importKey(
+      "raw", new Uint8Array(32), { name: "HMAC", hash: "SHA-256" }, false, [usage],
+    );
+  const [sealOnly, openOnly] = [await aes("encrypt"), await aes("decrypt")];
+  const [sign, verify] = [await hmac("sign"), await hmac("verify")];
+  const sealer = { enc: sealOnly, mac: sign };
+  const opener = { enc: openOnly, mac: sign };
+  const row = await sealRow(sealer, "item", "a", payload);
+  const photo = await sealPhoto(sealer, "a", bytesOf(9));
+  await rejects("invalid", () => openRow(sealer, "item", "a", row));
+  await rejects("invalid", () => openPhoto(sealer, "a", photo));
+  await rejects("invalid", () => sealRow(opener, "item", "a", payload));
+  await rejects("invalid", () => sealPhoto(opener, "a", bytesOf(9)));
+  await rejects("invalid", () => sealPhoto({ enc: sealOnly, mac: verify }, "a", bytesOf(9)));
+  await rejects("invalid", () => createVaultKeys(openOnly));
+  await rejects("invalid", () => openVaultKeys(sealOnly, wrapped));
+  // With the right usage the same input opens, and damage is still tampering.
+  assert.deepEqual(await openRow(opener, "item", "a", row), payload);
+  same(await openPhoto(opener, "a", photo), bytesOf(9));
+  const c = toBase64(flip(fromBase64(row.c), 0));
+  await rejects("tampered", () => openRow(opener, "item", "a", { ...row, c }));
+  await rejects("tampered", () => openPhoto(opener, "a", flip(photo, 20)));
 });
 
 await test("interoperates with Node's own AES-256-GCM, PBKDF2 and HMAC", async () => {
