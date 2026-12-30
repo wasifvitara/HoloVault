@@ -213,10 +213,14 @@ export async function exportBackup(
     const receipt = await sink.close();
     return { counts, missing, damaged, repaired, ...receipt };
   } catch (e) {
-    const error = normalise(e);
+    let error = normalise(e);
     try {
       if ((await sink.abort?.())?.left) error.left = true;
-    } catch {}
+    } catch (aborting) {
+      // The destination never answered the abort, so nobody knows what state
+      // the file is in. That is what the owner needs to hear.
+      if (aborting?.code === "unconfirmed") error = aborting;
+    }
     throw error;
   } finally {
     running--;

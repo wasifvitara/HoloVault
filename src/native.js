@@ -10,15 +10,22 @@
 //   any step                             <- export:<sid>:error:<reason>[:left]
 // n counts from 0 and each chunk waits for its ack. cancelled, done, aborted
 // and error end the session. ":left" means a file this export created could not
-// be deleted, so an incomplete one may remain in the chosen folder.
+// be deleted, so an incomplete one may remain in the chosen folder. Only that
+// reply sets `left` on an error or an abort() result.
+// If the end or an abort goes unanswered, or Android's done is not the answer
+// expected, JS cannot tell whether a complete file was saved. That is
+// BackupError("unconfirmed"), never "failed" and never with `left`.
 // Reasons: name, busy, open, exists (the chosen file already has content and
 // was not touched), bad, sequence, data, size, queue, space, io, verify.
 // Android ignores commands for a session that is not current, except a begin,
 // which it refuses with "busy" while another export is open.
 //
 // Security settings:
-//   -> security:get                  <- security:state:<json>
-//   -> security:set:<json>           <- security:state:<json>
+//   -> security:get:<rid>            <- security:state:<rid>:<json>
+//   -> security:set:<rid>:<json>     <- security:state:<rid>:<json>
+// <rid> is 16 lowercase hex characters that JS picks at random for each
+// request. Only the reply with the same one answers it, so a late reply to a
+// request that timed out is ignored. Android ignores a request without one.
 // State is {"lock":60,"screenshots":false,"secure":true}. lock is in seconds:
 // 0, 60, 300, or -1 for only on a fresh start. An invalid change is ignored
 // and still answered with the state in force.
@@ -52,34 +59,38 @@ export function subscribe(fn) {
   return () => listeners.delete(listen);
 }
 
-const STATE = "security:state:";
-let asking = Promise.resolve();
+const randomHex = (bytes) =>
+  Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+
 // Reads the security settings, or applies `change` ({ lock, screenshots })
-// first, and resolves with the state Android replies with. Replies carry no
-// request ID, so calls run one at a time.
+// first, and resolves with the state Android replies with.
 export function security(change, ms = 5000) {
-  const ask = () =>
-    new Promise((resolve, reject) => {
-      if (!port) return reject(new Error("Android bridge unavailable"));
-      const stop = subscribe((text) => {
-        if (!text.startsWith(STATE)) return;
-        clearTimeout(timer);
-        stop();
-        try {
-          resolve(JSON.parse(text.slice(STATE.length)));
-        } catch (e) {
-          reject(e);
-        }
-      });
-      const timer = setTimeout(() => {
-        stop();
-        reject(new Error("Android did not respond"));
-      }, ms);
-      post(change ? "security:set:" + JSON.stringify(change) : "security:get");
+  return new Promise((resolve, reject) => {
+    if (!port) return reject(new Error("Android bridge unavailable"));
+    const id = randomHex(8);
+    const head = "security:state:" + id + ":";
+    const stop = subscribe((text) => {
+      if (!text.startsWith(head)) return;
+      clearTimeout(timer);
+      stop();
+      try {
+        resolve(JSON.parse(text.slice(head.length)));
+      } catch (e) {
+        reject(e);
+      }
     });
-  const answer = asking.then(ask);
-  asking = answer.catch(() => {});
-  return answer;
+    const timer = setTimeout(() => {
+      stop();
+      reject(new Error("Android did not respond"));
+    }, ms);
+    post(
+      change
+        ? "security:set:" + id + ":" + JSON.stringify(change)
+        : "security:get:" + id,
+    );
+  });
 }
 
 function base64(bytes) {
@@ -93,11 +104,6 @@ function base64(bytes) {
 export const inApp = () =>
   globalThis.location?.hostname === "appassets.androidplatform.net";
 
-const newSession = () =>
-  Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-
 // The reply that ends a session early, as an error.
 function failure(text) {
   if (text === "cancelled") return new BackupError("cancelled");
@@ -110,11 +116,14 @@ function failure(text) {
   return e;
 }
 
+const unconfirmed = (message) => new BackupError("unconfirmed", message);
+
 let exporting = false;
 
 // A backup sink that streams to a document the owner picks in the system
 // file dialog. Android re-reads the finished file and compares hashes.
-// abort() resolves with { left }, true when an incomplete file may remain.
+// abort() resolves with { left }, true when Android says an incomplete file may
+// remain, and rejects with "unconfirmed" when the outcome is not known.
 export async function nativeSink(
   name,
   { signal, openMs = 600000, ackMs = 60000, doneMs = 300000, abortMs = 10000 } = {},
@@ -123,7 +132,7 @@ export async function nativeSink(
   if (exporting) throw new BackupError("busy", "Another export is still running");
   if (signal?.aborted) throw new BackupError("cancelled");
   exporting = true;
-  const head = "export:" + newSession() + ":";
+  const head = "export:" + randomHex(16) + ":";
   let waiting = null, // the one reply expected next
     fault = null, // a failure that arrived while nothing was waiting
     over = false,
@@ -156,13 +165,11 @@ export async function nativeSink(
     } else if (text.startsWith("done:")) {
       // Android has let go of the file, so nothing can delete it any more.
       finish();
-      if (answered) return answered({ left: true });
+      if (answered) return answered(null);
       try {
-        if (!waiting) throw new BackupError("failed", "Android finished early");
         settle(null, waiting.match(text));
-      } catch (e) {
-        e.left = true;
-        settle(e);
+      } catch {
+        settle(unconfirmed("Android's confirmation was not the one expected"));
       }
     } else if (!answered)
       try {
@@ -175,13 +182,13 @@ export async function nativeSink(
 
   // Sends one command and waits for the reply that `match` accepts. match
   // throws for any other: a repeated or stray reply never stands in for it.
-  const ask = (command, match, ms) =>
+  const ask = (command, match, ms, late = "failed") =>
     new Promise((resolve, reject) => {
       if (fault) return reject(fault);
       if (over || aborting || waiting)
         return reject(new BackupError("failed", "Export is not ready"));
       const timer = setTimeout(
-        () => settle(new BackupError("failed", "Android did not respond")),
+        () => settle(new BackupError(late, "Android did not respond")),
         ms,
       );
       waiting = { match, resolve, reject, timer };
@@ -190,16 +197,16 @@ export async function nativeSink(
 
   const abort = () => {
     if (over) return aborting || Promise.resolve({ left: false });
-    return (aborting ||= new Promise((resolve) => {
+    return (aborting ||= new Promise((resolve, reject) => {
       settle(new BackupError("cancelled"));
       const timer = setTimeout(() => {
         finish();
-        // No answer, so nobody knows whether the file was deleted.
-        resolve({ left: true });
+        reject(unconfirmed("Android did not confirm the cancel"));
       }, abortMs);
       answered = (r) => {
         clearTimeout(timer);
-        resolve(r);
+        if (r) resolve(r);
+        else reject(unconfirmed("Android finished before the cancel"));
       };
       post(head + "abort");
     }));
@@ -248,6 +255,7 @@ export async function nativeSink(
           return { bytes, sha256: hash, verified: true };
         },
         doneMs,
+        "unconfirmed",
       );
     },
     abort,

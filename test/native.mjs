@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 const page = new EventTarget();
 globalThis.window = page;
-const { nativeSink, hasNative, inApp } = await import("../src/native.js");
+const { nativeSink, hasNative, inApp, security } = await import("../src/native.js");
 
 const NAME = "HoloVault-2026-01-02.hvault";
 const HASH = "ab".repeat(32);
@@ -12,6 +12,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 let passed = 0;
 async function test(name, run) {
   sent.length = 0;
+  asked.length = 0;
   android = () => {};
   try {
     await run();
@@ -26,8 +27,11 @@ async function test(name, run) {
 // Every message JS sends, split up. `android` decides how to answer.
 const sent = [];
 let android = () => {};
+// Security requests, kept apart from the export commands.
+const asked = [];
 const port = {
   postMessage(text) {
+    if (text.startsWith("security:")) return void asked.push(text);
     const m = /^export:([0-9a-f]{32}):([a-z]+)(?::(.*))?$/.exec(text);
     assert(m, "message without a session: " + text);
     const c = { sid: m[1], verb: m[2], rest: m[3] };
@@ -176,9 +180,9 @@ await test("close accepts only the right size and a lowercase digest", async () 
     const sink = await nativeSink(NAME, FAST);
     await sink.write(bytes(60));
     const e = await failure(sink.close());
-    assert.equal(e.code, "failed", done);
-    // Android already let go of the file.
-    assert.equal(e.left, true);
+    // Android already let go of the file, which may well be complete.
+    assert.equal(e.code, "unconfirmed", done);
+    assert.equal(e.left, undefined);
   }
 });
 
@@ -234,14 +238,61 @@ await test("cancelling at the open step sends an abort", async () => {
   assert.equal(verbs(), "begin abort");
 });
 
-await test("abort reports a file that may remain", async () => {
-  for (const answer of [(c) => say(c.sid, "aborted:left"), () => {}]) {
-    android = good({ abort: answer });
-    const sink = await nativeSink(NAME, FAST);
-    await sink.write(bytes(60));
-    assert.deepEqual(await sink.abort(), { left: true });
-  }
+await test("abort reports a file only when Android says one is left", async () => {
+  android = good({ abort: (c) => say(c.sid, "aborted:left") });
+  const sink = await nativeSink(NAME, FAST);
+  await sink.write(bytes(60));
+  assert.deepEqual(await sink.abort(), { left: true });
+  android = good({ end: (c) => say(c.sid, "error:verify:left") });
+  const bad = await nativeSink(NAME, FAST);
+  await bad.write(bytes(60));
+  const e = await failure(bad.close());
+  assert.equal(e.code, "failed");
+  assert.equal(e.left, true);
+});
+
+await test("an unanswered abort is unconfirmed", async () => {
+  android = good({ abort: () => {} });
+  const sink = await nativeSink(NAME, FAST);
+  await sink.write(bytes(60));
+  const e = await failure(sink.abort());
+  assert.equal(e.code, "unconfirmed");
+  assert.equal(e.left, undefined);
+  // The same at the open step.
+  android = () => {};
+  const open = await failure(nativeSink(NAME, FAST));
+  assert.equal(open.code, "unconfirmed");
+  assert.equal(open.left, undefined);
   // The bridge is free again even when Android never answered.
+  android = good();
+  await (await nativeSink(NAME, FAST)).abort();
+});
+
+await test("a late done after the timeout is unconfirmed", async () => {
+  // Before the caller aborts: nothing is left to abort.
+  android = good({ end: () => {} });
+  let sink = await nativeSink(NAME, FAST);
+  await sink.write(bytes(60));
+  let e = await failure(sink.close());
+  assert.equal(e.code, "unconfirmed");
+  assert.equal(e.left, undefined);
+  say(sent[0].sid, "done:60:" + HASH);
+  assert.deepEqual(await sink.abort(), { left: false });
+  assert.equal(verbs(), "begin chunk end");
+  assert.equal(e.left, undefined);
+
+  // In answer to the abort.
+  android = good({
+    end: () => {},
+    abort: (c) => say(c.sid, "done:60:" + HASH),
+  });
+  sink = await nativeSink(NAME, FAST);
+  await sink.write(bytes(60));
+  assert.equal(await code(sink.close()), "unconfirmed");
+  e = await failure(sink.abort());
+  assert.equal(e.code, "unconfirmed");
+  assert.equal(e.left, undefined);
+
   android = good();
   await (await nativeSink(NAME, FAST)).abort();
 });
@@ -255,6 +306,40 @@ await test("abort after close sends nothing", async () => {
   await sink.abort();
   await tick();
   assert.equal(verbs(), "");
+});
+
+const STATE = { lock: 60, screenshots: false, secure: true };
+const reply = (id, state) =>
+  port.onmessage({ data: "security:state:" + id + ":" + JSON.stringify(state) });
+const idOf = (text) => /^security:(?:get|set):([0-9a-f]{16})(?::|$)/.exec(text)[1];
+
+await test("only a security reply with the request's id is accepted", async () => {
+  const change = { lock: 300 };
+  const answer = security(change, 40);
+  const id = idOf(asked[0]);
+  assert.equal(asked[0], "security:set:" + id + ":" + JSON.stringify(change));
+  reply("0".repeat(16), { ...STATE, lock: 0 });
+  port.onmessage({ data: "security:state:" + JSON.stringify(STATE) });
+  await tick();
+  reply(id, { ...STATE, lock: 300 });
+  assert.deepEqual(await answer, { ...STATE, lock: 300 });
+});
+
+await test("a late security reply does not answer the next request", async () => {
+  await failure(security(undefined, 10));
+  const old = idOf(asked[0]);
+  assert.equal(asked[0], "security:get:" + old);
+  const next = security(undefined, 40);
+  const id = idOf(asked[1]);
+  assert.notEqual(id, old);
+  reply(old, { ...STATE, lock: 0 });
+  await tick();
+  reply(id, STATE);
+  assert.deepEqual(await next, STATE);
+  // Nor does it stand in for a reply that never comes.
+  const last = security(undefined, 10);
+  reply(old, STATE);
+  assert.match((await failure(last)).message, /did not respond/);
 });
 
 console.log("native bridge tests passed: " + passed);

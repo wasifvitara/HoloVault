@@ -3,6 +3,8 @@ package app.holovault.personal;
 import android.app.*;
 import android.app.job.*;
 import android.content.*;
+import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.hardware.biometrics.*;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -10,6 +12,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.system.ErrnoException;
 import android.system.OsConstants;
 import android.util.Base64;
@@ -30,7 +33,10 @@ public class Main extends Activity {
 
   static final String ROOT = "https://appassets.androidplatform.net";
   WebView web;
+  // The port to the current page. A callback from any other port is ignored.
   WebMessagePort channel;
+  // The current page load already has its channel.
+  private boolean connected;
   ValueCallback<Uri[]> picker;
   File capture;
 
@@ -49,6 +55,8 @@ public class Main extends Activity {
   private static class Export {
 
     final String id;
+    // The file name JS asked for. The owner may have saved under another.
+    final String name;
     // The save dialog's request code while it is open, otherwise 0. UI thread.
     int dialog;
     // The end command has arrived, so only an abort may follow. UI thread.
@@ -63,10 +71,13 @@ public class Main extends Activity {
     Uri uri;
     OutputStream out;
     boolean wrote, discarded, left;
+    // The document's own name, once looked up.
+    String label;
     long next, bytes;
 
-    Export(String id) {
+    Export(String id, String name) {
       this.id = id;
+      this.name = name;
     }
   }
 
@@ -74,12 +85,17 @@ public class Main extends Activity {
   // The current export. Changed only on the UI thread, so work queued for an
   // earlier one can neither answer a later one nor touch its file.
   private volatile Export export;
+  // An export in this process is still writing or cleaning up, perhaps for an
+  // activity that is already gone, so its record is not yet a leftover.
+  private static volatile boolean writing;
   private int dialogs;
 
   private final Set<String> hosts = new HashSet<>(
     Arrays.asList("api.tcgdex.net", "assets.tcgdex.net", "api.frankfurter.dev")
   );
-  private boolean online;
+  // Assumed until Android says otherwise, so a failed check blocks nothing.
+  private boolean online = true;
+  private boolean listening;
   private final ConnectivityManager.NetworkCallback network =
     new ConnectivityManager.NetworkCallback() {
       public void onAvailable(Network n) {
@@ -119,13 +135,16 @@ public class Main extends Activity {
     if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
     allowScreenshots(security().getBoolean("screenshots", false));
     allowCloud();
-    ConnectivityManager net = getSystemService(ConnectivityManager.class);
-    // The callback says nothing when the app starts without a connection.
-    online = net.getActiveNetwork() != null;
-    net.registerDefaultNetworkCallback(
-      network,
-      new Handler(Looper.getMainLooper())
-    );
+    try {
+      getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(
+        network,
+        new Handler(Looper.getMainLooper())
+      );
+      listening = true;
+    } catch (RuntimeException e) {}
+    // After registering, so no change falls between the two. The callback
+    // says nothing when the app starts without a connection.
+    checkOnline();
     cover = new View(this);
     cover.setBackgroundColor(0xff0c0e12);
     cover.setContentDescription("HoloVault is locked. Tap to unlock.");
@@ -162,6 +181,7 @@ public class Main extends Activity {
   // permission dialog, Android would cancel the prompt straight away.
   protected void onResume() {
     super.onResume();
+    checkOnline();
     if (locked && prompt == null) unlock();
   }
 
@@ -330,17 +350,25 @@ public class Main extends Activity {
           return new WebResourceResponse("text/plain", "utf-8", null);
         }
 
+        public void onPageStarted(WebView v, String url, Bitmap icon) {
+          connected = false;
+        }
+
         public void onPageFinished(WebView v, String url) {
-          if (!url.equals(ROOT + "/index.html")) return;
+          // Can be called more than once for one load.
+          if (connected || !url.equals(ROOT + "/index.html")) return;
+          connected = true;
+          closeChannel();
           // A reloaded page knows nothing of an export it had started.
           cancelExport();
           setOnline(online);
           WebMessagePort[] ports = v.createWebMessageChannel();
-          channel = ports[0];
-          channel.setWebMessageCallback(
+          WebMessagePort mine = ports[0];
+          channel = mine;
+          mine.setWebMessageCallback(
             new WebMessagePort.WebMessageCallback() {
               public void onMessage(WebMessagePort p, WebMessage m) {
-                handle(m.getData());
+                if (mine == channel) handle(m.getData());
               }
             }
           );
@@ -460,6 +488,15 @@ public class Main extends Activity {
       }
     );
     web.loadUrl(ROOT + "/index.html");
+    reportUnfinished();
+  }
+
+  private void closeChannel() {
+    WebMessagePort old = channel;
+    channel = null;
+    if (old != null) try {
+      old.close();
+    } catch (IllegalStateException e) {}
   }
 
   void handle(String msg) {
@@ -503,19 +540,50 @@ public class Main extends Activity {
     if (json.length() <= MAX_WATCH) try {
       JSONTokener in = new JSONTokener(json);
       Object o = in.nextValue();
-      if (o instanceof JSONArray && in.nextClean() == 0) return o.toString();
+      if (o instanceof JSONArray && in.nextClean() == 0) {
+        JSONArray list = (JSONArray) o;
+        for (int j = 0; j < list.length(); j++) if (
+          !watchable(list.opt(j))
+        ) return "[]";
+        return list.toString();
+      }
     } catch (JSONException | StackOverflowError e) {}
     return "[]";
   }
 
-  // Protocol: see src/native.js. Always answers with the state in force.
+  private static boolean watchable(Object entry) {
+    if (!(entry instanceof JSONObject)) return false;
+    JSONObject w = (JSONObject) entry;
+    Object id = w.opt("id");
+    return (
+      id instanceof String &&
+      ((String) id).matches("[A-Za-z0-9._-]{2,64}") &&
+      amount(w.opt("target")) &&
+      amount(w.opt("base"))
+    );
+  }
+
+  private static boolean amount(Object v) {
+    if (!(v instanceof Number)) return false;
+    double d = ((Number) v).doubleValue();
+    return Double.isFinite(d) && d >= 0;
+  }
+
+  // Protocol: see src/native.js. Answers every well-formed request with the
+  // state in force, under the request's own id.
   private void handleSecurity(String msg) {
-    if (msg.startsWith("security:set:")) setSecurity(msg.substring(13));
-    else if (!msg.equals("security:get")) return;
+    boolean set = msg.startsWith("security:set:");
+    if (!set && !msg.startsWith("security:get:")) return;
+    if (set ? !msg.startsWith(":", 29) : msg.length() != 29) return;
+    String id = msg.substring(13, 29);
+    if (!id.matches("[0-9a-f]{16}")) return;
+    if (set) setSecurity(msg.substring(30));
     if (channel == null) return;
     channel.postMessage(
       new WebMessage(
-        "security:state:{\"lock\":" +
+        "security:state:" +
+          id +
+          ":{\"lock\":" +
           lockAfter() +
           ",\"screenshots\":" +
           security().getBoolean("screenshots", false) +
@@ -573,33 +641,36 @@ public class Main extends Activity {
 
   // Protocol: see src/native.js.
   private void handleExport(String msg) {
-    if (!msg.startsWith(":", 39)) return;
+    if (msg.length() < 39) return;
     String id = msg.substring(7, 39);
     Export s = export;
     if (s == null || !s.id.equals(id)) {
       if (
         msg.length() <= MAX_EXPORT &&
-        msg.startsWith("begin:", 40) &&
+        msg.startsWith(":begin:", 39) &&
         id.matches("[0-9a-f]{32}")
       ) beginExport(id, msg.substring(46));
       return;
     }
-    if (msg.startsWith("abort", 40) && msg.length() == 45) {
+    if (msg.startsWith(":abort", 39) && msg.length() == 45) {
       cancelExport();
       return;
     }
     if (s.failed) return;
-    boolean chunk = msg.startsWith("chunk:", 40);
-    boolean end = msg.startsWith("end:", 40);
-    int split = chunk ? msg.indexOf(':', 46) : msg.length();
-    String number =
-      split < 0 || split > 65 ? "" : msg.substring(chunk ? 46 : 44, split);
+    boolean chunk = msg.startsWith(":chunk:", 39);
+    boolean end = msg.startsWith(":end:", 39);
+    // The number runs from `from` to `split`. Nothing is cut out of the
+    // message until both are known to be inside it.
+    int from = chunk ? 46 : 44;
+    int split = chunk ? msg.indexOf(':', from) : msg.length();
     if (msg.length() > MAX_EXPORT) refuse(s, "size");
     else if (
       s.ending ||
       s.dialog != 0 ||
       !(chunk || end) ||
-      !number.matches("[0-9]{1,15}")
+      split <= from ||
+      split - from > 15 ||
+      !msg.substring(from, split).matches("[0-9]+")
     ) refuse(s, "bad");
     else if (chunk && s.queued.incrementAndGet() > MAX_QUEUED) refuse(
       s,
@@ -607,7 +678,7 @@ public class Main extends Activity {
     );
     else {
       s.ending = end;
-      long n = Long.parseLong(number);
+      long n = Long.parseLong(msg.substring(from, split));
       io.execute(() -> exportStep(s, n, chunk ? msg.substring(split + 1) : null)
       );
     }
@@ -647,7 +718,7 @@ public class Main extends Activity {
       send(id, "error:open");
       return;
     }
-    Export s = new Export(id);
+    Export s = new Export(id, name);
     s.dialog = request;
     export = s;
   }
@@ -745,7 +816,11 @@ public class Main extends Activity {
       failExport(s, "size");
       return;
     }
-    s.wrote = true;
+    if (!s.wrote) {
+      writing = true;
+      remember(s);
+      s.wrote = true;
+    }
     s.out.write(data);
     s.hash.update(data);
     s.bytes += data.length;
@@ -776,6 +851,9 @@ public class Main extends Activity {
       failExport(s, "verify");
       return;
     }
+    // Before anyone is told: a complete backup must never be called unfinished.
+    forget();
+    writing = false;
     String hex = String.format(
       Locale.ROOT,
       "%064x",
@@ -828,7 +906,61 @@ public class Main extends Activity {
       s.out.close();
     } catch (Exception e) {}
     s.left = s.uri != null && !(s.wrote && delete(s.uri));
+    if (s.wrote) {
+      // Recorded again on failure: a cancel can follow the final check, which
+      // has already cleared the record.
+      if (s.left) remember(s);
+      else forget();
+      writing = false;
+    }
     return s.left;
+  }
+
+  private SharedPreferences exports() {
+    return getSharedPreferences("exports", MODE_PRIVATE);
+  }
+
+  // The io thread waits for the disk in both: the process may die at any time.
+  private void remember(Export s) {
+    if (s.label == null) s.label = displayName(s);
+    exports().edit().putString("unfinished", s.label).commit();
+  }
+
+  private void forget() {
+    exports().edit().remove("unfinished").commit();
+  }
+
+  private String displayName(Export s) {
+    try (
+      Cursor c = getContentResolver().query(
+        s.uri,
+        new String[] { OpenableColumns.DISPLAY_NAME },
+        null,
+        null,
+        null
+      )
+    ) {
+      if (c != null && c.moveToFirst() && !c.isNull(0)) {
+        String name = c.getString(0).replaceAll("\\p{Cntrl}", " ").trim();
+        if (name.length() > 60) name = name.substring(0, 60) + "\u2026";
+        if (!name.isEmpty()) return name;
+      }
+    } catch (Exception e) {}
+    return s.name;
+  }
+
+  // Called once the vault first opens, so the message is neither shown to
+  // someone who cannot unlock it nor lost behind the unlock prompt. The access
+  // granted to the file has gone by now, so the owner has to delete it.
+  private void reportUnfinished() {
+    if (writing) return;
+    String name = exports().getString("unfinished", null);
+    if (name == null) return;
+    // Android shows two lines of a toast, so the name comes first.
+    toast(
+      "Delete " + name + ": an unfinished backup may remain where you saved it."
+    );
+    exports().edit().remove("unfinished").apply();
   }
 
   private boolean delete(Uri uri) {
@@ -855,11 +987,16 @@ public class Main extends Activity {
   // Reads the cloud host, if this build has one. Anything else is ignored.
   private void allowCloud() {
     try (InputStream in = getAssets().open("cloud.txt")) {
-      byte[] b = new byte[100];
+      // One more than allowed, to notice a longer file.
+      byte[] b = new byte[101];
       int n = 0;
       for (int k; n < b.length && (k = in.read(b, n, b.length - n)) > 0; ) n +=
         k;
-      String host = new String(b, 0, n, StandardCharsets.US_ASCII).trim();
+      if (n == b.length) return;
+      String host = new String(b, 0, n, StandardCharsets.US_ASCII).replaceAll(
+        "^\\s+|\\s+$",
+        ""
+      );
       if (host.matches("[a-z0-9]{20}\\.supabase\\.co")) hosts.add(host);
     } catch (IOException e) {}
   }
@@ -869,6 +1006,14 @@ public class Main extends Activity {
   private void setOnline(boolean now) {
     online = now;
     if (web != null && !isDestroyed()) web.setNetworkAvailable(now);
+  }
+
+  private void checkOnline() {
+    try {
+      setOnline(
+        getSystemService(ConnectivityManager.class).getActiveNetwork() != null
+      );
+    } catch (RuntimeException e) {}
   }
 
   private static MessageDigest sha256() {
@@ -978,12 +1123,15 @@ public class Main extends Activity {
     prompt = null;
     if (open != null) open.cancel();
     if (question != null) question.cancel();
-    getSystemService(ConnectivityManager.class).unregisterNetworkCallback(
-      network
-    );
+    if (listening) try {
+      getSystemService(ConnectivityManager.class).unregisterNetworkCallback(
+        network
+      );
+    } catch (RuntimeException e) {}
+    listening = false;
     cancelExport();
     io.shutdown();
-    if (channel != null) channel.close();
+    closeChannel();
     if (web != null) web.destroy();
     capture.delete();
     super.onDestroy();
