@@ -19,10 +19,8 @@ export function Sheet({ title, close, children, kind }) {
     const distance = e.clientY - start.current;
     start.current = null;
     const el = sheet.current;
-    if (distance > 84 && e.type === "pointerup") {
-      close();
-      return;
-    }
+    // A refused close leaves the sheet open, so it must not stay dragged down.
+    if (distance > 84 && e.type === "pointerup" && close() !== false) return;
     el.style.translate = "";
     if (!reduce())
       el.animate(

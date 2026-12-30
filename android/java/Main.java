@@ -311,6 +311,11 @@ public class Main extends Activity {
           WebResourceRequest req
         ) {
           Uri u = req.getUrl();
+          // The page starts itself again after a restore.
+          if (
+            req.isForMainFrame() &&
+            (ROOT + "/index.html").equals(u.toString())
+          ) return false;
           if (
             req.hasGesture() &&
             req.isForMainFrame() &&

@@ -1,6 +1,13 @@
 // Photo handling: capture crops, thumbnails, and the move of 0.2 inline photos
 // into the photos table. Browser only (canvas).
-import { db, uid, revision, writeItem, writeItems } from "./data";
+import {
+  db,
+  uid,
+  revision,
+  writeItem,
+  writeItems,
+  PhotoListError,
+} from "./data";
 import { sha256hex } from "./hvb.js";
 
 const encode = (canvas, quality) =>
@@ -106,7 +113,8 @@ async function prepare(item, pics) {
         ? undefined
         : rows[0].blob
           ? { photo: rows[0].id, blob: await thumbOf(rows[0].blob) }
-          : undefined;
+          : // No image for the new first photo yet: show none until it arrives.
+            null;
   }
   return { row, rows, thumb };
 }
@@ -114,19 +122,42 @@ async function prepare(item, pics) {
 // pics: the item's complete ordered photo list, [{ id, blob, row? }], or null
 // to save the fields only and leave its photos exactly as stored.
 // from: the revision the edit started from (by default the one the item
-// carries), or "new". Throws StaleItemError if the stored item has moved on.
+// carries), or "new". Throws StaleItemError if the stored item has moved on,
+// and PhotoListError for a photo list while the item still has inline photos.
 export async function saveItem(item, pics, { from = revision(item) } = {}) {
   if (!pics) return writeItem(item, null, undefined, { from });
+  if (Array.isArray(item.photos)) throw new PhotoListError("inline", item.id);
   const { row, rows, thumb } = await prepare(item, pics);
   await writeItem(row, rows, thumb, { from });
 }
 
 // The owner's version of an item that changed or was deleted underneath them,
 // stored beside it. "Needs review" keeps the copy out of portfolio totals.
+// Resolves with the copy's id and `left`, how many photos it could not include
+// because this phone does not hold their image: under a new id none would come.
 export async function saveCopy(item, pics) {
-  if (!pics) pics = await photosOf((await db.items.get(item.id)) || item);
   const id = uid();
-  const copies = pics.map((p) => {
+  const copy = {
+    ...item,
+    id,
+    // Backups accept names up to 500 characters.
+    name: item.name.slice(0, 493) + " (copy)",
+    auth: "Needs review",
+  };
+  if (!pics && Array.isArray(item.photos)) {
+    // The copy keeps the inline originals; upkeep moves and verifies them.
+    delete copy.photoIds;
+    await saveItem(copy, null, { from: "new" });
+    return { id, left: 0 };
+  }
+  let total = pics?.length;
+  if (!pics) {
+    const source = (await db.items.get(item.id)) || item;
+    pics = await photosOf(source);
+    total = (source.photos || source.photoIds || []).length;
+  }
+  const held = pics.filter((p) => p.blob);
+  const copies = held.map((p) => {
     const photo = uid();
     return {
       id: photo,
@@ -134,18 +165,8 @@ export async function saveCopy(item, pics) {
       row: p.row && { ...p.row, id: photo, item: id },
     };
   });
-  await saveItem(
-    {
-      ...item,
-      id,
-      // Backups accept names up to 500 characters.
-      name: item.name.slice(0, 493) + " (copy)",
-      auth: "Needs review",
-    },
-    copies,
-    { from: "new" },
-  );
-  return id;
+  await saveItem(copy, copies, { from: "new" });
+  return { id, left: total - held.length };
 }
 
 export async function addItems(list) {
@@ -202,11 +223,24 @@ export async function moveInline(id) {
   });
 }
 
+// The item's own photo rows in photoIds order, or null unless the rows it owns
+// are exactly the ones it lists, each once.
+async function ownRows(it) {
+  const rows = await db.photos.where("item").equals(it.id).toArray();
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const listed = it.photoIds.map((k) => byId.get(k));
+  return listed.every(Boolean) &&
+    new Set(it.photoIds).size === listed.length &&
+    rows.length === listed.length
+    ? listed
+    : null;
+}
+
 export async function confirmMove(id) {
   const it = await db.items.get(id);
   if (!it || !Array.isArray(it.photos) || !it.photoIds) return true;
-  const stored = await db.photos.bulkGet(it.photoIds);
-  let good = stored.length === it.photos.length && stored.every(Boolean);
+  const stored = await ownRows(it);
+  let good = stored?.length === it.photos.length;
   for (let k = 0; good && k < stored.length; k++) {
     const original = await sha256hex(await bytesOf(dataBlob(it.photos[k])));
     // A blob that cannot be read at all counts as a mismatch.
@@ -216,7 +250,15 @@ export async function confirmMove(id) {
   await db.transaction("rw", [db.items, db.photos, db.thumbs, db.outbox, db.syncstate], async () => {
     const cur = await db.items.get(id);
     if (!cur || !Array.isArray(cur.photos) || !cur.photoIds) return;
-    if (!same(cur.photoIds, it.photoIds) || !same(cur.photos, it.photos)) return;
+    // What was verified must still be what is stored.
+    const now = good && (await ownRows(cur));
+    good =
+      !!now &&
+      same(cur.photoIds, it.photoIds) &&
+      same(cur.photos, it.photos) &&
+      now.every(
+        (r, k) => r.sha256 === stored[k].sha256 && r.blob?.size === stored[k].blob.size,
+      );
     if (good) {
       const { photos, ...row } = cur;
       await writeItem(row, null, undefined, { upkeep: true });
@@ -226,6 +268,47 @@ export async function confirmMove(id) {
     }
   });
   return good;
+}
+
+// Finishes one item's move now, for an editor about to show its photos.
+// Resolves with the item as stored: still inline if that was not possible.
+export async function finishMove(id) {
+  try {
+    await moveInline(id);
+    await confirmMove(id);
+  } catch (e) {
+    console.error("Photos could not be moved", e?.name || e);
+  }
+  return db.items.get(id);
+}
+
+// The first-time move, run before the interface is mounted: its live queries
+// would reload every inline photo in the vault after each item written.
+// MOVED is stored once no inline photos are left, and later starts stop there.
+// It sits in syncstate, which backups leave out and a restore clears.
+const MOVED = "photos-moved";
+// Items this start could not move: later passes leave them for the next start.
+const stuck = new Set();
+// onProgress({ done, total }) is called only if there is something to move;
+// total is 0 until the vault has been counted. Safe to interrupt anywhere.
+export async function movePhotos(onProgress) {
+  if (await db.syncstate.get(MOVED)) return;
+  const todo = [];
+  let total = 0;
+  // A cursor: one row in memory at a time.
+  await db.items.each((r) => {
+    total++;
+    if (!Array.isArray(r.photos)) return;
+    if (!todo.length) onProgress?.({ done: 0, total: 0 });
+    todo.push(r.id);
+  });
+  let done = total - todo.length;
+  for (const id of todo) {
+    onProgress?.({ done, total });
+    if (Array.isArray((await finishMove(id))?.photos)) stuck.add(id);
+    onProgress?.({ done: ++done, total });
+  }
+  if (!stuck.size) await db.syncstate.put({ id: MOVED, at: Date.now() });
 }
 
 async function refreshThumb(it) {
@@ -265,8 +348,11 @@ async function pass(onProgress) {
   };
   for (const { id } of all) {
     try {
-      await moveInline(id);
-      if (!(await confirmMove(id))) failed++;
+      if (stuck.has(id)) failed++;
+      else {
+        await moveInline(id);
+        if (!(await confirmMove(id))) failed++;
+      }
       const it = await db.items.get(id);
       const t = it && !Array.isArray(it.photos) && (await refreshThumb(it));
       if (t) batch.push(t);

@@ -12,7 +12,6 @@ import {
   BackupError,
 } from "./backup";
 import { hasNative, inApp, nativeSink } from "./native";
-import { tend } from "./media";
 import { db } from "./data";
 
 const WHY = {
@@ -29,6 +28,8 @@ const WHY = {
   unavailable:
     "HoloVault cannot reach Android to save the file. Close the app fully, open it and try again.",
   busy: "Another backup is still finishing. Wait a moment, then try again.",
+  unconfirmed:
+    "The backup could not be confirmed. If a file was saved, do not rely on it. Export again.",
   cancelled: "Cancelled.",
   failed: "Something went wrong.",
 };
@@ -53,7 +54,9 @@ function Secret({ label, value, on, seen, autoFocus }) {
   );
 }
 
-export function Backup({ say, go }) {
+// swap(true) holds the whole app while the vault is replaced, swap(false)
+// releases it, and swap(false, text) restarts the app and then shows text.
+export function Backup({ say, swap }) {
   const [step, setStep] = useState(null),
     [pass, setPass] = useState(""),
     [again, setAgain] = useState(""),
@@ -135,8 +138,11 @@ export function Backup({ say, go }) {
       setError(
         explain(err) +
           (err.code === "invalid" && err.message ? " " + err.message + "." : "") +
-          (err.code === "cancelled" ? "" : " No backup was saved.") +
-          (err.left
+          // Unconfirmed: the file may be complete, incomplete or gone.
+          (err.code === "cancelled" || err.code === "unconfirmed"
+            ? ""
+            : " No backup was saved.") +
+          (err.left && err.code !== "unconfirmed"
             ? " An incomplete file may remain in the folder you chose. Delete it."
             : ""),
       );
@@ -190,12 +196,12 @@ export function Backup({ say, go }) {
     setProgress(null);
     setStep("replacing");
     const s = summary;
+    swap(true);
     try {
       await commitRestore({ session: s.session, onProgress: setProgress });
-      tend();
-      go("Home");
-      say("Restored · " + plural(s.counts.items, "item"));
+      swap(false, "Restored · " + plural(s.counts.items, "item"));
     } catch (err) {
+      swap(false);
       setError(explain(err) + " Nothing was changed.");
       reset();
     }
@@ -225,11 +231,15 @@ export function Backup({ say, go }) {
         storage deletes it. Backups are encrypted with a passphrase you choose
         and include photos and values.
       </p>
-      {error && (
-        <p className="down" role="alert">
-          {error}
-        </p>
-      )}
+      {error &&
+        (error.startsWith(WHY.cancelled) ? (
+          // The owner's own choice, not a failure.
+          <p role="status">{error}</p>
+        ) : (
+          <p className="down" role="alert">
+            {error}
+          </p>
+        ))}
       {working && (
         <>
           <div

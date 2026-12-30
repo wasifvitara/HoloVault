@@ -72,6 +72,12 @@ export async function shots(id) {
     owned: await db.photos.where("item").equals(id).count(),
   };
 }
+// 0.2 item between steps A and B of the photo move.
+export async function addMoving(id, n, more) {
+  const want = await addOld(id, n, more);
+  await media.moveInline(id);
+  return want;
+}
 export async function outcome(promise) {
   try {
     await promise;

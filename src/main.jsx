@@ -49,6 +49,7 @@ import {
   removeItem,
   revision,
   urlText,
+  today,
 } from "./data";
 import {
   crops,
@@ -58,6 +59,9 @@ import {
   photosOf,
   thumbUrls,
   tend,
+  finishMove,
+  movePhotos,
+  dataBlob,
 } from "./media";
 import { backupBusy, discardStaged } from "./backup";
 import { post } from "./native";
@@ -85,7 +89,17 @@ const updated = (c, fallback) =>
   typeof cm(c)?.updated === "string" && cm(c).updated
     ? cm(c).updated.slice(0, 10)
     : fallback;
-const today = () => new Date().toISOString().slice(0, 10);
+// Set just before the reload that follows a restore, shown once after it.
+const NOTICE = "notice";
+function notice() {
+  try {
+    const text = sessionStorage.getItem(NOTICE);
+    sessionStorage.removeItem(NOTICE);
+    return text || "";
+  } catch {
+    return "";
+  }
+}
 function Tabs({ options, current, on }) {
   return (
     <div className="tabs">
@@ -146,7 +160,7 @@ function Thumb({ c, src }) {
 function App() {
   const [page, setPage] = state("Home"),
     [modal, setModal] = state(null),
-    [msg, say] = state(""),
+    [msg, say] = state(notice),
     [busy, spin] = state(false),
     [hidden, hide] = state(false),
     [usd, unit] = state(false),
@@ -155,7 +169,38 @@ function App() {
     [tab, pick] = state("Movers"),
     [results, found] = state(null);
   const [closing, setClosing] = state(false);
-  const show = (next) => {
+  // `at` is raised whenever a sheet opens, is replaced or closes, and on every
+  // page change. Each render's show() and go() keep the `at` they were made
+  // with, so a result that arrives after the owner has moved on is dropped.
+  const [at, setAt] = state(0);
+  const place = React.useRef(0);
+  const move = () => setAt(++place.current);
+  // The open item editor reports unsaved edits here. Close, Escape and Android
+  // back all go through leave(); saving and deleting close the sheet directly.
+  const unsaved = React.useRef(false);
+  // While a restore replaces the vault nothing opens, closes or changes page.
+  const held = React.useRef(false);
+  const swap = (on, done) => {
+    if (!on && done) {
+      // Start again: no editor, query or revision may outlive the old vault.
+      try {
+        sessionStorage.setItem(NOTICE, done);
+      } catch {}
+      location.reload();
+      // Should the page somehow still be here, never leave it held.
+      setTimeout(() => {
+        held.current = false;
+        say(notice() || done);
+      }, 4000);
+      return;
+    }
+    held.current = on;
+  };
+  // discard: the owner chose to drop the edits in the open editor.
+  const show = (next, discard = false) => {
+    if (held.current || at !== place.current) return;
+    if (next && unsaved.current && !discard) return;
+    move();
     if (
       !next &&
       modal &&
@@ -166,7 +211,7 @@ function App() {
       return;
     }
     setClosing(false);
-    setModal(next);
+    setModal(next && { ...next, n: place.current });
   };
   useEffect(() => {
     if (!closing) return;
@@ -176,16 +221,16 @@ function App() {
     }, 155);
     return () => clearTimeout(timer);
   }, [closing]);
-  // The open item editor reports unsaved edits here. Close, Escape and Android
-  // back all go through leave(); saving and deleting close the sheet directly.
-  const unsaved = React.useRef(false);
+  // false means the sheet stays open, so a drag can spring back.
   const leave = () => {
-    if (closing || (unsaved.current && !confirm("Discard unsaved changes?")))
-      return;
+    if (held.current) return false;
+    if (closing) return;
+    if (unsaved.current && !confirm("Discard unsaved changes?")) return false;
     show(null);
   };
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     window.closeVaultSheet = () => {
+      if (held.current) return true;
       if (modal) {
         leave();
         return true;
@@ -196,7 +241,7 @@ function App() {
       }
       return false;
     };
-  }, [modal, page, closing]);
+  }, [modal, page, closing, at]);
   const data = useLiveQuery(async () =>
     Promise.all([
       db.items.orderBy("id").toArray(),
@@ -264,11 +309,12 @@ function App() {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
           });
-  const go = (p) => {
+  const go = (p, only = "All") => {
+    if (held.current || at !== place.current) return;
     show(null);
     query("");
     found(null);
-    choose("All");
+    choose(only);
     setPage(p);
     window.scrollTo(0, 0);
   };
@@ -320,14 +366,19 @@ function App() {
     };
   }, [!!data, watch.length, items.length]);
   useEffect(() => {
-    if (data && priced.length)
+    // Only a new day or a new total: an unchanged vault stays unchanged.
+    if (
+      data &&
+      priced.length &&
+      history.find((h) => h.id === today())?.total !== total
+    )
       db.history.put({ id: today(), time: Date.now(), total });
   }, [total, priced.length]);
   useEffect(() => {
     const t = setTimeout(() => say(""), 4200);
     return () => clearTimeout(t);
   }, [msg]);
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!modal) return;
     document.body.style.overflow = "hidden";
     const close = (e) => {
@@ -338,7 +389,7 @@ function App() {
       document.body.style.overflow = "";
       window.removeEventListener("keydown", close);
     };
-  }, [!!modal, closing]);
+  }, [!!modal, closing, at]);
   const movers = cards
     .filter((c) => change(c) != null)
     .sort((a, b) => change(b) - change(a));
@@ -514,8 +565,7 @@ function App() {
                 <button
                   className="row panel"
                   onClick={() => {
-                    go("Collection");
-                    choose("Review");
+                    go("Collection", "Review");
                   }}
                 >
                   <ShieldCheck />
@@ -735,7 +785,7 @@ function App() {
           }}
         >
           <Sheet
-            key={modal.type + (modal.i?.id || "")}
+            key={modal.n}
             kind={modal.type}
             close={leave}
             title={
@@ -750,7 +800,7 @@ function App() {
             {modal.type === "guide" && (
               <Detail {...{ c: modal.c, watch, edit, fx, money, say }} />
             )}
-            {modal.type === "scan" && <Scan {...{ say, edit, go, choose }} />}
+            {modal.type === "scan" && <Scan {...{ say, edit, go }} />}
             {modal.type === "item" && (
               <Item
                 {...{
@@ -766,7 +816,7 @@ function App() {
                 }}
               />
             )}
-            {modal.type === "settings" && <Settings {...{ say, fx, go }} />}
+            {modal.type === "settings" && <Settings {...{ say, fx, swap }} />}
           </Sheet>
         </div>
       )}
@@ -866,13 +916,17 @@ function Detail({ c, watch, edit, fx, money, say }) {
     </>
   );
 }
-function Photo({ on, label = "Choose photos", camera = false }) {
+function Photo({ on, label = "Choose photos", camera = false, disabled }) {
   return (
-    <label className="soft file">
+    <label
+      className="soft file"
+      style={disabled ? { opacity: 0.55 } : undefined}
+    >
       {camera ? <Camera /> : <ImagePlus />}
       {label}
       <input
         type="file"
+        disabled={disabled}
         accept="image/*"
         multiple={!camera}
         capture={camera ? "environment" : undefined}
@@ -884,7 +938,7 @@ function Photo({ on, label = "Choose photos", camera = false }) {
     </label>
   );
 }
-function Scan({ edit, go, choose, say }) {
+function Scan({ edit, go, say }) {
   const [mode, set] = state("Single"),
     [pics, setPics] = state([]),
     [skip, toggle] = state([]),
@@ -967,20 +1021,22 @@ function Scan({ edit, go, choose, say }) {
           onClick={async () => {
             spin(true);
             try {
+              // The list is newest first, so Pocket 1 gets the latest time.
+              const now = Date.now();
               await addItems(
                 pics
                   .map((p, i) => ({
                     item: {
                       ...blank(),
                       name: "Pocket " + (i + 1),
+                      created: now - i,
                       auth: "Needs review",
                     },
                     pics: [{ id: uid(), blob: p.blob }],
                   }))
                   .filter((_, i) => !skip.includes(i)),
               );
-              go("Collection");
-              choose("Review");
+              go("Collection", "Review");
             } catch {
               say("Could not save page");
             } finally {
@@ -1013,6 +1069,16 @@ const CLASH = {
   deleted: "This item was deleted while you were editing",
   exists: "This item is already saved",
 };
+const PHOTOS = 6;
+const LOCKED = "Photos cannot be changed for this item at the moment";
+// An inline 0.2 photo shown as it is, for an item that could not be moved.
+const inline = (url, k) => {
+  let blob = null;
+  try {
+    blob = dataBlob(url);
+  } catch {}
+  return { id: "inline-" + k, url, blob };
+};
 function Item({
   initial,
   captured,
@@ -1039,32 +1105,71 @@ function Item({
     return { ...p, url };
   };
   const [pics, setPics] = state(() => (captured ? captured.map(view) : null));
+  // Every change starts from the latest list, never from a rendered one, so
+  // crops that finish late cannot undo a removal or each other.
+  const latest = React.useRef(pics);
+  const change = (list) => {
+    latest.current = list;
+    setPics(list);
+  };
+  // "moving" while 0.2 inline photos are moved and verified, "locked" if that
+  // was not possible: the photos are then shown from the inline originals.
+  const [hold, setHold] = state(
+    !captured && Array.isArray(initial.photos) ? "moving" : "",
+  );
+  const [lost, setLost] = state(0);
+  const [adding, setAdding] = state(0);
+  // "save" or "delete" while that write runs. The editor is frozen meanwhile.
+  const [work, setWork] = state("");
   // Photo ids as stored. A fresh capture is stored nowhere yet, so it counts as
   // unsaved from the start.
   const [stored, setStored] = state("");
+  const reshot = !!pics && pics.map((p) => p.id).join() !== stored;
   const dirty =
     edited(initial, i) ||
     amount !== "" ||
-    (!!pics && pics.map((p) => p.id).join() !== stored);
+    reshot ||
+    adding > 0 ||
+    work === "save";
   React.useLayoutEffect(() => {
     unsaved.current = dirty;
     return () => {
       unsaved.current = false;
     };
   }, [dirty]);
+  const live = React.useRef(true);
   useEffect(() => {
-    let live = true;
-    if (!captured)
-      photosOf(initial).then(
-        (list) => {
-          if (!live) return;
+    live.current = true;
+    const load = async () => {
+      let it = initial;
+      if (hold) {
+        it = await finishMove(initial.id);
+        if (!live.current) return;
+        // Not moved, or no longer the version opened here: show the originals.
+        if (
+          !it ||
+          Array.isArray(it.photos) ||
+          revision(it) !== revision(initial)
+        ) {
+          const list = initial.photos.map(inline);
           setStored(list.map((p) => p.id).join());
-          setPics(list.map(view));
-        },
-        () => live && say("Photos could not be loaded"),
-      );
+          change(list);
+          return setHold("locked");
+        }
+        const { photoIds } = it;
+        set(({ photos, ...prev }) => ({ ...prev, photoIds }));
+      }
+      const list = await photosOf(it);
+      if (!live.current) return;
+      setStored(list.map((p) => p.id).join());
+      setLost((it.photoIds?.length || 0) - list.length);
+      change(list.map(view));
+      setHold("");
+    };
+    if (!captured)
+      load().catch(() => live.current && say("Photos could not be loaded"));
     return () => {
-      live = false;
+      live.current = false;
       urls.current.forEach((u) => URL.revokeObjectURL(u));
     };
   }, []);
@@ -1117,7 +1222,24 @@ function Item({
       </select>
     </label>
   );
+  // The item to write, including a sale typed but not added yet. null, with a
+  // message, if that entry cannot be used.
+  const saleBox = React.useRef(null);
+  const goodSale = () => +amount > 0 && !!date && date <= today();
+  const whole = () => {
+    const box = saleBox.current;
+    // A number field reports half-typed text such as "-" as empty.
+    if (amount === "" && !box?.validity.badInput) return i;
+    if (goodSale()) return { ...i, sales: [...i.sales, { date, amount: +amount }] };
+    box?.closest("details")?.setAttribute("open", "");
+    box?.focus();
+    say(
+      "Finish or clear the sale: it needs an amount above zero and a date no later than today",
+    );
+    return null;
+  };
   async function save() {
+    if (work || adding) return;
     if (!i.name.trim()) return say("Enter a name first");
     if (
       linked &&
@@ -1126,6 +1248,8 @@ function Item({
     )
       return;
     if (i.manual < 0 || i.cost < 0) return say("Enter positive amounts");
+    const next = whole();
+    if (!next) return;
     if (
       !existing &&
       items.some((x) => x.name.toLowerCase() === i.name.toLowerCase()) &&
@@ -1140,40 +1264,120 @@ function Item({
       !confirm("Details changed. Are these sales still comparable?")
     )
       return;
-    await store(
-      () => saveItem(i, pics, { from: existing ? revision(initial) : "new" }),
-      "Saved to vault",
-    );
+    await store(async () => {
+      // An untouched photo list is not written, so it stays exactly as stored.
+      await saveItem(next, existing && !reshot ? null : pics, {
+        from: existing ? revision(initial) : "new",
+      });
+      return "Saved to vault";
+    });
   }
-  // Closes the sheet once written. `writing` stays set then, so a second tap
-  // while the sheet slides away cannot save twice.
-  async function store(write, done) {
+  const copy = () => {
+    if (!i.name.trim()) return say("Enter a name first");
+    if (i.manual < 0 || i.cost < 0) return say("Enter positive amounts");
+    const next = whole();
+    if (!next) return;
+    store(async () => {
+      const r = await saveCopy(next, hold ? null : pics);
+      const left = r.left + (hold || !pics ? 0 : lost);
+      return (
+        "Saved as a copy to review" +
+        (left
+          ? " · " +
+            left +
+            (left === 1 ? " photo" : " photos") +
+            " not on this phone left out"
+          : "")
+      );
+    });
+  };
+  const remove = () => {
+    if (confirm("Delete this copy and photos?"))
+      store(
+        () => removeItem(i.id, { from: revision(initial) }),
+        "delete",
+      );
+  };
+  // Replaces this editor with the item as it is stored now.
+  async function reopen() {
+    try {
+      const cur = await db.items.get(i.id);
+      if (cur) return show({ type: "item", i: cur }, true);
+      show(null);
+      say("This item is no longer in your vault");
+    } catch {
+      say("Could not load this item");
+    }
+  }
+  // Closes the sheet once written, unless another one is open by then: show()
+  // here belongs to this editor. It stays frozen, so a second tap while the
+  // sheet slides away cannot save twice. write resolves with the message.
+  async function store(write, kind = "save") {
     if (writing.current) return;
     writing.current = true;
+    setWork(kind);
     try {
-      await write();
-      unsaved.current = false;
+      const done = await write();
       show(null);
-      say(done);
+      if (done) say(done);
     } catch (e) {
       writing.current = false;
+      setWork("");
       if (e?.name === "StaleItemError") {
         // An earlier "Saved" message must not sit on top of a refusal.
         say("");
-        setClash(e.reason);
-      } else say("Save failed. Check device space.");
+        setClash({ kind, reason: e.reason });
+      } else if (e?.name === "PhotoListError")
+        say(e.reason === "inline" ? LOCKED : "The photos could not be saved");
+      else
+        say(
+          kind === "delete"
+            ? "Could not delete this item. Try again."
+            : "Save failed. Check device space.",
+        );
     }
   }
+  // Late answers must not alter an editor that is being saved or has closed.
+  const open = () => live.current && !writing.current;
+  async function add(files) {
+    if (!files.length) return;
+    if (!latest.current) return say("Photos are still loading");
+    setAdding((n) => n + 1);
+    let failed = false,
+      full = false;
+    for (const f of files) {
+      full = latest.current.length >= PHOTOS;
+      if (full || !live.current) break;
+      try {
+        for (const blob of await crops(f)) {
+          if (!live.current) return;
+          full = latest.current.length >= PHOTOS;
+          if (!full) change([...latest.current, view({ id: uid(), blob })]);
+        }
+      } catch {
+        failed = true;
+      }
+    }
+    if (!live.current) return;
+    setAdding((n) => n - 1);
+    if (failed) say("Photo unavailable");
+    else if (full) say("An item holds up to " + PHOTOS + " photos");
+  }
   const shots = pics || [];
-  return (
+  const form = (
     <>
+      {hold === "moving" && <p role="status">Preparing photos</p>}
+      {hold === "locked" && (
+        <p role="status">{LOCKED}. Everything else can still be edited.</p>
+      )}
       <div className="strip">
         {shots.map((p) => (
           <button
             key={p.id}
+            disabled={!!hold}
             onClick={() => {
               if (confirm("Remove this photo?"))
-                setPics(shots.filter((x) => x.id !== p.id));
+                change(latest.current.filter((x) => x.id !== p.id));
             }}
           >
             {p.url ? (
@@ -1183,25 +1387,12 @@ function Item({
                 <Layers />
               </span>
             )}
-            Remove
+            {!hold && "Remove"}
           </button>
         ))}
       </div>
       <div className="links">
-        <Photo
-          on={async (files) => {
-            if (!pics) return say("Photos are still loading");
-            try {
-              const a = [...pics];
-              for (const f of files.slice(0, 6 - a.length))
-                for (const blob of await crops(f))
-                  a.push(view({ id: uid(), blob }));
-              setPics(a);
-            } catch {
-              say("Photo unavailable");
-            }
-          }}
-        />
+        <Photo on={add} disabled={!!hold} />
         {shots[0]?.blob && (
           <button
             className="soft"
@@ -1210,6 +1401,7 @@ function Item({
               spin(true);
               try {
                 const t = await readPhoto(shots[0].blob);
+                if (!open()) return;
                 read(t || "No text found");
                 const match = starter.find(
                   (c) => t.includes(c.name) && t.includes(c.localId),
@@ -1224,7 +1416,7 @@ function Item({
                     detail: match.set + " #" + match.localId,
                   });
               } catch {
-                say("Text recognition failed");
+                if (live.current) say("Text recognition failed");
               } finally {
                 spin(false);
               }
@@ -1262,6 +1454,7 @@ function Item({
                   try {
                     const full = await card(c.id);
                     await db.cards.put(full);
+                    if (!open()) return;
                     patch({
                       ref: c.id,
                       name: c.name,
@@ -1352,6 +1545,7 @@ function Item({
           onChange={(e) => day(e.target.value)}
         />
         <input
+          ref={saleBox}
           placeholder="AUD including postage"
           type="number"
           value={amount}
@@ -1359,7 +1553,7 @@ function Item({
         />
         <button
           onClick={() => {
-            if (+amount > 0 && date && date <= today()) {
+            if (goodSale()) {
               patch({ sales: [...i.sales, { date, amount: +amount }] });
               amt("");
             }
@@ -1375,47 +1569,83 @@ function Item({
           </button>
           <button
             className="down"
-            onClick={async () => {
-              if (confirm("Delete this copy and photos?")) {
-                await removeItem(i.id);
-                show(null);
-              }
-            }}
+            onClick={remove}
           >
             <Trash2 /> Delete
           </button>
         </div>
       )}
-      {clash ? (
+    </>
+  );
+  return (
+    <>
+      <fieldset
+        disabled={!!work}
+        style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}
+      >
+        {form}
+      </fieldset>
+      {clash?.kind === "delete" ? (
         <>
           <div className="panel row" role="alert">
             <span className="grow">
-              <b>{CLASH[clash]}</b>
+              <b>
+                {clash.reason === "deleted"
+                  ? "This item was already deleted while it was open"
+                  : "This item changed while it was open"}
+              </b>
+              <small>
+                Nothing was deleted. Showing the current version drops any edits
+                made here.
+              </small>
+            </span>
+          </div>
+          <button className="primary wide" onClick={reopen}>
+            Show the current version
+          </button>
+          <button
+            className="wide"
+            ref={choices}
+            onClick={() => setClash(null)}
+          >
+            Cancel
+          </button>
+        </>
+      ) : clash ? (
+        <>
+          <div className="panel row" role="alert">
+            <span className="grow">
+              <b>{CLASH[clash.reason]}</b>
               <small>Your edits are not saved yet.</small>
             </span>
           </div>
           <button
             className="primary wide"
-            onClick={() => {
-              if (!i.name.trim()) return say("Enter a name first");
-              if (i.manual < 0 || i.cost < 0)
-                return say("Enter positive amounts");
-              store(() => saveCopy(i, pics), "Saved as a copy to review");
-            }}
+            disabled={!!work || adding > 0}
+            onClick={copy}
           >
-            Save mine as a copy
+            {work === "save"
+              ? "Saving"
+              : adding
+                ? "Adding photos"
+                : "Save mine as a copy"}
           </button>
           <button
             className="wide"
             ref={choices}
+            disabled={!!work}
             onClick={() => show(null)}
           >
             Discard my edits
           </button>
         </>
       ) : (
-        <button className="primary wide" onClick={save}>
-          Save item
+        <button
+          className="primary wide"
+          disabled={!!work || adding > 0}
+          onClick={save}
+        >
+          {work === "save" ? "Saving" : adding ? "Adding photos" : "Save item"}
         </button>
       )}
     </>
@@ -1438,10 +1668,10 @@ function MotionSettings() {
     />
   );
 }
-function Settings({ say, fx, go }) {
+function Settings({ say, fx, swap }) {
   return (
     <>
-      <Backup say={say} go={go} />
+      <Backup say={say} swap={swap} />
       <Sync say={say} />
       <Security say={say} />
       <h2>Motion</h2>
@@ -1465,4 +1695,46 @@ function Settings({ say, fx, go }) {
     </>
   );
 }
-createRoot(document.getElementById("root")).render(<App />);
+// Moves photos from the 0.2 layout first if there are any, with nothing else on
+// screen, then mounts the app even if a few items could not be moved.
+function Start() {
+  const [ready, setReady] = state(false),
+    [progress, setProgress] = state(null);
+  useEffect(() => {
+    movePhotos(setProgress)
+      .catch((e) => console.error("Photo move stopped", e?.name || e))
+      .then(() => setReady(true));
+  }, []);
+  if (ready) return <App />;
+  if (!progress) return null;
+  const { done, total } = progress;
+  return (
+    <main
+      style={{
+        minHeight: "100dvh",
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "center",
+        paddingBottom: 0,
+      }}
+    >
+      <div className="empty">
+        <Layers />
+        <h2>Preparing your collection</h2>
+        <p role="status">
+          {total
+            ? "Moving photos: " + done + " of " + total + " items"
+            : "Checking your photos"}
+        </p>
+        <div className="meter" aria-hidden="true">
+          <i style={{ width: (total ? (100 * done) / total : 0) + "%" }} />
+        </div>
+        <p>
+          This happens once after the update. Your photos stay on this phone. If
+          you close HoloVault, it carries on next time.
+        </p>
+      </div>
+    </main>
+  );
+}
+createRoot(document.getElementById("root")).render(<Start />);

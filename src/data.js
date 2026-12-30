@@ -27,6 +27,18 @@ db.version(2).stores({
 export const starter = seed,
   rates = fx;
 export const DAY = 86400000;
+// The owner's calendar day. The UTC date is still yesterday's until
+// mid-morning in Australia, which made a sale dated today look like tomorrow's.
+export const today = () => {
+  const d = new Date();
+  return (
+    d.getFullYear() +
+    "-" +
+    String(d.getMonth() + 1).padStart(2, "0") +
+    "-" +
+    String(d.getDate()).padStart(2, "0")
+  );
+};
 export const uid = () =>
   Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
 export const art = (c) =>
@@ -51,8 +63,7 @@ export function median(i) {
   const sales = i.sales
     .filter(
       (x) =>
-        Date.now() - Date.parse(x.date) < 90 * DAY &&
-        Date.parse(x.date) <= Date.now(),
+        Date.now() - Date.parse(x.date) < 90 * DAY && x.date <= today(),
     )
     .map((x) => x.amount)
     .sort((a, b) => a - b);
@@ -107,6 +118,19 @@ export class StaleItemError extends Error {
   }
 }
 
+// A photo list that must not be stored. Also thrown inside the transaction.
+// reason   "inline"    the item's photos have not left the 0.2 layout yet
+//          "repeated"  the same photo is listed twice
+//          "owned"     a photo belongs to a different item
+export class PhotoListError extends Error {
+  constructor(reason, id) {
+    super("Photos not written: " + reason);
+    this.name = "PhotoListError";
+    this.reason = reason;
+    this.id = id;
+  }
+}
+
 async function put({ row, rows = null, thumb, from, upkeep = false }, sync) {
   const cur = await db.items.get(row.id);
   if (from === "new") {
@@ -116,6 +140,9 @@ async function put({ row, rows = null, thumb, from, upkeep = false }, sync) {
     if (from !== undefined && revision(cur) !== from)
       throw new StaleItemError("changed", row.id);
   }
+  // Inline originals leave only through the verified move, which is upkeep.
+  if (rows && !upkeep && Array.isArray(cur?.photos))
+    throw new PhotoListError("inline", row.id);
   const { v, ...next } = row;
   if (!upkeep) {
     if (rows) {
@@ -135,6 +162,13 @@ async function put({ row, rows = null, thumb, from, upkeep = false }, sync) {
       had = new Set(before);
     const gone = before.filter((k) => !keep.has(k)),
       added = rows.filter((r) => !had.has(r.id));
+    if (keep.size !== rows.length) throw new PhotoListError("repeated", row.id);
+    // Everything this item owns is in `had`, so a new id must be unused.
+    if (
+      rows.some((r) => r.item !== row.id) ||
+      (await db.photos.where("id").anyOf(added.map((r) => r.id)).count())
+    )
+      throw new PhotoListError("owned", row.id);
     await db.photos.bulkDelete(gone);
     await db.photos.bulkPut(added);
     if (sync) {
@@ -164,8 +198,15 @@ export const writeItems = (list) =>
     for (const entry of list) await put(entry, sync);
   });
 
-export const removeItem = (id) =>
+// from   as for writeItem: the revision the owner was looking at. If the item
+//        has changed or gone since, StaleItemError and nothing is deleted.
+export const removeItem = (id, { from } = {}) =>
   db.transaction("rw", VAULT(), async () => {
+    if (from !== undefined) {
+      const cur = await db.items.get(id);
+      if (!cur) throw new StaleItemError("deleted", id);
+      if (revision(cur) !== from) throw new StaleItemError("changed", id);
+    }
     const sync = await syncing();
     const keys = await db.photos.where("item").equals(id).primaryKeys();
     await db.photos.bulkDelete(keys);
@@ -227,7 +268,11 @@ export async function json(url) {
   return res.json();
 }
 const api = "https://api.tcgdex.net/v2/en/cards";
+// Only values shaped like a catalogue id are ever looked up. A reference that
+// arrived with a restored or synced item and is anything else stays here.
+const CARD_ID = /^[A-Za-z0-9._!?-]{2,40}$/;
 export async function card(id) {
+  if (!CARD_ID.test(id)) throw Error("Not a catalogue id");
   const c = await json(api + "/" + encodeURIComponent(id));
   return { ...c, set: c.set.name };
 }
@@ -248,7 +293,8 @@ export async function refresh(ids) {
   if (!r.rates.EUR || !r.rates.USD) throw Error();
   await db.meta.put({ ...r, id: "rates" });
   let count = 0;
-  const queue = [...new Set(ids)];
+  const wanted = [...new Set(ids)].filter((id) => CARD_ID.test(id));
+  const queue = [...wanted];
   await Promise.all(
     Array.from({ length: 3 }, async () => {
       while (queue.length) {
@@ -280,7 +326,7 @@ export async function refresh(ids) {
     }),
   );
   if (!count) throw Error();
-  if (count === new Set(ids).size)
+  if (count === wanted.length)
     await db.meta.put({ id: "checked", time: Date.now() });
   return count;
 }

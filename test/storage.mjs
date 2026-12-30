@@ -154,7 +154,7 @@ try {
       const it = await t.db.items.get("a");
       const pics = await t.media.photosOf(it);
       await t.data.removeItem("a");
-      const id = await t.media.saveCopy({ ...it, name: "Mine" }, pics);
+      const { id } = await t.media.saveCopy({ ...it, name: "Mine" }, pics);
       const copy = await t.db.items.get(id);
       const reused = copy.photoIds.some((x) => it.photoIds.includes(x));
       return { want, copy, reused, shots: await t.shots(id), value: t.data.value(copy) };
@@ -166,7 +166,232 @@ try {
     },
   );
 
+  await check(
+    "a copy leaves out photos this phone does not hold and counts them",
+    async (t) => {
+      const want = await t.add("a", 3);
+      const it = await t.db.items.get("a");
+      await t.db.photos.update(it.photoIds[0], { blob: null });
+      const out = [];
+      const given = await t.media.saveCopy(it, await t.media.photosOf(it));
+      out.push(given.left, await t.shots(given.id));
+      // Not loaded by the caller, and one row missing altogether.
+      await t.db.photos.delete(it.photoIds[1]);
+      const read = await t.media.saveCopy(it, null);
+      out.push(read.left, await t.shots(read.id));
+      // An inline item's copy keeps the inline originals until upkeep.
+      await t.addMoving("old", 2);
+      const old = await t.db.items.get("old");
+      await t.data.removeItem("old");
+      const copy = await t.media.saveCopy(old, null);
+      const row = await t.db.items.get(copy.id);
+      out.push(copy.left, "photoIds" in row, row.photos.join() === old.photos.join());
+      out.push((await t.media.photosOf(await t.media.finishMove(copy.id))).length);
+      return { want, out };
+    },
+    ({ want, out }) =>
+      assert.deepEqual(out, [
+        1, { inline: false, v: undefined, listed: want.slice(1), owned: 2 },
+        2, { inline: false, v: undefined, listed: want.slice(2), owned: 1 },
+        0, false, true, 2,
+      ]),
+  );
+  await check(
+    "a fields-only save keeps references without a row or an image",
+    async (t) => {
+      await t.add("a", 3);
+      const it = await t.db.items.get("a");
+      await t.db.photos.delete(it.photoIds[0]);
+      await t.db.photos.update(it.photoIds[1], { blob: null });
+      await t.media.saveItem({ ...it, notes: "x" }, null);
+      const now = await t.db.items.get("a");
+      // Between steps A and B both layouts and the rows stay as they are.
+      await t.addMoving("old", 2);
+      const before = await t.dump();
+      const old = await t.db.items.get("old");
+      await t.media.saveItem({ ...old, notes: "x" }, null);
+      const after = await t.dump();
+      const kept = await t.db.items.get("old");
+      return [
+        now.photoIds.join() === it.photoIds.join(),
+        kept.photoIds.join() === old.photoIds.join() && kept.photos.join() === old.photos.join(),
+        JSON.stringify(before.photos) === JSON.stringify(after.photos),
+      ];
+    },
+    (got) => assert.deepEqual(got, [true, true, true]),
+  );
+  await check(
+    "a photo list for an item with inline photos is refused",
+    async (t) => {
+      const { saveItem, photosOf } = t.media;
+      await t.sync(true);
+      await t.addOld("old", 2);
+      await t.addMoving("mid", 2);
+      const out = [];
+      for (const id of ["old", "mid"]) {
+        const it = await t.db.items.get(id);
+        const list = await photosOf(it);
+        const { photos, ...stripped } = it;
+        const before = JSON.stringify(await t.dump());
+        for (const row of [it, stripped])
+          out.push(await t.outcome(saveItem({ ...row, notes: "x" }, list)));
+        out.push(JSON.stringify(await t.dump()) === before);
+      }
+      return out;
+    },
+    (got) =>
+      assert.deepEqual(got, [
+        "PhotoListError inline old", "PhotoListError inline old", true,
+        "PhotoListError inline mid", "PhotoListError inline mid", true,
+      ]),
+  );
+  await check(
+    "a delete states its revision and is refused when that has moved on",
+    async (t) => {
+      await t.sync(true);
+      await t.add("a", 2);
+      const it = await t.db.items.get("a");
+      await t.media.saveItem({ ...it, notes: "newer" }, null);
+      const out = [];
+      const attempt = async (id, from) => {
+        const before = JSON.stringify(await t.dump());
+        const said = await t.outcome(t.data.removeItem(id, { from }));
+        out.push(said, JSON.stringify(await t.dump()) === before);
+      };
+      await attempt("a", 0);
+      await attempt("never", 0);
+      await attempt("a", 1);
+      const d = await t.dump();
+      out.push(d.items.length, d.photos.length);
+      return out;
+    },
+    (got) =>
+      assert.deepEqual(got, [
+        "StaleItemError changed a", true,
+        "StaleItemError deleted never", true,
+        "ok", false, 0, 0,
+      ]),
+  );
+  await check(
+    "a repeated photo, or one of another item, rolls the whole write back",
+    async (t) => {
+      const { photoRow, photosOf } = t.media;
+      await t.sync(true);
+      await t.add("a", 2);
+      await t.add("b", 1);
+      const a = await t.db.items.get("a"),
+        b = await t.db.items.get("b");
+      const mine = (await photosOf(a)).map((p) => p.row),
+        [theirs] = (await photosOf(b)).map((p) => p.row);
+      const taken = await photoRow("a", theirs.id, theirs.blob);
+      const [p] = await t.pics(1);
+      const fresh = await photoRow("a", p.id, p.blob);
+      const out = [];
+      const before = JSON.stringify(await t.dump());
+      for (const rows of [
+        [...mine, mine[0]],
+        [fresh, fresh],
+        [...mine, taken],
+        [...mine, theirs],
+        [...mine, { ...fresh, item: "b" }],
+      ])
+        out.push(
+          await t.outcome(
+            t.data.writeItems([
+              { row: { ...b, notes: "x" }, rows: null },
+              { row: a, rows },
+            ]),
+          ),
+        );
+      out.push(JSON.stringify(await t.dump()) === before);
+      return out;
+    },
+    (got) =>
+      assert.deepEqual(got, [
+        "PhotoListError repeated a",
+        "PhotoListError repeated a",
+        "PhotoListError owned a",
+        "PhotoListError owned a",
+        "PhotoListError owned a",
+        true,
+      ]),
+  );
+
   console.log("the photo move");
+  await check(
+    "only the item's own rows, exactly as listed, confirm a move",
+    async (t) => {
+      const { confirmMove } = t.media;
+      const out = [];
+      const run = async (id, spoil, during) => {
+        await t.addMoving(id, 2);
+        const it = await t.db.items.get(id);
+        await spoil?.(it);
+        const p = during ? pausedConfirm(t, id, () => during(it)) : confirmMove(id);
+        const good = await p;
+        const now = await t.db.items.get(id);
+        out.push([
+          id,
+          good,
+          now.photos?.join() === it.photos.join() && !("photoIds" in now),
+        ]);
+      };
+      const twin = (id) => async (it) => {
+        // Same image under a row that belongs to somebody else.
+        await t.db.photos.update(it.photoIds[1], { item: id });
+      };
+      await run("foreign", twin("someone"));
+      await run("extra", async (it) => {
+        const r = await t.db.photos.get(it.photoIds[0]);
+        await t.db.photos.put({ ...r, id: "extra-row" });
+      });
+      // The same three faults arriving after the hashes were checked.
+      await run("late-foreign", null, twin("someone"));
+      await run("late-gone", null, (it) => t.db.photos.delete(it.photoIds[0]));
+      await run("late-empty", null, (it) =>
+        t.db.photos.update(it.photoIds[0], { blob: null }),
+      );
+      await t.addMoving("fine", 2);
+      out.push(await confirmMove("fine"), (await t.shots("fine")).inline);
+      return out;
+
+      // Lands `act` between the hash check and confirmMove's own transaction.
+      async function pausedConfirm(t, id, act) {
+        const real = t.db.transaction;
+        t.db.transaction = async function (...args) {
+          t.db.transaction = real;
+          await act();
+          return real.apply(t.db, args);
+        };
+        return confirmMove(id);
+      }
+    },
+    (got) =>
+      assert.deepEqual(got, [
+        ["foreign", false, true],
+        ["extra", false, true],
+        ["late-foreign", false, true],
+        ["late-gone", false, true],
+        ["late-empty", false, true],
+        true,
+        false,
+      ]),
+  );
+  await check(
+    "a fields-only save during the check neither blocks nor undoes the move",
+    async (t) => {
+      const want = await t.addMoving("a", 3);
+      const it = await t.db.items.get("a");
+      const move = t.media.confirmMove("a");
+      await t.media.saveItem({ ...it, notes: "edited" }, null);
+      await move;
+      return { want, s: await t.shots("a"), notes: (await t.db.items.get("a")).notes };
+    },
+    ({ want, s, notes }) => {
+      assert.deepEqual(s, { inline: false, v: 1, listed: want, owned: 3 });
+      assert.equal(notes, "edited");
+    },
+  );
   await check(
     "between the steps the inline originals win, even with a stored row gone",
     async (t) => {
@@ -176,9 +401,16 @@ try {
       const it = await t.db.items.get("a");
       const both = Array.isArray(it.photos) && it.photoIds.length === 4;
       await t.db.photos.delete(it.photoIds[1]);
-      await saveItem({ ...it, notes: "edited" }, await photosOf(it));
+      // photosOf reads the originals, but a save may not turn them into rows.
+      const all = (await t.hashes(await photosOf(it))).join();
+      const said = await t.outcome(saveItem({ ...it, notes: "edited" }, await photosOf(it)));
+      await saveItem({ ...it, notes: "edited" }, null);
+      const back = await confirmMove("a");
       const kept = (await t.db.photos.bulkGet(it.photoIds)).filter(Boolean).length;
+      await moveInline("a");
       await confirmMove("a");
+      if (back || said !== "PhotoListError inline a" || all !== want.join())
+        throw Error([back, said, all].join(" "));
       return { both, want, kept, shots: await t.shots("a") };
     },
     ({ both, want, kept, shots }) => {
@@ -216,7 +448,7 @@ try {
   await check(
     "deleting or editing items at any moment of a pass loses nothing",
     async (t) => {
-      const { tend, saveItem, photosOf } = t.media;
+      const { tend, saveItem, photosOf, finishMove } = t.media;
       const want = {};
       // Different delays land in different places of the per-item work.
       const N = 24;
@@ -234,13 +466,14 @@ try {
           delete want[id];
           continue;
         }
-        const it = await t.db.items.get(id);
-        const list = await photosOf(it);
         if (n % 3 === 1) {
+          // As the editor does: finish the move, then load the photos.
+          const it = await finishMove(id);
+          const list = await photosOf(it);
           // Removes the first photo.
           await saveItem({ ...it, notes: "edited" }, list.slice(1));
           want[id] = want[id].slice(1);
-        } else await saveItem({ ...it, notes: "edited" }, null);
+        } else await saveItem({ ...(await t.db.items.get(id)), notes: "edited" }, null);
       }
       const result = await pass;
       await tend();
@@ -280,11 +513,15 @@ try {
       const want = await t.addOld("edit", 3);
       await t.addOld("gone", 2);
       for (const id of ["edit", "gone"]) await moveInline(id);
-      // confirmMove has read the item when these writes land.
-      const it = await t.db.items.get("edit");
-      const list = await photosOf(it);
-      const checks = [confirmMove("edit"), confirmMove("gone")];
-      await Promise.all([saveItem(it, list.slice(1)), t.data.removeItem("gone")]);
+      // confirmMove has read the item when the delete lands. A photo edit has to
+      // wait for its own item's check.
+      const edit = async () => {
+        await confirmMove("edit");
+        const it = await t.db.items.get("edit");
+        await saveItem(it, (await photosOf(it)).slice(1));
+      };
+      const checks = [edit(), confirmMove("gone")];
+      await t.data.removeItem("gone");
       await Promise.all(checks);
       return { want, s: await t.shots("edit"), all: await t.db.photos.count(), n: await t.db.items.count() };
     },
