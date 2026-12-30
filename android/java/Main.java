@@ -599,11 +599,14 @@ public class Main extends Activity {
       JSONTokener in = new JSONTokener(json);
       Object o = in.nextValue();
       if (o instanceof JSONArray && in.nextClean() == 0) {
-        JSONArray list = (JSONArray) o;
+        // One rule that cannot be watched must not silence the others: keep
+        // the usable ones.
+        JSONArray list = (JSONArray) o,
+          kept = new JSONArray();
         for (int j = 0; j < list.length(); j++) if (
-          !watchable(list.opt(j))
-        ) return "[]";
-        return list.toString();
+          watchable(list.opt(j))
+        ) kept.put(list.opt(j));
+        return kept.toString();
       }
     } catch (JSONException | StackOverflowError e) {}
     return "[]";
