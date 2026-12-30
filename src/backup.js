@@ -151,7 +151,8 @@ export async function exportBackup(
     const used = new Set();
     let missing = 0,
       damaged = 0,
-      repaired = 0;
+      repaired = 0,
+      left = 0;
     await w.json({
       t: "manifest",
       format: FORMAT,
@@ -165,7 +166,12 @@ export async function exportBackup(
         stop(signal);
         for (const row of await db[t].bulkGet(keys.slice(o, o + 200))) {
           if (!row) continue;
-          await w.json({ t: "row", table: t, row: checkRow(t, row) });
+          const good = usable(t, row);
+          if (!good) {
+            left++;
+            continue;
+          }
+          await w.json({ t: "row", table: t, row: good });
           countRow(counts, t);
         }
       }
@@ -212,7 +218,7 @@ export async function exportBackup(
     stop(signal);
     onProgress?.({ phase: "verify", done, total: ids.length });
     const receipt = await sink.close();
-    return { counts, missing, damaged, repaired, ...receipt };
+    return { counts, missing, damaged, repaired, left, ...receipt };
   } catch (e) {
     let error = normalise(e);
     try {
@@ -245,12 +251,28 @@ async function roomFor(bytes) {
     throw new BackupError("space");
 }
 
+// A saved guide, a watch on a card and an alert about one only matter while that
+// card can be looked up, and all three can be made again. A row of those kinds
+// that no longer passes the rules is left out and counted, so it can never
+// stand between the owner and a backup or a restore. Every other row must pass.
+const SPARE = new Set(["cards", "watch", "alerts"]);
+function usable(t, row, path) {
+  try {
+    return checkRow(t, row, path);
+  } catch (e) {
+    if (SPARE.has(t) && e?.code === "invalid") return null;
+    throw e;
+  }
+}
+
 // Every staged row carries the session that wrote it: { s, t, row }. The last
 // one is the completion marker { s, done: counts }, written only once the whole
 // file has been accepted, so a partial or mixed staging can never be swapped in.
 function stager() {
   const session = uid();
   const counts = noRows();
+  // Rows of each table that were in the file and left out as unusable.
+  const left = noRows();
   const seen = Object.fromEntries(TABLES.map((t) => [t, new Set()]));
   let rows = [],
     weight = 0;
@@ -264,6 +286,7 @@ function stager() {
   return {
     session,
     counts,
+    left,
     async finish(signal) {
       await flush();
       stop(signal);
@@ -328,12 +351,14 @@ async function readEncrypted(file, passphrase, stage, { signal, onProgress }) {
     } else if (open) invalid("item photos missing");
     else if (j.t === "row") {
       if (j.table === "photos" || !TABLES.includes(j.table)) invalid("table");
-      const row = checkRow(j.table, j.row);
-      if (j.table === "items" && row.photoIds.length) open = { row, next: 0 };
+      const row = usable(j.table, j.row);
+      if (!row) stage.left[j.table]++;
+      else if (j.table === "items" && row.photoIds.length) open = { row, next: 0 };
       else await stage.add(j.table, row);
     } else if (j.t === "end") {
       for (const t of TABLES)
-        if (obj(j.counts)[t] !== stage.counts[t]) invalid("row counts differ");
+        if (obj(j.counts)[t] !== stage.counts[t] + stage.left[t])
+          invalid("row counts differ");
       ended = true;
     } else invalid("record type");
   }
@@ -367,7 +392,9 @@ async function readLegacy(file, stage, { signal, onProgress }) {
     if (!Array.isArray(b[t])) invalid(t);
     for (let k = 0; k < b[t].length; k++) {
       stop(signal);
-      await stage.add(t, checkRow(t, b[t][k], t + "." + k));
+      const row = usable(t, b[t][k], t + "." + k);
+      if (row) await stage.add(t, row);
+      else stage.left[t]++;
     }
   }
   const total = b.items.length;
@@ -416,7 +443,13 @@ export async function stageBackup(file, passphrase, options = {}) {
         ? await readEncrypted(file, passphrase, stage, options)
         : await readLegacy(file, stage, options);
     await stage.finish(options.signal);
-    return { kind, ...info, session: stage.session, counts: stage.counts };
+    return {
+      kind,
+      ...info,
+      session: stage.session,
+      counts: stage.counts,
+      left: TABLES.reduce((n, t) => n + stage.left[t], 0),
+    };
   } catch (e) {
     try {
       await db.staged.clear();

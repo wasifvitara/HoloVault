@@ -269,6 +269,33 @@ try {
     assert.deepEqual(await catalogue(), [[dotted], [dotted]]);
     ok("card and watch ids with a dot still restore from both formats");
 
+    // A saved guide whose id is outside the rules, and the watch on it, can be
+    // made again and must never block a restore: they are left out and counted.
+    const odd = "exu-!";
+    await call("wipe");
+    await call("forge", "forged", PASS, ["cardId", odd]);
+    const spared = await call("restoreFrom", "forged", PASS);
+    assert(spared.ok, JSON.stringify(spared));
+    assert.equal(spared.summary.left, 2);
+    assert.deepEqual(await catalogue(), [[], []]);
+    await call("wipe");
+    const oldOdd = { version: 1, items: [], cards: [{ id: odd, name: "Card", set: "Set" }], watch: [{ id: odd, target: 1, base: 1 }] };
+    await call("setFile", "oldOdd", Array.from(Buffer.from(JSON.stringify(oldOdd))));
+    const sparedOld = await call("restoreFrom", "oldOdd", "");
+    assert(sparedOld.ok && sparedOld.summary.left === 2, JSON.stringify(sparedOld));
+    assert.deepEqual(await catalogue(), [[], []]);
+    // And on the way out: a vault holding such rows still exports, without them.
+    await p.evaluate(async (id) => {
+      const { db } = await import("/test/vault.js");
+      await db.cards.put({ id, name: "Card", set: "Set" });
+      await db.watch.put({ id, target: 1, base: 1 });
+    }, odd);
+    const out = await call("exportTo", "spared", PASS, FAST);
+    assert(out.ok && out.left === 2 && out.counts.cards === 0 && out.counts.watch === 0, JSON.stringify(out));
+    const again = await call("restoreFrom", "spared", PASS);
+    assert(again.ok && again.summary.left === 0, JSON.stringify(again));
+    ok("an unusable saved guide and its watch are left out of an export and a restore, and counted");
+
     await call("forge", "forged", PASS, "loneSurrogate");
     assert((await call("restoreFrom", "forged", PASS)).ok);
     const name = await p.evaluate(async () => {

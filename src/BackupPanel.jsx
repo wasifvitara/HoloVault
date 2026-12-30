@@ -131,7 +131,10 @@ export function Backup({ say, swap }) {
           plural(r.counts.photos, "photo") +
           (r.missing ? " · " + plural(r.missing, "photo") + " not on this phone left out" : "") +
           (r.damaged ? " · " + plural(r.damaged, "photo") + " may be damaged" : "") +
-          (r.repaired ? " · " + plural(r.repaired, "photo link") + " repaired" : ""),
+          (r.repaired ? " · " + plural(r.repaired, "photo link") + " repaired" : "") +
+          (r.left
+            ? " · " + r.left + " unusable guide or alert " + (r.left === 1 ? "entry" : "entries") + " left out"
+            : ""),
       );
       reset();
     } catch (err) {
@@ -344,6 +347,13 @@ export function Backup({ say, swap }) {
               <small>
                 {plural(summary.counts.items, "item")} ·{" "}
                 {plural(summary.counts.photos, "photo")} · checked and complete
+                {summary.left
+                  ? " · " +
+                    summary.left +
+                    " saved guide, watch or alert " +
+                    (summary.left === 1 ? "entry" : "entries") +
+                    " could not be read and will be left out"
+                  : ""}
               </small>
             </span>
           </div>

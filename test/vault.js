@@ -167,7 +167,7 @@ export async function exportTo(name, passphrase, options = {}) {
       },
     });
     files[name] = r.blob;
-    return { ok: true, bytes: r.bytes, counts: r.counts, missing: r.missing, damaged: r.damaged, repaired: r.repaired };
+    return { ok: true, bytes: r.bytes, counts: r.counts, missing: r.missing, damaged: r.damaged, repaired: r.repaired, left: r.left };
   } catch (e) {
     return { ok: false, code: e.code, message: e.message, aborted: calls.abort };
   }
