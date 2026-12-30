@@ -2,9 +2,11 @@
 // Pure. Every function returns a clean copy or throws BackupError("invalid").
 // Owner-authored rows (items, watch, history) keep known fields only; bump
 // SCHEMA whenever a field is added so older builds refuse newer backups.
-import { BackupError } from "./hvb.js";
+import { BackupError, MAX_BIN } from "./hvb.js";
 
 export const SCHEMA = 2;
+// Manifest schemas this build can restore. A larger one is "newer".
+export const SUPPORTED = [2];
 export const MAX_PHOTOS = 24;
 
 const bad = (path) => {
@@ -17,14 +19,25 @@ const JPEG_URL = "data:image/jpeg;base64,";
 
 const obj = (v, p) =>
   v && typeof v === "object" && !Array.isArray(v) ? v : bad(p);
+// Lone surrogates become U+FFFD, so stored text is always valid Unicode (a
+// malformed name would make encodeURIComponent throw).
+const wellFormed = (s) =>
+  typeof s.toWellFormed === "function"
+    ? s.toWellFormed()
+    : s.replace(/\p{Surrogate}/gu, "\ufffd");
 const str = (v, max, p) =>
-  typeof v === "string" && v.length <= max ? v : bad(p);
+  typeof v === "string" && v.length <= max ? wellFormed(v) : bad(p);
 const num = (v, p, min = -1e15, max = 1e15) =>
   typeof v === "number" && Number.isFinite(v) && v >= min && v <= max
     ? v
     : bad(p);
 const id = (v, p) => (typeof v === "string" && ID.test(v) ? v : bad(p));
-const date = (v, p) => (typeof v === "string" && DATE.test(v) ? v : bad(p));
+// A real calendar date: 2026-11-31 rolls over to December and so differs.
+const date = (v, p) => {
+  if (typeof v !== "string" || !DATE.test(v)) bad(p);
+  const d = new Date(v + "T00:00:00Z");
+  return !isNaN(d) && d.toISOString().slice(0, 10) === v ? v : bad(p);
+};
 const none = (v) => v === undefined || v === null;
 const list = (v, max, p) => (Array.isArray(v) && v.length <= max ? v : bad(p));
 
@@ -49,7 +62,7 @@ function itemBase(r, p) {
       : str(r.condition, 40, p + ".condition"),
     sales: list(r.sales ?? [], 500, p + ".sales").map((s, k) => ({
       date: date(obj(s, p + ".sales." + k).date, p + ".sales." + k + ".date"),
-      amount: num(s.amount, p + ".sales." + k + ".amount", 0, 1e9),
+      amount: num(s.amount, p + ".sales." + k + ".amount", Number.MIN_VALUE, 1e9),
     })),
     notes: none(r.notes) ? "" : str(r.notes, 5000, p + ".notes"),
     created: none(r.created) ? 0 : num(r.created, p + ".created", 0),
@@ -63,8 +76,10 @@ function itemBase(r, p) {
 }
 
 // Current layout: photos live in their own table, the item lists their ids.
+// Inline photos are refused, not dropped: a mixed row must never lose photos.
 function item(r, p) {
   const out = itemBase(r, p);
+  if (Object.hasOwn(r, "photos")) bad(p + ".photos");
   out.photoIds = list(r.photoIds ?? [], MAX_PHOTOS, p + ".photoIds").map((x, k) =>
     id(x, p + ".photoIds." + k),
   );
@@ -76,6 +91,7 @@ function item(r, p) {
 // and the decoded photo bytes, in order.
 export function legacyItem(r, p = "items") {
   const out = itemBase(r, p);
+  if (Object.hasOwn(r, "photoIds")) bad(p + ".photoIds");
   const photos = list(r.photos ?? [], MAX_PHOTOS, p + ".photos").map((u, k) => {
     if (typeof u !== "string" || !u.startsWith(JPEG_URL)) bad(p + ".photos." + k);
     let bytes;
@@ -86,7 +102,9 @@ export function legacyItem(r, p = "items") {
     } catch {
       bad(p + ".photos." + k);
     }
-    return isJpeg(bytes) ? bytes : bad(p + ".photos." + k);
+    return isJpeg(bytes) && bytes.length <= MAX_BIN
+      ? bytes
+      : bad(p + ".photos." + k);
   });
   return { item: out, photos };
 }
@@ -96,7 +114,7 @@ function photo(r, p) {
   return {
     id: id(r.id, p + ".id"),
     item: id(r.item, p + ".item"),
-    bytes: num(r.bytes, p + ".bytes", 4, 12582912),
+    bytes: num(r.bytes, p + ".bytes", 4, MAX_BIN),
     sha256:
       typeof r.sha256 === "string" && HASH.test(r.sha256)
         ? r.sha256
@@ -107,14 +125,15 @@ function photo(r, p) {
 // Catalogue rows are a cache of public data with a wide, changing shape. Keep
 // them as plain JSON, bounded, with the fields the app reads type-checked.
 function plain(v, p, depth = 0) {
-  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+  if (v === null || typeof v === "boolean") return v;
+  if (typeof v === "string") return wellFormed(v);
   if (typeof v === "number") return Number.isFinite(v) ? v : bad(p);
   if (typeof v !== "object" || depth > 8) bad(p);
   if (Array.isArray(v)) return v.map((x) => plain(x, p, depth + 1));
   const out = {};
   for (const k of Object.keys(v))
     if (k !== "__proto__" && k !== "constructor" && k !== "prototype")
-      out[k] = plain(v[k], p + "." + k, depth + 1);
+      out[wellFormed(k)] = plain(v[k], p + "." + k, depth + 1);
   return out;
 }
 function card(r, p) {
@@ -198,6 +217,21 @@ const CHECK = { items: item, photos: photo, cards: card, watch, alerts: alert, m
 
 // Tables carried by a backup, in the order they are written and restored.
 export const TABLES = ["cards", "watch", "alerts", "meta", "history", "items", "photos"];
+
+// Most rows a backup may hold per table, far above any real collection.
+const LIMITS = {
+  items: 100000,
+  photos: 600000,
+  cards: 100000,
+  watch: 20000,
+  alerts: 100000,
+  history: 40000,
+  meta: 10,
+};
+export const noRows = () => Object.fromEntries(TABLES.map((t) => [t, 0]));
+export function countRow(counts, table) {
+  if (++counts[table] > LIMITS[table]) bad("too many rows in " + table);
+}
 
 export function checkRow(table, row, path = table) {
   const check = Object.hasOwn(CHECK, table) ? CHECK[table] : bad(path);

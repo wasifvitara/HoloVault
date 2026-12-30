@@ -5,6 +5,7 @@
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 
 const PORT = 4189;
@@ -47,6 +48,7 @@ async function unchanged(call, before, label) {
   const now = await call("snapshot", "now");
   if (now.digest !== before.digest)
     assert.fail(label + ": vault changed · " + (await call("diff", "before", "now")).join(" | "));
+  assert.equal(now.side, before.side, label + ": thumbnails or sync tables changed");
   assert.equal(now.staged, 0, label + ": staged rows left behind");
 }
 
@@ -118,6 +120,7 @@ try {
     // The vault that must survive is a different one from the backup's.
     await call("wipe");
     await call("seedVault", { items: 12, seed: 9, size: "small" });
+    await call("seedSide");
     const before = await call("snapshot", "before");
 
     const wrong = await call("restoreFrom", "good", "not the passphrase");
@@ -159,6 +162,8 @@ try {
       ["item with a non-JPEG photo", text('{"version":1,"items":[{"id":"a","name":"x","photos":["data:image/png;base64,iVBORw0KGgo="]}]}'), "invalid"],
       ["item with a script-like id", text('{"version":1,"items":[{"id":"<img onerror=x>","name":"x","photos":[]}]}'), "invalid"],
       ["two items sharing an id", text('{"version":1,"items":[{"id":"a","name":"x","photos":[]},{"id":"a","name":"y","photos":[]}]}'), "invalid"],
+      ["older item that also lists stored photo ids", text('{"version":1,"items":[{"id":"a","name":"x","photos":[],"photoIds":["p1"]}]}'), "invalid"],
+      ["exchange rates with an impossible date", text('{"version":1,"items":[],"meta":[{"id":"rates","date":"2026-02-29","rates":{"EUR":0.6,"USD":0.7}}]}'), "invalid"],
       ["unknown settings row", text('{"version":1,"items":[],"meta":[{"id":"surprise","x":1}]}'), "invalid"],
     ];
     for (const [label, bytes, code] of foreign) {
@@ -191,6 +196,167 @@ try {
     const restored = await call("snapshot", "restored");
     assert.equal(restored.items, 30);
     ok("the untouched backup then restores normally");
+  });
+
+  console.log("authentic files with bad content");
+  await vault(async ({ p, call }) => {
+    await call("seedVault", { items: 10, seed: 13, size: "small" });
+    await call("seedSide");
+    const before = await call("snapshot", "before");
+    const cases = [
+      ["endCounts", "row counts differ"],
+      [["schema", -1.5], "manifest"],
+      [["schema", -1], "manifest"],
+      [["schema", 1], "manifest"],
+      [["schema", 2.5], "manifest"],
+      [["schema", 3.5], "manifest"],
+      [["schema", "2"], "manifest"],
+      [["schema", 3], "", "newer"],
+      ["inlinePhotos", "items.photos"],
+      ["sharedPhotoId", "photos repeats an id"],
+      ["missingPhoto", "item photos missing"],
+      ["photoOrder", "photo out of order"],
+      ["afterEnd", "data after the end marker"],
+      ["photoLength", "photo does not match"],
+      ["photoHash", "photo does not match"],
+      ["notJpeg", "photo does not match"],
+      ["zeroSale", "items.sales.0.amount"],
+      ["saleDate", "items.sales.0.date"],
+      ["historyDate", "history.id"],
+      ["manyHistory", "too many rows in history"],
+    ];
+    for (const [change, reason, code = "invalid"] of cases) {
+      const label = String(change);
+      await call("forge", "forged", PASS, change);
+      const r = await call("restoreFrom", "forged", PASS);
+      assert.deepEqual([r.ok, r.at, r.code], [false, "stage", code], label + ": " + JSON.stringify(r));
+      assert(r.message.includes(reason), label + " refused for another reason: " + r.message);
+      await unchanged(call, before, label);
+    }
+    ok(cases.length + " correctly encrypted files with bad content rejected, each for its own reason");
+
+    await call("forge", "forged", PASS, "none");
+    const good = await call("restoreFrom", "forged", PASS);
+    assert(good.ok, "control file: " + JSON.stringify(good));
+    assert.deepEqual([good.summary.counts.items, good.summary.counts.photos], [2, 3]);
+    ok("the same file without the fault restores");
+
+    await call("forge", "forged", PASS, "loneSurrogate");
+    assert((await call("restoreFrom", "forged", PASS)).ok);
+    const name = await p.evaluate(async () => {
+      const { db } = await import("/test/vault.js");
+      return encodeURIComponent((await db.items.get("a")).name);
+    });
+    assert.equal(name, encodeURIComponent("Pika\ufffd chu"));
+    ok("a malformed name is restored as valid text");
+  });
+
+  console.log("restore sessions");
+  await vault(async ({ p, call }) => {
+    const empty = await call("exportTo", "empty", PASS, FAST);
+    assert(empty.ok && empty.counts.items === 0);
+    await call("forge", "good", PASS, "none");
+    await call("forge", "bad", PASS, "endCounts");
+    await call("seedVault", { items: 10, seed: 14, size: "small" });
+    await call("seedSide");
+    const before = await call("snapshot", "before");
+    const stage = async () => {
+      const r = await call("restoreFrom", "good", PASS, { stageOnly: true });
+      assert(r.ok && typeof r.summary.session === "string" && r.summary.session);
+      return r.summary.session;
+    };
+    const refused = async (session, label) => {
+      const r = await call("commit", session);
+      assert.deepEqual([r.ok, r.code], [false, "invalid"], label + ": " + JSON.stringify(r));
+      await unchanged(call, before, label);
+    };
+    const meddle = (how) =>
+      p.evaluate(async (how) => {
+        const { db } = await import("/test/vault.js");
+        const all = await db.staged.toArray();
+        const { n, ...row } = all.find((s) => s.t === "history");
+        const { n: m, ...marker } = all.find((s) => s.done);
+        if (how === "foreign row") await db.staged.add({ ...row, s: "someone-else" });
+        if (how === "unlabelled row") await db.staged.add({ t: row.t, row: row.row });
+        if (how === "unknown table") await db.staged.add({ ...row, t: "syncstate" });
+        if (how === "extra row") await db.staged.add(row);
+        if (how === "lost row") await db.staged.delete(n);
+        if (how === "lost marker") await db.staged.delete(m);
+        if (how === "second marker") await db.staged.add(marker);
+      }, how);
+
+    const first = await stage();
+    const second = await call("restoreFrom", "bad", PASS);
+    assert.deepEqual([second.ok, second.at], [false, "stage"]);
+    await refused(first, "session replaced by a failed one");
+    ok("a later failed check voids the earlier session");
+
+    const older = await stage();
+    assert.notEqual(await stage(), older);
+    await refused(older, "superseded session");
+    await stage();
+    await refused("not-the-session", "wrong session id");
+    await stage();
+    await refused(undefined, "no session id");
+    ok("superseded, wrong and missing session ids refused");
+
+    const ways = ["foreign row", "unlabelled row", "unknown table", "extra row", "lost row", "lost marker", "second marker"];
+    for (const how of ways) {
+      const session = await stage();
+      await meddle(how);
+      await refused(session, how);
+    }
+    ok(ways.length + " kinds of tampered staging refused before anything is cleared");
+
+    const r = await call("restoreFrom", "empty", PASS);
+    assert(r.ok, "empty vault: " + JSON.stringify(r));
+    const counts = await p.evaluate(async () => {
+      const { db } = await import("/test/vault.js");
+      const out = {};
+      for (const t of ["items", "photos", "thumbs", "cards", "watch", "alerts", "meta", "history", "staged"])
+        out[t] = await db[t].count();
+      return out;
+    });
+    assert(Object.values(counts).every((n) => n === 0), JSON.stringify(counts));
+    ok("a backup of an empty vault restores to an empty vault");
+  });
+
+  console.log("cancelling at the last moment, and size limits");
+  await vault(async ({ call }) => {
+    await call("seedVault", { items: 30, seed: 3 });
+    assert((await call("exportTo", "good", PASS, FAST)).ok);
+    await call("wipe");
+    await call("seedVault", { items: 8, seed: 15, size: "small" });
+    await call("seedSide");
+    const before = await call("snapshot", "before");
+    await call("setFile", "legacy", Array.from(await readFile("test/fixtures/v1-export.json")));
+    await call("setFile", "small", Array.from(Buffer.from('{"version":1,"items":[],"history":[{"id":"2026-12-01","time":1,"total":1}]}')));
+    for (const [name, how] of [
+      ["good", { cancelAtEnd: true }],
+      ["legacy", { cancelAtEnd: true }],
+      ["small", { cancelFirst: true }],
+    ]) {
+      const r = await call("restoreFrom", name, PASS, how);
+      assert.deepEqual([r.ok, r.at, r.code, r.aborted], [false, "stage", "cancelled", true], name + ": " + JSON.stringify(r));
+      await unchanged(call, before, "late cancel of " + name);
+    }
+    ok("cancel on the final progress step is honoured for encrypted and older backups");
+
+    await call("forgeLegacyPhoto", "big", 1);
+    const over = await call("restoreFrom", "big", "");
+    assert.deepEqual([over.ok, over.at, over.code], [false, "stage", "invalid"], JSON.stringify(over));
+    assert(over.message.includes("items.0.photos.0"), over.message);
+    await unchanged(call, before, "oversized legacy photo");
+    await call("forgeLegacyPhoto", "big", 0);
+    const at = await call("restoreFrom", "big", "", { stageOnly: true });
+    assert(at.ok, "photo exactly at the limit: " + JSON.stringify(at));
+    ok("an older photo one byte over the limit is refused, one at the limit is read");
+
+    const limit = 400 * 1048576;
+    const huge = await call("restoreHugeLegacy", limit + 1);
+    assert.deepEqual([huge.ok, huge.code, huge.read], [false, "too-large", false]);
+    await unchanged(call, before, "oversized legacy document");
+    ok("an older backup over 400 MiB is refused without being read");
   });
 
   console.log("not enough space");
@@ -250,6 +416,49 @@ try {
     const partial = await call("exportTo", "y", PASS, FAST);
     assert(partial.ok && partial.missing === 1, JSON.stringify(partial));
     ok("a photo that is not on this device is left out and counted");
+  });
+
+  console.log("export repairs photo links");
+  await vault(async ({ p, call }) => {
+    await call("seedVault", { items: 12, seed: 4, size: "small" });
+    const [a, b, mixed] = await p.evaluate(async () => {
+      const { db } = await import("/test/vault.js");
+      const [a, b, mixed] = (await db.items.toArray()).filter((x) => x.photoIds.length);
+      await db.items.update(b.id, { photoIds: [a.photoIds[0]] });
+      // Half-way through the photo move: the inline copy is the one to keep.
+      const url = "data:image/jpeg;base64," + btoa("\xff\xd8\xff\xe0inline copy");
+      await db.items.update(mixed.id, { photos: [url] });
+      return [a.id, b.id, mixed.id];
+    });
+    const read = () =>
+      p.evaluate(async () => {
+        const { db } = await import("/test/vault.js");
+        const { sha256hex } = await import("/src/hvb.js");
+        const out = {};
+        for (const it of await db.items.toArray()) {
+          const rows = await db.photos.bulkGet(it.photoIds);
+          out[it.id] = { ids: it.photoIds, inline: "photos" in it, owners: rows.map((r) => r?.item), hashes: [] };
+          for (const r of rows)
+            out[it.id].hashes.push(r && (await sha256hex(new Uint8Array(await r.blob.arrayBuffer()))));
+        }
+        return out;
+      });
+    const was = await read();
+    const exp = await call("exportTo", "x", PASS, FAST);
+    assert(exp.ok, JSON.stringify(exp));
+    assert.deepEqual([exp.repaired, exp.missing, exp.damaged], [1, 0, 0]);
+    const r = await call("restoreFrom", "x", PASS);
+    assert(r.ok, JSON.stringify(r));
+    const now = await read();
+    assert.equal(now[b].ids.length, 1);
+    assert.notEqual(now[a].ids[0], now[b].ids[0]);
+    assert.deepEqual([now[a].owners[0], now[b].owners[0]], [a, b]);
+    assert.deepEqual([now[a].hashes, now[b].hashes], [was[a].hashes, [was[a].hashes[0]]]);
+    ok("a photo shared by two items is exported once for each and both restore");
+    assert.equal(now[mixed].inline, false);
+    const inline = createHash("sha256").update(Buffer.from("\xff\xd8\xff\xe0inline copy", "latin1")).digest("hex");
+    assert.deepEqual(now[mixed].hashes, [inline]);
+    ok("an item part-way through the photo move is exported from its inline copy");
   });
 
   console.log("0.2 JSON export");

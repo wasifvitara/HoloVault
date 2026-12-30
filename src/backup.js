@@ -7,7 +7,7 @@
 // authenticated, validated and copied into the `staged` table. The swap is then
 // a single transaction: it either replaces everything or changes nothing.
 import { db, uid } from "./data";
-import { photosOf } from "./media";
+import { dataBlob } from "./media";
 import {
   encryptor,
   readRecords,
@@ -16,11 +16,23 @@ import {
   sha256hex,
   BackupError,
   FORMAT,
+  MAX_BIN,
 } from "./hvb.js";
-import { checkRow, legacyItem, isJpeg, SCHEMA, TABLES } from "./schema.js";
+import {
+  checkRow,
+  countRow,
+  legacyItem,
+  isJpeg,
+  noRows,
+  SCHEMA,
+  SUPPORTED,
+  TABLES,
+} from "./schema.js";
 
 export { BackupError };
 export const MIN_PASSPHRASE = 10;
+// Older JSON backups have to be read into memory whole.
+const MAX_LEGACY = 400 * 1048576;
 const APP = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev";
 const SMALL = TABLES.filter((t) => t !== "items" && t !== "photos");
 
@@ -85,6 +97,36 @@ export function blobSink() {
   };
 }
 
+// Names the item in an error, so a bad value can be fixed and the export retried.
+const nameOf = (it) => "“" + String(it.name || it.id).slice(0, 60) + "” · ";
+
+// One item with its photos in order: [{ id, blob, row? }], blob null when the
+// photo is not on this device. The item and its photo rows come from a single
+// transaction, so an edit or the photo move cannot fall between them.
+async function readItem(id) {
+  const { it, rows } = await db.transaction("r", db.items, db.photos, async () => {
+    const it = await db.items.get(id);
+    const inline = Array.isArray(it?.photos);
+    return {
+      it,
+      rows: it && !inline ? await db.photos.bulkGet(it.photoIds || []) : [],
+    };
+  });
+  if (!it) return null;
+  const { photos, photoIds, ...fields } = it;
+  // While an inline copy exists it is the authoritative one.
+  if (Array.isArray(photos))
+    try {
+      return { fields, pics: photos.map((u) => ({ id: uid(), blob: dataBlob(u) })) };
+    } catch {
+      invalid(nameOf(it) + "photo");
+    }
+  return {
+    fields,
+    pics: rows.map((row, k) => ({ id: photoIds[k], blob: row?.blob || null, row })),
+  };
+}
+
 // sink: { write(bytes), close() -> receipt, abort() }
 export async function exportBackup(
   passphrase,
@@ -100,11 +142,13 @@ export async function exportBackup(
         stop(signal);
         return sink.write(b);
       },
-      iterations ? { iterations } : undefined,
+      { iterations },
     );
-    const counts = Object.fromEntries(TABLES.map((t) => [t, 0]));
+    const counts = noRows();
+    const used = new Set();
     let missing = 0,
-      damaged = 0;
+      damaged = 0,
+      repaired = 0;
     await w.json({
       t: "manifest",
       format: FORMAT,
@@ -119,7 +163,7 @@ export async function exportBackup(
         for (const row of await db[t].bulkGet(keys.slice(o, o + 200))) {
           if (!row) continue;
           await w.json({ t: "row", table: t, row: checkRow(t, row) });
-          counts[t]++;
+          countRow(counts, t);
         }
       }
     }
@@ -127,29 +171,35 @@ export async function exportBackup(
     let done = 0;
     for (const id of ids) {
       stop(signal);
-      const it = await db.items.get(id);
+      const it = await readItem(id);
       if (it) {
-        const all = await photosOf(it);
-        const pics = all.filter((p) => p.blob);
-        missing += (it.photoIds ? it.photoIds.length : all.length) - pics.length;
+        const pics = it.pics.filter((p) => p.blob);
+        missing += it.pics.length - pics.length;
+        // Restore needs every photo id to be unique and owned by its item.
+        for (const p of pics) {
+          if (used.has(p.id) || (p.row && p.row.item !== id)) {
+            p.id = uid();
+            repaired++;
+          }
+          used.add(p.id);
+        }
         let row;
         try {
-          row = checkRow("items", { ...it, photoIds: pics.map((p) => p.id) });
+          row = checkRow("items", { ...it.fields, photoIds: pics.map((p) => p.id) });
         } catch (e) {
-          // Name the item, so a bad value can be fixed and the export retried.
-          invalid("“" + String(it.name || id).slice(0, 60) + "” · " + e.message);
+          invalid(nameOf(it.fields) + e.message);
         }
         await w.json({ t: "row", table: "items", row });
-        counts.items++;
+        countRow(counts, "items");
         for (const p of pics) {
           const bytes = new Uint8Array(await p.blob.arrayBuffer());
-          if (!isJpeg(bytes))
-            invalid("“" + String(it.name || id).slice(0, 60) + "” · photo");
+          if (!isJpeg(bytes) || bytes.length > MAX_BIN)
+            invalid(nameOf(it.fields) + "photo");
           const sha256 = await sha256hex(bytes);
           if (p.row?.sha256 && p.row.sha256 !== sha256) damaged++;
           await w.json({ t: "photo", id: p.id, item: id, bytes: bytes.length, sha256 });
           await w.bin(bytes);
-          counts.photos++;
+          countRow(counts, "photos");
         }
       }
       onProgress?.({ phase: "export", done: ++done, total: ids.length });
@@ -158,7 +208,7 @@ export async function exportBackup(
     await w.finish();
     const receipt = await sink.close();
     finished = true;
-    return { counts, missing, damaged, ...receipt };
+    return { counts, missing, damaged, repaired, ...receipt };
   } catch (e) {
     throw normalise(e);
   } finally {
@@ -187,8 +237,12 @@ async function roomFor(bytes) {
     throw new BackupError("space");
 }
 
+// Every staged row carries the session that wrote it: { s, t, row }. The last
+// one is the completion marker { s, done: counts }, written only once the whole
+// file has been accepted, so a partial or mixed staging can never be swapped in.
 function stager() {
-  const counts = Object.fromEntries(TABLES.map((t) => [t, 0]));
+  const session = uid();
+  const counts = noRows();
   const seen = Object.fromEntries(TABLES.map((t) => [t, new Set()]));
   let rows = [],
     weight = 0;
@@ -200,13 +254,18 @@ function stager() {
     await db.staged.bulkAdd(work);
   };
   return {
+    session,
     counts,
-    flush,
+    async finish(signal) {
+      await flush();
+      stop(signal);
+      await db.staged.add({ s: session, done: counts });
+    },
     async add(t, row, bytes = 0) {
       if (seen[t].has(row.id)) invalid(t + " repeats an id");
       seen[t].add(row.id);
-      counts[t]++;
-      rows.push({ t, row });
+      countRow(counts, t);
+      rows.push({ s: session, t, row });
       weight += bytes;
       if (rows.length >= 200 || weight >= 4194304) await flush();
     },
@@ -225,6 +284,7 @@ async function readEncrypted(file, passphrase, stage, { signal, onProgress }) {
     onProgress?.({ phase: "check", done, total }),
   );
   for await (const rec of readRecords(passphrase, source, { signal })) {
+    stop(signal);
     if (ended) invalid("data after the end marker");
     if (rec.bin) {
       if (!meta) invalid("photo data without a description");
@@ -247,8 +307,9 @@ async function readEncrypted(file, passphrase, stage, { signal, onProgress }) {
     if (!j || typeof j !== "object" || Array.isArray(j)) invalid("record");
     if (!manifest) {
       if (j.t !== "manifest" || j.format !== FORMAT) invalid("manifest");
-      if (typeof j.schema !== "number") invalid("manifest");
+      if (!Number.isInteger(j.schema)) invalid("manifest");
       if (j.schema > SCHEMA) throw new BackupError("newer");
+      if (!SUPPORTED.includes(j.schema)) invalid("manifest");
       manifest = j;
     } else if (j.t === "photo") {
       if (!open) invalid("photo without an item");
@@ -288,6 +349,7 @@ async function readLegacy(file, stage, { signal, onProgress }) {
   } catch {
     throw new BackupError("corrupt");
   }
+  stop(signal);
   if (!b || typeof b !== "object" || Array.isArray(b)) invalid("document");
   if (typeof b.version === "number" && b.version > 1)
     throw new BackupError("newer");
@@ -295,8 +357,10 @@ async function readLegacy(file, stage, { signal, onProgress }) {
   for (const t of SMALL) {
     if (b[t] === undefined) continue;
     if (!Array.isArray(b[t])) invalid(t);
-    for (let k = 0; k < b[t].length; k++)
+    for (let k = 0; k < b[t].length; k++) {
+      stop(signal);
       await stage.add(t, checkRow(t, b[t][k], t + "." + k));
+    }
   }
   const total = b.items.length;
   for (let k = 0; k < total; k++) {
@@ -305,6 +369,7 @@ async function readLegacy(file, stage, { signal, onProgress }) {
     b.items[k] = null;
     item.photoIds = [];
     for (const bytes of photos) {
+      stop(signal);
       const id = uid();
       item.photoIds.push(id);
       await stage.add(
@@ -326,21 +391,24 @@ async function readLegacy(file, stage, { signal, onProgress }) {
 }
 
 // Authenticate, validate and stage a backup. The live vault is not touched.
-// Resolves with a summary to show before the owner confirms the swap.
+// Resolves with a summary to show before the owner confirms the swap; its
+// `session` is what commitRestore needs to accept these rows.
 export async function stageBackup(file, passphrase, options = {}) {
   running++;
   try {
     await db.staged.clear();
     const kind = await kindOf(file);
     if (!kind) throw new BackupError("not-backup");
+    if (kind === "json" && file.size > MAX_LEGACY)
+      throw new BackupError("too-large");
     await roomFor(file.size || 0);
     const stage = stager();
     const info =
       kind === "hvb"
         ? await readEncrypted(file, passphrase, stage, options)
         : await readLegacy(file, stage, options);
-    await stage.flush();
-    return { kind, ...info, counts: stage.counts };
+    await stage.finish(options.signal);
+    return { kind, ...info, session: stage.session, counts: stage.counts };
   } catch (e) {
     try {
       await db.staged.clear();
@@ -353,13 +421,42 @@ export async function stageBackup(file, passphrase, options = {}) {
 
 export const discardStaged = () => db.staged.clear();
 
+async function eachStaged(run) {
+  for (let last = 0; ; ) {
+    const batch = await db.staged.where("n").above(last).limit(100).toArray();
+    if (!batch.length) return;
+    await run(batch);
+    last = batch[batch.length - 1].n;
+  }
+}
+
+// Proves the staged rows are one complete session. Returns how many there are.
+async function checkStaged(session) {
+  const counts = noRows();
+  let marker = null;
+  await eachStaged((batch) => {
+    for (const s of batch) {
+      if (s.s !== session) invalid("staged rows from another restore");
+      if (s.done) {
+        if (marker) invalid("staged twice");
+        marker = s.done;
+      } else if (!TABLES.includes(s.t)) invalid("staged table");
+      else counts[s.t]++;
+    }
+  });
+  if (!marker) invalid("staging did not finish");
+  for (const t of TABLES)
+    if (counts[t] !== marker[t]) invalid("staged row counts differ");
+  return TABLES.reduce((n, t) => n + counts[t], 0);
+}
+
 // Replace the vault with the staged backup, all or nothing. Sync bookkeeping
 // belongs to the old vault, so it is cleared and sync is left switched off.
-export async function commitRestore({ onProgress } = {}) {
+export async function commitRestore({ session, onProgress } = {}) {
   running++;
   try {
-    const total = await db.staged.count();
-    if (!total) invalid("nothing staged");
+    if (typeof session !== "string" || !session) invalid("no restore session");
+    let total = 0;
     await db.transaction(
       "rw",
       [
@@ -372,6 +469,7 @@ export async function commitRestore({ onProgress } = {}) {
         db.syncstate,
       ],
       async () => {
+        total = await checkStaged(session);
         for (const t of TABLES) await db[t].clear();
         await db.thumbs.clear();
         await db.outbox.clear();
@@ -385,19 +483,15 @@ export async function commitRestore({ onProgress } = {}) {
         const config = await db.syncstate.get("config");
         if (config)
           await db.syncstate.put({ ...config, enabled: false, restored: Date.now() });
-        let last = 0,
-          done = 0;
-        for (;;) {
-          const batch = await db.staged.where("n").above(last).limit(100).toArray();
-          if (!batch.length) break;
+        let done = 0;
+        await eachStaged(async (batch) => {
           for (const s of batch) {
-            if (!TABLES.includes(s.t)) invalid("staged table");
+            if (s.done) continue;
             await db[s.t].put(s.row);
+            done++;
           }
-          last = batch[batch.length - 1].n;
-          done += batch.length;
           onProgress?.({ phase: "replace", done, total });
-        }
+        });
         await db.staged.clear();
       },
     );

@@ -28,7 +28,8 @@ const MAX_CHUNK = 1048576;
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
 
-// code: not-backup | newer | passphrase | corrupt | invalid | cancelled | space
+// code: not-backup | newer | passphrase | corrupt | invalid | cancelled | space |
+//       too-large
 export class BackupError extends Error {
   constructor(code, message) {
     super(message || code);
@@ -79,6 +80,11 @@ function nonce(prefix, counter, last) {
   return n;
 }
 
+const within = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+const allowed = (iterations, chunk) =>
+  within(iterations, MIN_ITERATIONS, MAX_ITERATIONS) &&
+  within(chunk, MIN_CHUNK, MAX_CHUNK);
+
 function parseHeader(h) {
   if (h.length < HEADER || sniff(h) !== "hvb") fail("not-backup");
   if (h[4] > FORMAT) fail("newer");
@@ -86,13 +92,7 @@ function parseHeader(h) {
   const v = new DataView(h.buffer, h.byteOffset, HEADER);
   const iterations = v.getUint32(8),
     chunk = v.getUint32(36);
-  if (
-    iterations < MIN_ITERATIONS ||
-    iterations > MAX_ITERATIONS ||
-    chunk < MIN_CHUNK ||
-    chunk > MAX_CHUNK
-  )
-    fail("corrupt");
+  if (!allowed(iterations, chunk)) fail("corrupt");
   return { iterations, chunk, salt: h.slice(12, 28), prefix: h.slice(28, 35) };
 }
 
@@ -170,6 +170,8 @@ export async function encryptor(
   write,
   { iterations = ITERATIONS, chunk = CHUNK } = {},
 ) {
+  // Never write a file the reader would refuse.
+  if (!allowed(iterations, chunk)) fail("invalid", "Encryption options");
   const head = new Uint8Array(HEADER);
   head.set([72, 86, 66, 75, FORMAT, 1]);
   const view = new DataView(head.buffer);
@@ -222,8 +224,9 @@ export async function encryptor(
     json: (value) => record(1, enc.encode(JSON.stringify(value)), MAX_JSON),
     bin: (bytes) => record(2, bytes, MAX_BIN),
     async finish() {
-      await flush(true);
+      if (closed) fail("invalid", "Backup already finished");
       closed = true;
+      await flush(true);
     },
   };
 }

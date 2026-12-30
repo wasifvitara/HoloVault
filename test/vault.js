@@ -2,7 +2,7 @@
 // real source modules run in a real browser with real IndexedDB and WebCrypto.
 import { db, value, median, writeItems } from "/src/data.js";
 import { photoRow, thumbOf, tend, dataBlob } from "/src/media.js";
-import { sha256hex } from "/src/hvb.js";
+import { sha256hex, encryptor, MAX_BIN } from "/src/hvb.js";
 import * as backup from "/src/backup.js";
 import * as synth from "/test/synth.js";
 
@@ -88,7 +88,30 @@ export async function snapshot(name) {
     total: s.total,
     staged: s.staged,
     thumbs: await db.thumbs.count(),
+    side: await sideDigest(),
   };
+}
+
+// Tables outside the backup. A failed restore must leave these alone too, but a
+// successful one rebuilds or clears them, so they stay out of `digest`.
+async function sideDigest() {
+  const out = {};
+  for (const t of ["outbox", "syncrow", "syncstate", "synclog"])
+    out[t] = canon(await db[t].toArray());
+  out.thumbs = [];
+  for (const row of await db.thumbs.orderBy("id").toArray())
+    out.thumbs.push([row.id, row.photo, await sha256hex(await bytesOf(row.blob))]);
+  return sha256hex(new TextEncoder().encode(JSON.stringify(out)));
+}
+// Something in every sync table, so "unchanged" has something to protect.
+export async function seedSide() {
+  await db.outbox.put({ kind: "item", key: "1-1-1-1", op: "put", stamp: "s1" });
+  await db.syncrow.put({ kind: "item", key: "1-1-1-1", rev: 3 });
+  await db.syncstate.bulkPut([
+    { id: "config", enabled: true },
+    { id: "cursor", at: 42 },
+  ]);
+  await db.synclog.add({ time: 1, text: "synced" });
 }
 
 // First few places two kept snapshots differ, for a readable failure.
@@ -144,7 +167,7 @@ export async function exportTo(name, passphrase, options = {}) {
       },
     });
     files[name] = r.blob;
-    return { ok: true, bytes: r.bytes, counts: r.counts, missing: r.missing, damaged: r.damaged };
+    return { ok: true, bytes: r.bytes, counts: r.counts, missing: r.missing, damaged: r.damaged, repaired: r.repaired };
   } catch (e) {
     return { ok: false, code: e.code, message: e.message, aborted: calls.abort };
   }
@@ -192,20 +215,23 @@ export async function restoreFrom(name, passphrase, options = {}) {
   const ac = new AbortController();
   let seen = 0;
   let summary;
+  if (options.cancelFirst) ac.abort();
   try {
     summary = await backup.stageBackup(files[name], passphrase, {
       signal: ac.signal,
-      onProgress: () => {
+      onProgress: ({ done, total }) => {
         if (options.cancelAfter && ++seen === options.cancelAfter) ac.abort();
+        if (options.cancelAtEnd && done === total) ac.abort();
       },
     });
   } catch (e) {
-    return { ok: false, at: "stage", code: e.code, message: e.message };
+    return { ok: false, at: "stage", code: e.code, message: e.message, aborted: ac.signal.aborted };
   }
   if (options.stageOnly) return { ok: true, summary };
   try {
     let batches = 0;
     await backup.commitRestore({
+      session: summary.session,
       onProgress: () => {
         if (options.failSwapAt && ++batches === options.failSwapAt)
           throw new Error("simulated failure during the swap");
@@ -279,4 +305,112 @@ export async function measured(name, ...args) {
   } finally {
     clearInterval(timer);
   }
+}
+
+// Swap in whatever is staged, naming a session. Never throws.
+export async function commit(session) {
+  try {
+    return { ok: true, ...(await backup.commitRestore({ session })) };
+  } catch (e) {
+    return { ok: false, code: e.code, message: e.message };
+  }
+}
+
+// An AUTHENTIC encrypted file holding arbitrary records: the only way to test
+// what happens when the content, not the encryption, is wrong.
+export async function writeRecords(name, passphrase, list) {
+  const sink = backup.blobSink();
+  const w = await encryptor(passphrase, sink.write, { iterations: 100000 });
+  for (const r of list) await (r instanceof Uint8Array ? w.bin(r) : w.json(r));
+  await w.finish();
+  files[name] = (await sink.close()).blob;
+}
+
+const tinyJpeg = (n, size = 64) => {
+  const b = new Uint8Array(size).fill(n);
+  b.set([0xff, 0xd8, 0xff, 0xe0]);
+  return b;
+};
+// A small valid backup with one thing changed. "none" must restore.
+export async function forge(name, passphrase, change) {
+  const row = (table, row) => ({ t: "row", table, row });
+  const item = (id, photoIds) => ({
+    id, name: "Item " + id, category: "Other", ref: "", detail: "",
+    auth: "Accepted", condition: "Unknown", notes: "", created: 1,
+    sales: [{ date: "2026-11-30", amount: 5 }], photoIds,
+  });
+  const pic = async (id, owner, bytes) => ({
+    t: "photo", id, item: owner, bytes: bytes.length, sha256: await sha256hex(bytes),
+  });
+  const manifest = { t: "manifest", format: 2, schema: 2, app: "test", created: "2026-12-01T00:00:00.000Z" };
+  const a = item("a", ["p1", "p2"]),
+    b = item("b", ["p3"]);
+  const j = [tinyJpeg(1), tinyJpeg(2), tinyJpeg(3)];
+  const p = [await pic("p1", "a", j[0]), await pic("p2", "a", j[1]), await pic("p3", "b", j[2])];
+  const history = [{ id: "2026-12-01", time: 1, total: 5 }];
+  const counts = { cards: 0, watch: 0, alerts: 0, meta: 0, history: 1, items: 2, photos: 3 };
+  let first = [p[0], j[0], p[1], j[1]];
+  const tail = [];
+  const changes = {
+    none() {},
+    endCounts: () => counts.items++,
+    schema: (v) => (manifest.schema = v),
+    inlinePhotos: () => (a.photos = []),
+    sharedPhotoId() {
+      b.photoIds = ["p1"];
+      p[2].id = "p1";
+    },
+    missingPhoto: () => (first = [p[0], j[0]]),
+    photoOrder: () => (first = [p[1], j[1], p[0], j[0]]),
+    afterEnd: () => tail.push(row("history", { id: "2026-12-02", time: 1, total: 5 })),
+    photoLength: () => p[0].bytes++,
+    photoHash: () => (p[0].sha256 = "0".repeat(64)),
+    async notJpeg() {
+      j[0] = new Uint8Array(64).fill(7);
+      p[0] = await pic("p1", "a", j[0]);
+      first = [p[0], j[0], p[1], j[1]];
+    },
+    zeroSale: () => (a.sales[0].amount = 0),
+    saleDate: () => (a.sales[0].date = "2026-11-31"),
+    historyDate: () => (history[0].id = "2026-02-30"),
+    manyHistory() {
+      history.length = 0;
+      for (let n = 0; n < 40001; n++)
+        history.push({ id: new Date(Date.UTC(1900, 0, 1 + n)).toISOString().slice(0, 10), time: 1, total: 1 });
+      counts.history = history.length;
+    },
+    loneSurrogate: () => (a.name = "Pika\ud83d chu"),
+  };
+  const [kind, value] = [].concat(change);
+  await changes[kind](value);
+  await writeRecords(name, passphrase, [
+    manifest,
+    ...history.map((h) => row("history", h)),
+    row("items", a),
+    ...first,
+    row("items", b),
+    p[2],
+    j[2],
+    { t: "end", counts },
+    ...tail,
+  ]);
+}
+
+// A 0.2 JSON export whose single photo decodes to MAX_BIN + extra bytes.
+export function forgeLegacyPhoto(name, extra) {
+  const bytes = tinyJpeg(1, MAX_BIN + extra);
+  let s = "";
+  for (let o = 0; o < bytes.length; o += 30000)
+    s += btoa(String.fromCharCode.apply(null, bytes.subarray(o, o + 30000)));
+  const item = { id: "a", name: "x", photos: ["data:image/jpeg;base64," + s] };
+  setFile(name, new TextEncoder().encode(JSON.stringify({ version: 1, items: [item] })));
+}
+// A JSON file that claims a size without occupying it, and records being read.
+export async function restoreHugeLegacy(size) {
+  const f = new Blob(['{"version":1,"items":[]}']);
+  let read = false;
+  Object.defineProperty(f, "size", { value: size });
+  f.text = async () => ((read = true), '{"version":1,"items":[]}');
+  files.huge = f;
+  return { ...(await restoreFrom("huge", "", { stageOnly: true })), read };
 }

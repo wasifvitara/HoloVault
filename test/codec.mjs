@@ -250,6 +250,51 @@ const sample = [
   ok("writer refuses oversized rows and writes after finish");
 }
 
+// The writer refuses options its own reader would reject, before any output.
+{
+  let writes = 0;
+  const make = (options) =>
+    code(encryptor(PASS, async () => void writes++, { ...FAST, ...options }));
+  const started = Date.now();
+  for (const options of [
+    { iterations: 0 },
+    { iterations: 99999 },
+    { iterations: 10000001 },
+    { iterations: 100000.5 },
+    { iterations: "100000" },
+    { iterations: NaN },
+    { iterations: null },
+    { chunk: 0 },
+    { chunk: 255 },
+    { chunk: 1048577 },
+    { chunk: 1024.5 },
+    { chunk: -1024 },
+    { chunk: "1024" },
+  ])
+    assert.equal(await make(options), "invalid", JSON.stringify(options));
+  assert.equal(writes, 0);
+  assert(Date.now() - started < 1000, "options must be checked before key derivation");
+  for (const chunk of [256, 1048576])
+    same(await open(await seal(sample, { iterations: 100000, chunk })), sample);
+  ok("writer option bounds");
+
+  const out = [];
+  const w = await encryptor(PASS, async (b) => void out.push(b), FAST);
+  await w.json({ a: 1 });
+  await w.finish();
+  const n = out.length;
+  assert.equal(await code(w.finish()), "invalid");
+  assert.equal(out.length, n);
+  same(await open(concat(out)), [{ a: 1 }]);
+
+  const both = [];
+  const w2 = await encryptor(PASS, async (b) => void both.push(b), FAST);
+  const ends = await Promise.all([code(w2.finish()), code(w2.finish())]);
+  assert.deepEqual(ends, ["no error", "invalid"]);
+  same(await open(concat(both)), []);
+  ok("a second finish is refused and writes nothing");
+}
+
 // Cancellation and backpressure.
 {
   const file = await seal(sample);

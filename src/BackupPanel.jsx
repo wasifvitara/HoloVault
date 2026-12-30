@@ -9,6 +9,7 @@ import {
   blobSink,
   backupName,
   MIN_PASSPHRASE,
+  BackupError,
 } from "./backup";
 import { hasNative, nativeSink } from "./native";
 import { tend } from "./media";
@@ -21,6 +22,7 @@ const WHY = {
   newer:
     "This backup was made by a newer HoloVault. Update the app, then try again.",
   invalid: "This backup contains data HoloVault cannot read.",
+  "too-large": "This older backup is too large to read on this phone.",
   space: "Not enough free space on this phone.",
   cancelled: "Cancelled.",
   failed: "Something went wrong.",
@@ -110,7 +112,8 @@ export function Backup({ say, go }) {
           " · " +
           plural(r.counts.photos, "photo") +
           (r.missing ? " · " + plural(r.missing, "photo") + " not on this phone left out" : "") +
-          (r.damaged ? " · " + plural(r.damaged, "photo") + " may be damaged" : ""),
+          (r.damaged ? " · " + plural(r.damaged, "photo") + " may be damaged" : "") +
+          (r.repaired ? " · " + plural(r.repaired, "photo link") + " repaired" : ""),
       );
       reset();
     } catch (err) {
@@ -130,7 +133,13 @@ export function Backup({ say, go }) {
         signal,
         onProgress: setProgress,
       });
-      setOwned(await db.items.count());
+      const count = await db.items.count();
+      // Cancelled, or Settings closed, after the last check inside the engine.
+      if (signal.aborted) {
+        await discardStaged();
+        throw new BackupError("cancelled");
+      }
+      setOwned(count);
       setSummary(s);
       setProgress(null);
       setStep("confirm");
@@ -164,7 +173,7 @@ export function Backup({ say, go }) {
     setStep("replacing");
     const s = summary;
     try {
-      await commitRestore({ onProgress: setProgress });
+      await commitRestore({ session: s.session, onProgress: setProgress });
       tend();
       go("Home");
       say("Restored · " + plural(s.counts.items, "item"));
