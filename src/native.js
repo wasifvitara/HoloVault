@@ -29,6 +29,9 @@
 // State is {"lock":60,"screenshots":false,"secure":true}. lock is in seconds:
 // 0, 60, 300, or -1 for only on a fresh start. An invalid change is ignored
 // and still answered with the state in force.
+//
+// One-way messages with no answer:
+//   -> haptic                        a short confirmation the owner can feel
 import { BackupError } from "./hvb.js";
 
 let port = null;
@@ -44,6 +47,8 @@ window.addEventListener("message", (e) => {
 
 export const hasNative = () => !!port;
 export const post = (message) => port?.postMessage(message);
+// Whether the Android shell is listening.
+export const hasPort = () => !!port;
 
 // Calls fn with every message from Android. Returns a function that stops it.
 // A listener that throws cannot disturb the others, including an export.

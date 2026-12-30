@@ -725,6 +725,15 @@ public class Main extends Activity {
         else enable();
         return;
       }
+      if (msg.equals("haptic")) {
+        // A confirmation the owner can feel, for a capture made while they
+        // are looking at the card. Follows Android's own touch feedback
+        // setting and needs no permission.
+        if (web != null && !locked) web.performHapticFeedback(
+          HapticFeedbackConstants.CONFIRM
+        );
+        return;
+      }
       if (msg.equals("disable")) {
         getSystemService(JobScheduler.class).cancel(17);
         prefs().edit().putBoolean("enabled", false).apply();

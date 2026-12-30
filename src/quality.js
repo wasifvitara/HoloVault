@@ -261,7 +261,11 @@ export function measure(whole, full = Math.max(whole.width, whole.height), detai
 }
 
 function pixels(img, x, y, w, h, width, height) {
-  const canvas = document.createElement("canvas");
+  // The live scanner measures in a worker, where there is no document.
+  const canvas =
+    typeof document === "undefined"
+      ? new OffscreenCanvas(1, 1)
+      : document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(width));
   canvas.height = Math.max(1, Math.round(height));
   const g = canvas.getContext("2d", { willReadFrequently: true });

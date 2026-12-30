@@ -35,6 +35,11 @@ db.version(3).stores({
   checks: "id",
   pages: "id",
 });
+// Additive, and local to this phone like the two above.
+// captures   photos from the live scanner not saved as items yet: see tray.js
+db.version(4).stores({
+  captures: "id",
+});
 export const starter = seed,
   rates = fx;
 export const DAY = 86400000;

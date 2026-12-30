@@ -74,6 +74,7 @@ import {
   usePages,
   useReplacing,
 } from "./ScanParts";
+import { LiveEntry, LiveScan } from "./LiveScan";
 import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
@@ -818,6 +819,7 @@ function App() {
               {
                 settings: "Settings",
                 scan: "Add to vault",
+                live: "Live scan",
                 item: "Item details",
                 guide: "Card guide",
               }[modal.type]
@@ -826,7 +828,12 @@ function App() {
             {modal.type === "guide" && (
               <Detail {...{ c: modal.c, watch, edit, fx, money, say }} />
             )}
-            {modal.type === "scan" && <Scan {...{ say, edit, go }} />}
+            {modal.type === "scan" && (
+              <Scan {...{ say, edit, go }} live={() => show({ type: "live" })} />
+            )}
+            {modal.type === "live" && (
+              <LiveScan {...{ say, go, blank, closing }} back={scan} />
+            )}
             {modal.type === "item" && (
               <Item
                 {...{
@@ -966,7 +973,7 @@ function Photo({ on, label = "Choose photos", camera = false, disabled }) {
 }
 const FULL =
   "You have " + MAX_PAGES + " pages in progress. Save or discard one to scan another.";
-function Scan({ edit, go, say }) {
+function Scan({ edit, go, say, live }) {
   const [mode, set] = state("Single"),
     [page, turn] = state(null),
     [busy, spin] = state(false);
@@ -1037,6 +1044,7 @@ function Scan({ edit, go, say }) {
   }
   return (
     <>
+      {!page && <LiveEntry open={live} disabled={held} />}
       <fieldset
         disabled={held}
         style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}

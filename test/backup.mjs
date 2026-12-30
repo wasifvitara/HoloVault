@@ -595,7 +595,7 @@ try {
       return out;
     });
   const checkMoved = (got, expected) => {
-    assert.equal(got.version, 3);
+    assert.equal(got.version, 4);
     assert.equal(got.inline, 0, "inline photos left behind");
     assert.deepEqual(Object.keys(got.items).sort(), Object.keys(expected).sort());
     let photos = 0,
@@ -615,8 +615,8 @@ try {
   await vault(async ({ p, call }) => {
     const expected = await makeV1(p, 40);
     const first = await readMoved(p);
-    // The schema version: 2 added photo storage and sync, 3 the local scan stores.
-    assert.equal(first.version, 3);
+    // The schema version: 2 added photo storage and sync, 3 the local scan stores, 4 live scans.
+    assert.equal(first.version, 4);
     assert.equal(first.inline, Object.keys(expected).length, "opening the database must not move anything by itself");
     assert.equal(first.photos, 0);
     ok("0.2 database opens under the new schema with every row in place");

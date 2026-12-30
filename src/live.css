@@ -1,0 +1,291 @@
+/* The live scanner */
+.liveEntry {
+  margin: 4px 0 16px;
+}
+.liveEntry small {
+  margin-top: 8px;
+}
+.sheet.live {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  border-radius: 0;
+  overflow: hidden auto;
+}
+.sheet.live .heading {
+  flex: none;
+}
+.liveView {
+  position: relative;
+  flex: 1 1 260px;
+  min-height: 260px;
+  overflow: hidden;
+  border-radius: 18px;
+  background: #05080d;
+}
+/* The whole frame is in view: what is seen is what the shutter takes. */
+.liveView video,
+.liveOutline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.liveView video.off {
+  opacity: 0;
+}
+.liveOutline {
+  pointer-events: none;
+}
+.liveOutline polygon {
+  fill: #80f2d31f;
+  stroke: var(--mint);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.liveOutline polygon.amber {
+  fill: #ffcf7d1a;
+  stroke: var(--amber);
+  stroke-dasharray: 9 6;
+}
+.sheet .liveLine,
+.sheet .liveDone {
+  position: absolute;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 9px 14px;
+  border-radius: 14px;
+  background: #0b111ae6;
+  color: #f6f8fb;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+  transform: translateX(-50%);
+}
+.sheet .liveLine {
+  bottom: 12px;
+}
+.sheet .liveLine.amber {
+  color: var(--amber);
+}
+.liveLine svg,
+.liveDone svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+.sheet .liveDone {
+  top: 12px;
+  background: var(--mint);
+  color: #09221d;
+  font-weight: 800;
+}
+.liveCard {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow: auto;
+  padding: 18px 20px;
+  text-align: center;
+}
+/* Centred while it fits, and scrolling from the top when it does not. */
+.liveCard > :first-child {
+  flex: none;
+  margin-top: auto;
+}
+.liveCard > :last-child {
+  margin-bottom: auto;
+}
+.liveCard > svg {
+  width: 34px;
+  height: 34px;
+  color: var(--mint);
+}
+.liveCard h3,
+.liveOne h3 {
+  margin: 10px 0 0;
+  font-size: 17px;
+}
+.sheet .liveCard p {
+  max-width: 34em;
+  margin: 8px 0 14px;
+}
+.liveCard button {
+  flex: none;
+  min-width: 220px;
+}
+.liveCard button + button {
+  margin-top: 10px;
+}
+.liveOne {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 12px 12px;
+  background: #0b111a;
+}
+.liveOne:focus {
+  outline: 0;
+}
+.liveOneHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.liveOne h3 {
+  margin: 0;
+}
+.liveOneHead button {
+  width: 48px;
+}
+.liveOnePhoto {
+  flex: 1;
+  min-height: 0;
+}
+.liveOnePhoto img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.sheet .liveWarn {
+  margin: 0;
+  color: var(--amber);
+}
+.liveOneButtons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.liveOneButtons button {
+  flex: 1 1 auto;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.liveTray {
+  flex: none;
+  min-height: 92px;
+  margin-top: 10px;
+}
+.sheet .liveTray p {
+  margin: 0;
+  padding: 24px 0;
+}
+.liveTray ol {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 3px;
+  overflow-x: auto;
+  list-style: none;
+  scrollbar-width: none;
+}
+.liveTray li {
+  flex: none;
+}
+.liveTray button {
+  position: relative;
+  width: 62px;
+  height: 86px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: #0b111a;
+}
+.liveTray button[aria-pressed="true"] {
+  outline: 2px solid var(--mint);
+}
+.liveTray :is(img, s) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.liveTray b {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 7px;
+  background: #0b111ae0;
+  font-size: 12px;
+  line-height: 18px;
+}
+.liveTray .flag {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  left: 3px;
+  justify-content: center;
+  padding: 2px 3px;
+  font-size: 11px;
+}
+.liveBar {
+  display: grid;
+  flex: none;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 14px;
+  margin-top: 8px;
+}
+.liveBar > button {
+  min-width: 0;
+  min-height: 52px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.liveBar .liveShutter {
+  width: 72px;
+  height: 72px;
+  padding: 5px;
+  border: 3px solid #f6f8fb;
+  border-radius: 50%;
+}
+.liveShutter i {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: var(--mint);
+}
+.liveShutter i.busy {
+  background: var(--amber);
+}
+.liveFoot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+}
+.liveFoot small {
+  font-size: 12px;
+}
+.liveFoot button {
+  flex: none;
+  color: var(--dim);
+  font-size: 13px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="off"]) {
+    .liveDone {
+      animation: fade 0.16s ease-out;
+    }
+    .liveOutline polygon {
+      transition: stroke 0.15s;
+    }
+  }
+}
