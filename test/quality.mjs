@@ -2,13 +2,14 @@
 import assert from "node:assert/strict";
 import { measure, SIDE, WINDOW, METHOD, ISSUES, LIMITS } from "../src/quality.js";
 import {
-  card, drawCard, picture, print, blank, blurred, glared, dimmed, noisy, smaller, middle,
+  card, drawCard, picture, print, blank, blurred, glared, dimmed, crushed, noisy, smaller, middle, jpeg,
 } from "./cards.js";
 
-// As the app does it: a small copy of the whole photo, and the middle of it as
-// it is stored. Every picture here is within the stored size already.
-const check = (p) =>
+// As the app does it: stored as a JPEG, decoded, then a small copy of the whole
+// photo and the middle of it. Every picture here is within the stored size.
+const look = (p) =>
   measure(smaller(p, SIDE), Math.max(p.width, p.height), middle(p, WINDOW));
+const check = (p) => look(jpeg(p));
 let passed = 0;
 const is = (name, p, wanted) => {
   const got = check(p);
@@ -27,11 +28,13 @@ is("sharp, white print blown out", card(1000, 1400, undefined, 7, 255), []);
 is("slightly soft", blurred(sharp, 1), []);
 is("a little soft", blurred(sharp, 2), []);
 is("a small reflection", glared(sharp, 0.12), []);
+is("ordinary indoor light", dimmed(sharp, 0.6), []);
 is("a dim room", dimmed(sharp, 0.5), []);
 is("a card on a white table", drawCard(picture(1000, 1400, [254, 254, 254]), 200, 250, 600, 860), []);
 is("one pocket of a 3 × 3 page", card(500, 700), []);
 // Nothing to judge sharpness by is not a blurred photo.
 is("an empty grey pocket", noisy(picture(1000, 1400, [90, 90, 96]), 20), []);
+is("an empty black pocket", noisy(picture(660, 885, [24, 24, 26]), 6), []);
 is("a sheet of white paper", picture(1000, 1400, [255, 255, 255]), []);
 
 is("small print", print(), []);
@@ -39,7 +42,12 @@ is("small print with sensor noise", noisy(print(), 20), []);
 
 // Blur in pixels of the stored photo: 2 is quiet and 3 is not, whatever the
 // size of the card or its print, and it is measured as rising.
-for (const [name, p] of [["card", sharp], ["pocket", card(857, 1200)], ["small print", print()]]) {
+for (const [name, p] of [
+  ["card", sharp],
+  ["pocket", card(857, 1200)],
+  ["small pocket", card(500, 700)],
+  ["small print", print()],
+]) {
   let before = check(p).edge;
   for (const sigma of [1, 2, 3, 4, 6]) {
     const got = is(name + ", blur " + sigma, blurred(p, sigma), sigma > 2 ? ["blur"] : []);
@@ -47,6 +55,13 @@ for (const [name, p] of [["card", sharp], ["pocket", card(857, 1200)], ["small p
     assert(got.edge > before, name + ", blur " + sigma + " measured as " + got.edge);
     before = got.edge;
   }
+}
+// The small steps a JPEG leaves in smooth areas do not pass for sharp edges,
+// even in a file saved twice, or at a much lower quality than the app's.
+for (const quality of [84, 50, 30]) {
+  const got = is("blur 5, first saved at " + quality, jpeg(blurred(sharp, 5), quality), ["blur"]);
+  const plain = look(blurred(sharp, 5));
+  assert(Math.abs(got.edge - plain.edge) < 1, quality + ": " + got.edge + ", " + plain.edge);
 }
 for (const sigma of [8, 12, 20]) is("blur " + sigma, blurred(sharp, sigma), ["blur"]);
 is("blur 2 with sensor noise", noisy(blurred(sharp, 2), 20), []);
@@ -63,7 +78,10 @@ for (const [sigma, issues] of [[0, []], [2, []], [5, ["blur"]]]) {
   assert.equal(got.from, "whole");
 }
 // The same without the detail pixels, and at the same scale.
-const alone = (p) => measure(smaller(p, SIDE), Math.max(p.width, p.height));
+const alone = (p) => {
+  const saved = jpeg(p);
+  return measure(smaller(saved, SIDE), Math.max(p.width, p.height));
+};
 assert.deepEqual([alone(sharp).from, alone(sharp).issues], ["whole", []]);
 assert.deepEqual(alone(blurred(sharp, 5)).issues, ["blur"]);
 
@@ -75,6 +93,7 @@ for (const [x, y] of [[0.55, 0.35], [0.3, 0.25], [0.5, 0.7], [0.9, 0.3]])
   is("glare at " + x + ", " + y, glared(sharp, 0.35, x, y), ["glare"]);
 
 is("dark", dimmed(sharp, 0.2), ["dark"]);
+is("brightness lowered, detail lost", crushed(sharp, 145), ["dark"]);
 is("very dark", dimmed(sharp, 0.08), ["dark"]);
 is("tiny", card(245, 337), ["small"]);
 is("tiny and dark", dimmed(card(245, 337), 0.2), ["small", "dark"]);

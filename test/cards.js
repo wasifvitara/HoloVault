@@ -106,6 +106,8 @@ export const glared = (p, radius = 0.3, cx = 0.55, cy = 0.35) =>
     const d = Math.hypot(x - cx * p.width, y - cy * p.height) / (radius * p.width);
     return v + 420 * Math.exp(-2 * d * d * d);
   });
+// Brightness lowered by a fixed amount: the darker detail is lost altogether.
+export const crushed = (p, by) => each(p, (v) => v - by);
 export const dimmed = (p, by) => each(p, (v) => v * by);
 export function noisy(p, amount, seed = 3) {
   const r = rng(seed);
@@ -176,4 +178,92 @@ export function bmp({ data, width, height }) {
       b[o + 2] = data[i];
     }
   return b;
+}
+
+// ---- As the app stores it ----
+// What a JPEG file does to a picture: blocks of 8 x 8 are turned into waves and
+// each wave is rounded by the standard tables, with colour at half size. The
+// rest of the format loses nothing, so this is the picture as decoded again.
+// 84 is the quality crops() in media.js uses.
+const BRIGHT = [
+  16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+  14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+  18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+  49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+];
+const CORNER = [17, 18, 24, 47, 18, 21, 26, 66, 24, 26, 56, 99, 47, 66, 99, 99];
+const COLOUR = BRIGHT.map((_, i) =>
+  i >> 3 < 4 && (i & 7) < 4 ? CORNER[(i >> 3) * 4 + (i & 7)] : 99,
+);
+const WAVE = Array.from({ length: 8 }, (_, u) =>
+  Array.from(
+    { length: 8 },
+    (_, x) => (u ? 0.5 : Math.SQRT1_2 / 2) * Math.cos(((2 * x + 1) * u * Math.PI) / 16),
+  ),
+);
+function rounded(plane, w, h, table) {
+  const out = new Float32Array(w * h),
+    half = new Float64Array(64),
+    full = new Float64Array(64);
+  for (let by = 0; by < h; by += 8)
+    for (let bx = 0; bx < w; bx += 8) {
+      for (let y = 0; y < 8; y++)
+        for (let u = 0; u < 8; u++) {
+          let sum = 0;
+          for (let x = 0; x < 8; x++)
+            sum += (plane[Math.min(h - 1, by + y) * w + Math.min(w - 1, bx + x)] - 128) * WAVE[u][x];
+          half[8 * y + u] = sum;
+        }
+      for (let v = 0; v < 8; v++)
+        for (let u = 0; u < 8; u++) {
+          let sum = 0;
+          for (let y = 0; y < 8; y++) sum += half[8 * y + u] * WAVE[v][y];
+          const by = table[8 * v + u];
+          full[8 * v + u] = Math.round(sum / by) * by;
+        }
+      for (let v = 0; v < 8; v++)
+        for (let x = 0; x < 8; x++) {
+          let sum = 0;
+          for (let u = 0; u < 8; u++) sum += full[8 * v + u] * WAVE[u][x];
+          half[8 * v + x] = sum;
+        }
+      for (let y = 0; y < 8 && by + y < h; y++)
+        for (let x = 0; x < 8 && bx + x < w; x++) {
+          let sum = 0;
+          for (let v = 0; v < 8; v++) sum += half[8 * v + x] * WAVE[v][y];
+          out[(by + y) * w + bx + x] = Math.min(255, Math.max(0, sum + 128));
+        }
+    }
+  return out;
+}
+export function jpeg(p, quality = 84) {
+  const { width: w, height: h, data: d } = p,
+    scale = quality < 50 ? 5000 / quality : 200 - 2 * quality,
+    table = (t) => t.map((q) => Math.min(255, Math.max(1, Math.floor((q * scale + 50) / 100))));
+  const cw = (w + 1) >> 1,
+    ch = (h + 1) >> 1,
+    small = (i) => (Math.floor(i / w) >> 1) * cw + ((i % w) >> 1);
+  const bright = new Float32Array(w * h),
+    [blue, red, n] = [0, 0, 0].map(() => new Float32Array(cw * ch));
+  for (let i = 0; i < w * h; i++) {
+    const [r, g, b] = [d[4 * i], d[4 * i + 1], d[4 * i + 2]],
+      j = small(i);
+    bright[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    blue[j] += 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    red[j] += 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    n[j]++;
+  }
+  const mean = (a) => a.map((v, j) => v / n[j]);
+  const y = rounded(bright, w, h, table(BRIGHT)),
+    cb = rounded(mean(blue), cw, ch, table(COLOUR)),
+    cr = rounded(mean(red), cw, ch, table(COLOUR));
+  const out = picture(w, h);
+  for (let i = 0; i < w * h; i++) {
+    const b = cb[small(i)] - 128,
+      r = cr[small(i)] - 128;
+    out.data[4 * i] = y[i] + 1.402 * r;
+    out.data[4 * i + 1] = y[i] - 0.344136 * b - 0.714136 * r;
+    out.data[4 * i + 2] = y[i] + 1.772 * b;
+  }
+  return out;
 }

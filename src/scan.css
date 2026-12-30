@@ -105,14 +105,65 @@
   font-size: 14px;
   font-weight: 700;
 }
-.tool .links {
-  flex-wrap: wrap;
+/* The cut controls and the whole grid fit on the screen together: the controls
+   are one row, and the pockets share the height left under them. */
+.cutter {
+  margin-top: 10px;
+  /* The sheet's heading stays on top. */
+  scroll-margin-top: 72px;
 }
-.tool .four > * {
-  flex: 1 1 calc(50% - 5px);
+.cutter:focus {
+  outline: 0;
 }
-.sheet .tool p {
-  margin: 12px 0 0;
+.cutter .steps {
+  display: flex;
+  gap: 10px;
+}
+.cutter .steps > div {
+  display: grid;
+  flex: 2;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+.cutter .steps > div + div {
+  flex: 4;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.cutter small {
+  grid-column: 1 / -1;
+  font-size: 12px;
+}
+.sheet .cutter .soft {
+  flex-direction: column;
+  gap: 2px;
+  min-height: 52px;
+  padding: 0;
+  font-size: 11.5px;
+}
+.cutter .soft svg {
+  width: 18px;
+  height: 18px;
+}
+.cutState {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.sheet .cutState p {
+  flex: 1;
+  margin: 0;
+}
+.cutState button {
+  min-width: 56px;
+  padding: 0 8px;
+  color: var(--mint);
+}
+.pockets.page.cutting {
+  margin-top: 0;
+}
+.pockets.page.cutting :is(img, s) {
+  height: 100%;
+  max-height: calc((95dvh - 240px) / var(--rows));
 }
 .sheet .tool .soft {
   min-height: 48px;

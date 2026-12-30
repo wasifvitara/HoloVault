@@ -3,7 +3,7 @@
 
 // Raise this whenever a measurement or a limit below changes: results saved
 // under an older version are then worked out again.
-export const METHOD = 2;
+export const METHOD = 3;
 
 // Longest side, in pixels, that a photo is drawn at to measure everything but
 // its sharpness. Shrinking hides blur, so that is measured on a window of up to
@@ -20,10 +20,10 @@ export const LIMITS = {
   // small   longest side of the photo itself
   small: 480,
   // dark    brightness (0 to 255) that only the lightest 5% of the photo exceeds
-  dark: 72,
-  // blur    pixels of the stored photo that the sharpest edges in the middle
-  //         take to go from dark to light
-  blur: 5.5,
+  dark: 100,
+  // blur    pixels of the stored photo over which the clearest edges in the
+  //         middle go from 10% to 90% of the way between dark and light
+  blur: 6,
   // soft    the same for the whole photo, used only if the middle has too few
   //         clear edges to tell. Looser, as the small copy tells less
   soft: 7.5,
@@ -31,25 +31,22 @@ export const LIMITS = {
   glare: 0.05,
 };
 // How the measurements are taken.
-// EDGE   short runs of pixels along rows and columns; only those with a clear
-//        change from dark to light count, and they must be at least `enough`
-//        of all runs. Two things keep sensor noise from passing for sharpness:
-//        a run is the average of `lines` neighbours, and at the stored size
-//        steepness is taken over `span` pixels, so nothing measures under that
+// PLAIN  a photo is only called dark if its darkest 5% is below this share of
+//        its lightest 5%: an empty pocket or a bare table is even all over, and
+//        there is no card in it to be too dark to judge
+// EDGE   every `step` pixels a line is read across and down the picture, each
+//        the average of `lines` neighbours. It is split wherever it turns back
+//        by `back` levels, so noise and the small steps of JPEG blocks neither
+//        end a rise nor pass for one. Rises of at least `contrast` count, there
+//        must be `enough` of them, and of the stronger half the sharpest
+//        quarter (`sharpest`) decides
 // GLARE  patches where every channel is blown out (`clipped`), solid across at
 //        least `solid` of the photo's longest side each way, so white boxes
 //        with print in them do not count; still bright (`still`) for `fade`
 //        pixels past most (`soft`) of their rim; and not lying along much of
 //        the edge of the photo (`frame`)
-const EDGE = {
-  run: 24,
-  step: 8,
-  lines: 5,
-  span: 3,
-  contrast: 48,
-  enough: 0.01,
-  sharpest: 0.1,
-};
+const PLAIN = 0.5;
+const EDGE = { step: 8, lines: 5, back: 12, contrast: 48, enough: 40, sharpest: 0.25 };
 const GLARE = { clipped: 250, solid: 0.05, fade: 5, still: 195, soft: 0.55, frame: 0.2 };
 
 // The fixed vocabulary, most serious first: badge word, then a plain sentence.
@@ -60,36 +57,60 @@ export const ISSUES = {
   glare: ["Glare", "has glare hiding part of the card"],
 };
 
-const at = (sorted, q) => sorted[Math.floor(q * (sorted.length - 1))];
+const at = (list, q) => list.sort((a, b) => a - b)[Math.floor(q * (list.length - 1))];
 
-// How many pixels the sharpest edges take, along rows or down columns. null
-// if there are too few clear edges to tell, as with an empty pocket.
-function edgeWidth(luma, w, h, across, span) {
-  const calm = (o, line) => {
-    let sum = 0;
-    for (let k = 0; k < EDGE.lines; k++) sum += luma[o + k * line];
-    return sum / EDGE.lines;
+// How many pixels the line takes to cover the middle 80% of its way from one
+// turning point to the next. Unlike the steepest single step, this cannot be
+// shortened by one abrupt jump on a gentle slope.
+function riseLength(line, from, to) {
+  const start = line[from],
+    way = line[to] - start,
+    done = (k) => (line[k] - start) / way;
+  let k = from + 1;
+  while (done(k) < 0.9) k++;
+  const end = k - (done(k) - 0.9) / (done(k) - done(k - 1));
+  while (done(k - 1) > 0.1) k--;
+  return end - (k - (done(k) - 0.1) / (done(k) - done(k - 1)));
+}
+
+// The rise length of the clearest edges, reading along rows or down columns.
+// null if there are too few clear edges to tell, as with an empty pocket.
+function edgeWidth(luma, w, h, across) {
+  const [long, wide, next, side] = across ? [w, h, 1, w] : [h, w, w, 1];
+  const line = new Float32Array(long),
+    rises = [];
+  const add = (from, to) => {
+    const size = Math.abs(line[to] - line[from]);
+    if (size >= EDGE.contrast) rises.push({ size, length: riseLength(line, from, to) });
   };
-  const [long, wide, next, line] = across ? [w, h, 1, w] : [h, w, w, 1];
-  let runs = 0;
-  const widths = [],
-    run = new Float32Array(EDGE.run);
-  for (let b = 0; b + EDGE.lines <= wide; b += EDGE.step)
-    for (let a = 0; a + EDGE.run <= long; a += EDGE.run / 2) {
-      runs++;
-      let min = 255,
-        max = 0,
-        jump = 0;
-      for (let k = 0; k < EDGE.run; k++) {
-        const v = (run[k] = calm(b * line + (a + k) * next, line));
-        if (v < min) min = v;
-        if (v > max) max = v;
-        if (k >= span) jump = Math.max(jump, Math.abs(v - run[k - span]) / span);
-      }
-      if (max - min >= EDGE.contrast) widths.push((max - min) / jump);
+  for (let b = 0; b + EDGE.lines <= wide; b += EDGE.step) {
+    for (let a = 0; a < long; a++) {
+      let sum = 0;
+      for (let k = 0; k < EDGE.lines; k++) sum += luma[(b + k) * side + a * next];
+      line[a] = sum / EDGE.lines;
     }
-  if (!widths.length || widths.length < Math.max(20, EDGE.enough * runs)) return null;
-  return at(widths.sort((x, y) => x - y), EDGE.sharpest);
+    // From turning point to turning point. low and high are the extremes since
+    // the last one; `up` is null until the line has gone anywhere.
+    let low = 0,
+      high = 0,
+      up = null;
+    for (let a = 1; a < long; a++) {
+      if (line[a] < line[low]) low = a;
+      if (line[a] > line[high]) high = a;
+      if (up !== false && high < a && line[high] - line[a] >= EDGE.back) {
+        if (high > low) add(low, high);
+        up = false;
+        low = a;
+      } else if (up !== true && low < a && line[a] - line[low] >= EDGE.back) {
+        if (low > high) add(high, low);
+        up = true;
+        high = a;
+      }
+    }
+  }
+  if (rises.length < EDGE.enough) return null;
+  const strong = at(rises.map((r) => r.size), 0.5);
+  return at(rises.filter((r) => r.size >= strong).map((r) => r.length), EDGE.sharpest);
 }
 
 // How far each pixel is from the nearest one where on[i] is not `value`,
@@ -191,9 +212,9 @@ function lumaOf({ data, width, height }) {
   return luma;
 }
 // The worse direction, so a hand that moved sideways is noticed too.
-function edgeOf(luma, w, h, span) {
-  const across = edgeWidth(luma, w, h, true, span),
-    down = edgeWidth(luma, w, h, false, span);
+function edgeOf(luma, w, h) {
+  const across = edgeWidth(luma, w, h, true),
+    down = edgeWidth(luma, w, h, false);
   return across || down ? Math.max(across || 0, down || 0) : null;
 }
 
@@ -209,11 +230,13 @@ export function measure(whole, full = Math.max(whole.width, whole.height), detai
   let light = 255;
   for (let over = counts[255]; light > 0 && over < luma.length * 0.05; )
     over += counts[--light];
+  let deep = 0;
+  for (let under = counts[0]; under < luma.length * 0.05; ) under += counts[++deep];
   // Both in pixels of the stored photo.
-  let edge = detail && edgeOf(lumaOf(detail), detail.width, detail.height, EDGE.span),
+  let edge = detail && edgeOf(lumaOf(detail), detail.width, detail.height),
     limit = LIMITS.blur;
   if (edge === null) {
-    edge = edgeOf(luma, width, height, 1);
+    edge = edgeOf(luma, width, height);
     if (edge !== null) edge *= full / Math.max(width, height);
     limit = LIMITS.soft;
   }
@@ -221,7 +244,7 @@ export function measure(whole, full = Math.max(whole.width, whole.height), detai
   const blur = edge !== null && edge > limit;
   const found = {
     small: full < LIMITS.small,
-    dark: light < LIMITS.dark,
+    dark: light < LIMITS.dark && deep < PLAIN * light,
     blur,
     // White print has a soft rim as well once it is out of focus.
     glare: !blur && glare > LIMITS.glare,

@@ -248,6 +248,29 @@ try {
   // The cut.
   const atFirst = await previews();
   await button("Adjust the cut").click();
+  // The controls and every pocket are on the screen at once, below the heading.
+  const inView = async () => {
+    const { height } = p.viewportSize();
+    const top = await p.locator(".sheet .heading").evaluate((el) => el.getBoundingClientRect().bottom);
+    for (const el of await p.locator(".cutter button, .pockets button").all()) {
+      const box = await el.boundingBox();
+      if (box.y < top - 1 || box.y + box.height > height) return false;
+    }
+    return true;
+  };
+  await until(inView, "controls and pockets in view");
+  await shoot("cut");
+  for (const size of [{ width: 360, height: 640 }, { width: 412, height: 915 }]) {
+    await button("Done").click();
+    await p.setViewportSize(size);
+    await button("Adjust the cut").click();
+    await until(inView, "in view at " + size.width + " x " + size.height);
+    await shoot("cut-" + size.width);
+  }
+  await button("Done").click();
+  assert.equal(await p.locator(".cutter").count(), 0);
+  await p.setViewportSize({ width: 390, height: 844 });
+  await button("Adjust the cut").click();
   await button("Tighter").click();
   await p.getByText("Margin 5% · Not moved").waitFor();
   const changed = (was) =>
@@ -257,7 +280,8 @@ try {
   for (const name of ["Right", "Down", "Down"]) await button(name).click();
   await p.getByText("Margin 5% · Moved 3% right and 6% down").waitFor();
   await changed(tighter);
-  await shoot("cut");
+  assert(await inView(), "still in view after adjusting");
+  await shoot("cut-moved");
   for (let n = 0; n < 6; n++) await button("Tighter").click();
   await until(() => button("Tighter").isDisabled(), "the tightest margin");
   for (const s of await p.locator(".sheet :not(.tabs) > button:visible").all()) {
@@ -647,8 +671,9 @@ try {
     (ids) =>
       new Promise((done) => {
         const c = document.createElement("canvas");
-        c.width = 500;
-        c.height = 700;
+        // Small enough to be marked.
+        c.width = 200;
+        c.height = 280;
         c.toBlob((blob) => {
           indexedDB.open("HoloVault").onsuccess = (e) => {
             const tx = e.target.result.transaction(["items", "photos", "checks"], "readwrite");

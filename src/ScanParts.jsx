@@ -302,6 +302,15 @@ export function BinderPage({ id, close, save, busy, say }) {
   const { views, issues, failed } = usePockets(page);
   const [tool, setTool] = useState(""),
     [pocket, setPocket] = useState(0);
+  // The cut controls sit right above the pockets, and both are brought into view
+  // together, so the effect of a tap can be seen.
+  const cutting = tool === "cut",
+    cutter = useRef(null);
+  useEffect(() => {
+    if (!cutting) return;
+    cutter.current?.scrollIntoView({ block: "start" });
+    cutter.current?.focus({ preventScroll: true });
+  }, [cutting]);
   const taking = useReplacing(id);
   useEffect(() => {
     if (stored === null && !busy) close();
@@ -355,9 +364,46 @@ export function BinderPage({ id, close, save, busy, say }) {
   return (
     <>
       {failed && <p role="alert">This page's photo cannot be read. Discard it and take it again.</p>}
+      {cutting && (
+        <div className="cutter" role="group" aria-label="Adjust the cut" tabIndex={-1} ref={cutter}>
+          <div className="steps">
+            <div role="group" aria-label="Margin around each pocket">
+              <small aria-hidden="true">Margin</small>
+              {step("Looser", Expand, "margin", -1)}
+              {step("Tighter", Shrink, "margin", 1)}
+            </div>
+            <div role="group" aria-label="Move the whole grid">
+              <small aria-hidden="true">Move the grid</small>
+              {step("Left", ArrowLeft, "x", -1)}
+              {step("Right", ArrowRight, "x", 1)}
+              {step("Up", ArrowUp, "y", -1)}
+              {step("Down", ArrowDown, "y", 1)}
+            </div>
+          </div>
+          <div className="cutState">
+            <p role="status">
+              Margin {margin}% · {moved.length ? "Moved " + moved.join(" and ") : "Not moved"}
+            </p>
+            <button
+              type="button"
+              aria-label="Reset the cut"
+              disabled={busy || (margin === CUT.margin && !moved.length)}
+              onClick={() => change(editPage(id, () => ({ cut: CUT })))}
+            >
+              Reset
+            </button>
+            <button type="button" onClick={() => setTool("")}>
+              Done
+            </button>
+          </div>
+        </div>
+      )}
       <div
-        className="pockets page"
-        style={{ gridTemplateColumns: "repeat(" + page.grid + ",1fr)" }}
+        className={"pockets page" + (cutting ? " cutting" : "")}
+        style={{
+          gridTemplateColumns: "repeat(" + page.grid + ",1fr)",
+          "--rows": page.grid,
+        }}
       >
         {Array.from({ length: page.grid ** 2 }, (_, i) => {
           const v = views[i],
@@ -424,33 +470,8 @@ export function BinderPage({ id, close, save, busy, say }) {
         {toggle("cut", "Adjust the cut")}
         {toggle("swap", "Replace a pocket")}
       </div>
-      {tool === "cut" && (
-        <div className="panel tool" role="group" aria-label="Adjust the cut">
-          <h3>Margin around each pocket</h3>
-          <div className="links">
-            {step("Looser", Expand, "margin", -1)}
-            {step("Tighter", Shrink, "margin", 1)}
-          </div>
-          <h3>Move the whole grid</h3>
-          <div className="links four">
-            {step("Left", ArrowLeft, "x", -1)}
-            {step("Right", ArrowRight, "x", 1)}
-            {step("Up", ArrowUp, "y", -1)}
-            {step("Down", ArrowDown, "y", 1)}
-          </div>
-          <p role="status">
-            Margin {margin}% · {moved.length ? "Moved " + moved.join(" and ") : "Not moved"}
-          </p>
-          <button
-            type="button"
-            className="wide"
-            disabled={busy || (margin === CUT.margin && !moved.length)}
-            onClick={() => change(editPage(id, () => ({ cut: CUT })))}
-          >
-            Reset the cut
-          </button>
-          <small>Pockets you replaced keep their own photo.</small>
-        </div>
+      {cutting && Object.keys(page.retakes).length > 0 && (
+        <small>Pockets you replaced keep their own photo.</small>
       )}
       {tool === "swap" && (
         <div className="panel tool" role="group" aria-label="Replace a pocket">
