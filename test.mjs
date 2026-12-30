@@ -137,8 +137,9 @@ try {
     Array.from({ length: 9 }, (_, n) => "Pocket " + (n + 1)),
   );
   await click("Pocket 1");
-  await click("Read text");
-  await p.locator("textarea").waitFor({ timeout: 30000 });
+  // A ninth of a small picture: nothing readable, so the boxes are left to type in.
+  await click("Identify card");
+  await p.getByLabel("Number on the card").waitFor({ timeout: 30000 });
   await p.getByLabel("Close", { exact: true }).click();
   for (const [width, height] of [
     [360, 780],

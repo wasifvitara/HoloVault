@@ -55,7 +55,6 @@ import {
   crops,
   saveItem,
   saveCopy,
-  addItems,
   photosOf,
   thumbUrls,
   tend,
@@ -71,6 +70,8 @@ import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
 import { Sync } from "./SyncPanel";
+import { Identify, Finish, Remember } from "./Identify.jsx";
+import { setName } from "./identify.js";
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { Sheet, Chart, CaptureGuide } from "./Motion";
@@ -1086,7 +1087,10 @@ function Item({
     [amount, amt] = state(""),
     [date, day] = state(today()),
     [text, read] = state(""),
-    [busy, spin] = state(false);
+    [busy, spin] = state(false),
+    // The photo whose suggestions are showing, and the printing chosen here.
+    [seek, look] = state(""),
+    [chosen, choose] = state("");
   const patch = (o) => set((prev) => ({ ...prev, ...o }));
   // The item's photos in order: { id, blob, url, row? }. null until a saved
   // item's photos have loaded, and saving then leaves its photos untouched.
@@ -1417,7 +1421,16 @@ function Item({
       )}
       <div className="links">
         <Photo on={add} disabled={!!hold} />
-        {shots[0]?.blob && (
+        {shots[0]?.blob && i.category === "Pokémon" && (
+          <button
+            className="soft"
+            aria-expanded={seek === shots[0].id}
+            onClick={() => look(seek === shots[0].id ? "" : shots[0].id)}
+          >
+            {seek === shots[0].id ? "Hide card match" : "Identify card"}
+          </button>
+        )}
+        {shots[0]?.blob && i.category !== "Pokémon" && (
           <button
             className="soft"
             disabled={busy}
@@ -1425,20 +1438,7 @@ function Item({
               spin(true);
               try {
                 const t = await readPhoto(shots[0].blob);
-                if (!open()) return;
-                read(t || "No text found");
-                const match = starter.find(
-                  (c) => t.includes(c.name) && t.includes(c.localId),
-                );
-                if (
-                  match &&
-                  confirm("Use " + match.name + " #" + match.localId + "?")
-                )
-                  patch({
-                    name: match.name,
-                    ref: match.id,
-                    detail: match.set + " #" + match.localId,
-                  });
+                if (open()) read(t.trim() ? t : "No text found");
               } catch {
                 if (live.current) say("Text recognition failed");
               } finally {
@@ -1450,7 +1450,40 @@ function Item({
           </button>
         )}
       </div>
-      {text && <textarea value={text} readOnly />}
+      {shots[0]?.blob && <Remember key={shots[0].id} photo={shots[0]} />}
+      {i.category === "Pokémon" && shots[0]?.blob && seek === shots[0].id && (
+        <Identify
+          key={seek}
+          photo={shots[0]}
+          name={i.name}
+          catalog={catalog}
+          on={async (c, fetched) => {
+            if (fetched) await db.cards.put(c);
+            if (!open()) return;
+            patch({
+              ref: c.id,
+              name: c.name,
+              detail: setName(c) + " #" + c.localId,
+              auth: "Needs review",
+            });
+            choose(c.id);
+            setMatches([]);
+            look("");
+            say("Filled in " + c.name + ". Check it, then save.");
+          }}
+        />
+      )}
+      {i.category === "Pokémon" && linked && chosen === i.ref && (
+        <Finish
+          key={i.ref}
+          card={linked}
+          detail={i.detail}
+          on={(detail) => patch({ detail })}
+        />
+      )}
+      {text && i.category !== "Pokémon" && (
+        <textarea aria-label="Text read from the photo" value={text} readOnly />
+      )}
       {input("Name", "name")}
       {i.category === "Pokémon" && (
         <>
@@ -1485,6 +1518,7 @@ function Item({
                       detail: full.set + " #" + c.localId,
                       auth: "Needs review",
                     });
+                    choose(c.id);
                     setMatches([]);
                   } catch {
                     say("Card unavailable");

@@ -1,0 +1,117 @@
+/* Card match panel. Mint: agrees with the card. Amber: something to check. */
+.idPanel {
+  --amber: #ffcf7a;
+  padding: 16px;
+}
+.idPanel label {
+  margin: 0 0 8px;
+}
+.idPanel small + label {
+  margin-top: 20px;
+}
+.idPanel > small {
+  margin-top: 6px;
+}
+.idStrip {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--ink);
+}
+.idStrip img {
+  position: absolute;
+  max-width: none;
+}
+.idSides {
+  display: flex;
+  gap: 8px;
+}
+.idHead {
+  margin: 22px 0 10px;
+  font-size: 15px;
+  font-weight: 650;
+  color: #fff;
+}
+.idPanel .compare {
+  align-items: stretch;
+}
+.idPanel .compare > * {
+  flex: 1;
+  width: 48%;
+  min-width: 0;
+  object-fit: contain;
+}
+.idBlank {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 10px;
+  text-align: center;
+  border: 1px dashed var(--edge);
+  border-radius: 8px;
+  color: var(--dim);
+}
+.idName {
+  display: block;
+  margin-top: 12px;
+  font-size: 17px;
+}
+.idFacts {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.idFacts li,
+.idWarn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.idFacts li + li {
+  margin-top: 6px;
+}
+.idFacts svg,
+.idWarn svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin-top: 1px;
+}
+.idFacts .ok svg {
+  color: var(--mint);
+}
+.idFacts .check,
+.idPanel .idWarn {
+  color: var(--amber);
+}
+.idPanel h3 {
+  margin: 22px 0 4px;
+  font-size: 14px;
+}
+.idPanel .idOther {
+  justify-content: flex-start;
+  padding-inline: 0;
+}
+.idOther > img,
+.idOther > .idBlank {
+  flex: none;
+  width: 52px;
+  aspect-ratio: 0.716;
+  padding: 0;
+  border-radius: 6px;
+  object-fit: contain;
+}
+.idOther > .idBlank small {
+  display: none;
+}
+.idOther .idApart {
+  color: var(--ice);
+}
+.idPanel .tabs {
+  margin-bottom: 0;
+}
