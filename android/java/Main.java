@@ -131,6 +131,31 @@ public class Main extends Activity {
   private static final int GONE_LIMIT = 3;
   private static final long GONE_WINDOW = 120000;
 
+  private static final String CAMERA = "android.permission.CAMERA";
+  // Request codes for the camera permission. 4 is the notification one.
+  private static final int ASK_SCANNER = 5;
+  private static final int ASK_PHOTO = 6;
+  private static final long CAMERA_GRACE = 5000;
+  // Stops the preview even if the page's own function is missing or fails.
+  private static final String STOP_CAMERA =
+    "(() => {" +
+    "try { window.stopVaultCamera?.() } catch (e) {}" +
+    "for (const v of document.querySelectorAll('video'))" +
+    " v.srcObject?.getTracks?.().forEach(t => t.stop());" +
+    "return true })()";
+  // The page's request while Android asks the owner. Cleared before it is
+  // answered, so it is answered once, and only while its page exists.
+  private PermissionRequest scanner;
+  // The photo request waiting for the same permission.
+  private ValueCallback<Uri[]> asking;
+  // This page was given the camera and has not confirmed letting go of it.
+  private boolean cameraOpen;
+  private int cameraGrants;
+  // A page too stuck to confirm is closed, which takes the camera from it.
+  private final Runnable cameraCheck = () -> {
+    if (web != null && cameraOpen && locked && started) pageGone();
+  };
+
   void toast(String s) {
     Toast.makeText(this, s, Toast.LENGTH_LONG).show();
   }
@@ -183,6 +208,8 @@ public class Main extends Activity {
       secure() &&
       SystemClock.elapsedRealtime() - since >= limit * 1000L
     ) lock();
+    cover.removeCallbacks(cameraCheck);
+    if (locked && cameraOpen) cover.postDelayed(cameraCheck, CAMERA_GRACE);
     // The page was lost while the app was out of sight.
     if (!locked && web == null) reveal();
   }
@@ -197,6 +224,7 @@ public class Main extends Activity {
 
   protected void onStop() {
     started = false;
+    releaseCamera();
     long now = SystemClock.elapsedRealtime();
     // Every stop counts. The permission dialog is translucent and only pauses
     // this activity, so it never reaches here by itself.
@@ -212,10 +240,81 @@ public class Main extends Activity {
 
   private void lock() {
     locked = true;
+    releaseCamera();
     cover.setVisibility(View.VISIBLE);
     // Also keeps screen readers and the keyboard away from the content.
     if (web != null) web.setVisibility(View.INVISIBLE);
     if (question != null) question.cancel();
+  }
+
+  private boolean cameraAllowed() {
+    return checkSelfPermission(CAMERA) == 0;
+  }
+
+  // Whether the page may be given the camera at this moment.
+  private boolean showing() {
+    return (
+      web != null && started && !locked && !isFinishing() && !isDestroyed()
+    );
+  }
+
+  private void askScanner(WebView v, PermissionRequest request) {
+    Uri origin = request.getOrigin();
+    String[] wanted = request.getResources();
+    if (
+      v != web ||
+      !showing() ||
+      scanner != null ||
+      origin == null ||
+      !Uri.parse(ROOT).getScheme().equals(origin.getScheme()) ||
+      !Uri.parse(ROOT).getAuthority().equals(origin.getAuthority()) ||
+      wanted == null ||
+      wanted.length != 1 ||
+      !PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(wanted[0])
+    ) {
+      request.deny();
+      return;
+    }
+    // Set first: Android can answer before requestPermissions returns.
+    scanner = request;
+    // After a permanent denial Android answers by itself, without a dialog.
+    // shouldShowRequestPermissionRationale cannot tell that case from never
+    // having asked, so it is not used.
+    if (cameraAllowed()) answerScanner();
+    else requestPermissions(new String[] { CAMERA }, ASK_SCANNER);
+  }
+
+  private void answerScanner() {
+    if (!showing() || !cameraAllowed()) {
+      denyScanner();
+      return;
+    }
+    PermissionRequest request = scanner;
+    scanner = null;
+    if (request == null) return;
+    cameraOpen = true;
+    cameraGrants++;
+    request.grant(new String[] { PermissionRequest.RESOURCE_VIDEO_CAPTURE });
+  }
+
+  private void denyScanner() {
+    PermissionRequest request = scanner;
+    scanner = null;
+    if (request != null) request.deny();
+  }
+
+  // Also refuses a request still waiting: a page that has just been told to
+  // let go of the camera must not be handed it afterwards.
+  private void releaseCamera() {
+    denyScanner();
+    if (web == null) return;
+    WebView page = web;
+    int grant = cameraGrants;
+    page.evaluateJavascript(STOP_CAMERA, done -> {
+      if (page == web && grant == cameraGrants && "true".equals(done)) {
+        cameraOpen = false;
+      }
+    });
   }
 
   private void reveal() {
@@ -269,7 +368,8 @@ public class Main extends Activity {
   }
 
   private void openVault() {
-    web = new WebView(this);
+    WebView page = new WebView(this);
+    web = page;
     web.setBackgroundColor(0xff0c0e12);
     ((ViewGroup) cover.getParent()).addView(
       web,
@@ -306,6 +406,10 @@ public class Main extends Activity {
     s.setAllowFileAccess(false);
     s.setAllowContentAccess(false);
     s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+    // The scanner starts its preview after the permission answer, which can
+    // outlast the tap that opened it. Safe here: the camera preview is the
+    // only media the bundled pages play, and no remote page is ever loaded.
+    s.setMediaPlaybackRequiresUserGesture(false);
     web.setWebViewClient(
       new WebViewClient() {
         public boolean shouldOverrideUrlLoading(
@@ -370,6 +474,9 @@ public class Main extends Activity {
 
         public void onPageStarted(WebView v, String url, Bitmap icon) {
           connected = false;
+          // Whatever the previous page asked for or held went with it.
+          denyScanner();
+          cameraOpen = false;
         }
 
         // The page runs in a process of its own. Android can take that
@@ -410,6 +517,15 @@ public class Main extends Activity {
     );
     web.setWebChromeClient(
       new WebChromeClient() {
+        public void onPermissionRequest(PermissionRequest request) {
+          askScanner(page, request);
+        }
+
+        public void onPermissionRequestCanceled(PermissionRequest request) {
+          // Withdrawn by the page, so there is nothing left to answer.
+          if (request == scanner) scanner = null;
+        }
+
         // The stock dialog is a separate window: it would ignore the
         // screenshot setting and stay on top of the lock cover.
         // The UI only ever asks yes-or-no questions. Any other script dialog
@@ -481,16 +597,13 @@ public class Main extends Activity {
           picker = cb;
           try {
             if (p.isCaptureEnabled()) {
-              capture.delete();
-              capture.createNewFile();
-              Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(
-                MediaStore.EXTRA_OUTPUT,
-                Photo.URI
-              );
-              i.setClipData(ClipData.newRawUri("photo", Photo.URI));
-              i.addFlags(3);
-              startActivityForResult(i, 1);
-              shooting = true;
+              // Having declared the camera permission, the app may not open
+              // even Android's own camera app until it is granted.
+              if (cameraAllowed()) takePhoto();
+              else {
+                asking = cb;
+                requestPermissions(new String[] { CAMERA }, ASK_PHOTO);
+              }
             } else {
               boolean image = false;
               for (String type : p.getAcceptTypes()) image |= type.startsWith(
@@ -520,12 +633,44 @@ public class Main extends Activity {
     reportUnfinished();
   }
 
+  private void takePhoto() throws IOException {
+    capture.delete();
+    capture.createNewFile();
+    Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(
+      MediaStore.EXTRA_OUTPUT,
+      Photo.URI
+    );
+    i.setClipData(ClipData.newRawUri("photo", Photo.URI));
+    i.addFlags(3);
+    startActivityForResult(i, 1);
+    shooting = true;
+  }
+
+  private void photoAnswered() {
+    ValueCallback<Uri[]> cb = asking;
+    asking = null;
+    // The page has gone, or has since opened another picker.
+    if (cb == null || cb != picker) return;
+    try {
+      if (showing() && cameraAllowed()) {
+        takePhoto();
+        return;
+      }
+      if (!locked) toast("Camera access is off. Allow it in Android settings.");
+    } catch (Exception e) {
+      toast("Unable to open camera or picker");
+    }
+    picker = null;
+    cb.onReceiveValue(null);
+  }
+
   // Nothing of the old page can be used again, and nothing it was waiting
   // for can be delivered. The collection itself is on disk and unaffected.
   private void pageGone() {
     WebView old = web;
     web = null;
     connected = false;
+    cameraOpen = false;
     closeChannel();
     cancelExport();
     if (question != null) question.cancel();
@@ -549,7 +694,9 @@ public class Main extends Activity {
     if (started && !locked) reveal();
   }
 
+  // The page this belonged to has gone, or another has just loaded.
   private void closeChannel() {
+    denyScanner();
     WebMessagePort old = channel;
     channel = null;
     if (old != null) try {
@@ -1116,8 +1263,12 @@ public class Main extends Activity {
   }
 
   public void onRequestPermissionsResult(int r, String[] p, int[] g) {
-    if (r == 4 && g.length > 0 && g[0] == 0) enable();
-    else toast("Notifications off");
+    // An interrupted request arrives with no results, so the camera ones look
+    // at the permission itself.
+    if (r == ASK_SCANNER) answerScanner();
+    else if (r == ASK_PHOTO) photoAnswered();
+    else if (r == 4 && g.length > 0 && g[0] == 0) enable();
+    else if (r == 4) toast("Notifications off");
   }
 
   protected void onActivityResult(int req, int result, Intent data) {
@@ -1191,6 +1342,7 @@ public class Main extends Activity {
     prompt = null;
     if (open != null) open.cancel();
     if (question != null) question.cancel();
+    cover.removeCallbacks(cameraCheck);
     if (listening) try {
       getSystemService(ConnectivityManager.class).unregisterNetworkCallback(
         network
