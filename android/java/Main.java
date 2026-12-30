@@ -58,11 +58,6 @@ public class Main extends Activity {
   private static final List<Integer> LOCKS = Arrays.asList(0, 60, 300, -1);
   private static final int LOCK_DEFAULT = 60;
   private static final long SCRATCH_MS = 30000;
-  // The longest a camera, picker or save dialog the app opened may stay in
-  // front before returning counts as having been away, however short the
-  // lock setting. Bounded on purpose: an open picker must not hold the vault
-  // open for whoever picks the phone up next.
-  private static final int GRACE_S = 120;
 
   // Opaque and above the WebView whenever the vault is locked.
   private View cover;
@@ -71,18 +66,8 @@ public class Main extends Activity {
   private CancellationSignal prompt;
   // When the activity was last stopped, or -1 if it has not been.
   private long stoppedAt = -1;
-  // That stop was for a screen the app itself opened and is waiting on.
-  private boolean stoppedForResult;
-  // The screen turned off while such a screen was open: the owner has left.
-  private boolean screenWentOff;
-  private final BroadcastReceiver screenOff = new BroadcastReceiver() {
-    public void onReceive(Context c, Intent i) {
-      if (shooting || picking || choosing) screenWentOff = true;
-    }
-  };
-  // Camera and document picker results still to come. The save dialog has its
-  // own flag, choosing.
-  private boolean shooting, picking;
+  // A camera capture is in progress and its file must be kept.
+  private boolean shooting;
   private long shotAt = -SCRATCH_MS;
   private AlertDialog question;
 
@@ -105,13 +90,6 @@ public class Main extends Activity {
       if (locked) unlock();
     });
     setContentView(cover);
-    IntentFilter off = new IntentFilter(Intent.ACTION_SCREEN_OFF);
-    if (Build.VERSION.SDK_INT >= 33) registerReceiver(
-      screenOff,
-      off,
-      Context.RECEIVER_NOT_EXPORTED
-    );
-    else registerReceiver(screenOff, off);
     locked = secure();
     if (!locked) reveal();
   }
@@ -120,17 +98,18 @@ public class Main extends Activity {
   protected void onStart() {
     super.onStart();
     long since = stoppedAt;
-    boolean forResult = stoppedForResult,
-      wentOff = screenWentOff;
     stoppedAt = -1;
-    stoppedForResult = screenWentOff = false;
     int limit = lockAfter();
-    if (since < 0 || limit < 0 || locked || !secure()) return;
-    long away = SystemClock.elapsedRealtime() - since;
-    // Time in the app's own camera or picker gets a short grace, never an
-    // unlimited one, and none at all once the screen has been off.
-    long allowed = (forResult ? Math.max(limit, GRACE_S) : limit) * 1000L;
-    if (away >= allowed || (forResult && wentOff)) lock();
+    // The setting applies to every absence, including time in the camera or
+    // a picker the app opened, so no screen can be used to hold the vault
+    // open. A result that arrives while locked is delivered behind the cover.
+    if (
+      since >= 0 &&
+      limit >= 0 &&
+      !locked &&
+      secure() &&
+      SystemClock.elapsedRealtime() - since >= limit * 1000L
+    ) lock();
   }
 
   // Prompting waits for this: with another activity still on top, such as the
@@ -142,10 +121,9 @@ public class Main extends Activity {
 
   protected void onStop() {
     long now = SystemClock.elapsedRealtime();
-    // Always counted. The permission dialog is translucent and only pauses
-    // this activity, so a stop while it is open means the owner really left.
+    // Every stop counts. The permission dialog is translucent and only pauses
+    // this activity, so it never reaches here by itself.
     stoppedAt = now;
-    stoppedForResult = shooting || picking || choosing;
     // The WebView reads a new photo lazily, just after the result arrives.
     if (!shooting && now - shotAt > SCRATCH_MS) capture.delete();
     super.onStop();
@@ -392,7 +370,6 @@ public class Main extends Activity {
                   image && p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE
                 );
               startActivityForResult(i, 2);
-              picking = true;
             }
           } catch (Exception ex) {
             toast("Unable to open camera or picker");
@@ -751,7 +728,7 @@ public class Main extends Activity {
     if (req == 1) {
       shooting = false;
       shotAt = SystemClock.elapsedRealtime();
-    } else if (req == 2) picking = false;
+    }
     if (req == 3) {
       exportChosen(result == RESULT_OK && data != null ? data.getData() : null);
       return;
@@ -807,9 +784,6 @@ public class Main extends Activity {
     prompt = null;
     if (open != null) open.cancel();
     if (question != null) question.cancel();
-    try {
-      unregisterReceiver(screenOff);
-    } catch (IllegalArgumentException e) {}
     exportRun++;
     io.execute(this::discardExport);
     io.shutdown();
