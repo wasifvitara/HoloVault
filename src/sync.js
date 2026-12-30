@@ -9,6 +9,7 @@
 //            cursor  { at, app }           last revision pulled
 //            status  { state, reason, at, next, tries, limits, step, done, total }
 //            usage   the server's figures  audit { at }
+//            reset   { owner, epoch }      a cloud reset begun and not known done
 // syncrow    item    { rev, r, hash, dead, sent, top, v, skip }
 //            photo   { need, item, bad }   still to be downloaded
 // outbox     item    + { sealed, r, h }    sealed once, resent byte for byte
@@ -46,6 +47,8 @@ export const tuning = {
   settle: 3000,
   every: 900000,
   downloads: 4 * 1073741824,
+  // Seconds after which an upload nobody finished is taken to be abandoned.
+  abandoned: 86400,
 };
 const PAGE = 100;
 const AUDIT = 86400000;
@@ -458,7 +461,7 @@ async function pushItem(ctx, id) {
     // Never sent, so there is nothing in the cloud to delete.
     if (del && !sr?.rev && !sr?.sent?.length) return drop(ctx, entry);
     if (!del && ctx.full.has("items") && (!sr?.rev || sr.dead)) return;
-    if (ctx.full.has("rows") && !sr?.rev) return;
+    if (!del && ctx.full.has("rows") && !sr?.rev) return;
     if (Array.isArray(s.it?.photos))
       return setAside(ctx, entry, "photo", "The photos of " + title + " could not be prepared, so the item is only on this phone.");
 
@@ -506,6 +509,9 @@ async function pushItem(ctx, id) {
       return setAside(ctx, entry, "refused", "The cloud would not accept " + title + ". It is only on this phone.");
     }
     if (a.status === "ok") {
+      // The cloud never had it. Should an earlier push still turn up, `sent`
+      // recognises it and the deletion is queued again.
+      if (del && a.rev === null) return drop(ctx, entry);
       if (!wholeRev(a.rev)) throw oddAnswer();
       await commit(ctx.on, async () => {
         const now = await db.syncrow.get(["item", id]);
@@ -541,16 +547,15 @@ async function pushItem(ctx, id) {
 }
 
 // ---- Push photos -------------------------------------------------------------
-const pathOf = (ctx, id) => ctx.owner + "/" + id;
+// The epoch keeps a phone that has missed a reset out of the new vault's photos.
+const folderOf = ({ owner, epoch }) => owner + "/" + epoch;
+const pathOf = (ctx, id) => folderOf(ctx) + "/" + id;
+const buryPhoto = (ctx, id) =>
+  call(ctx, "push_photo", { p_id: id, p_bytes: null, p_sha256: null, p_deleted: true });
 async function clearPhoto(ctx, id) {
   for (let i = 0; i < 3; i++) {
     await cloud.remove([pathOf(ctx, id)]);
-    const a = await call(ctx, "push_photo", {
-      p_id: id,
-      p_bytes: null,
-      p_sha256: null,
-      p_deleted: true,
-    });
+    const a = await buryPhoto(ctx, id);
     if (a.status === "ok") return;
     if (a.status !== "object_exists") break;
   }
@@ -652,10 +657,48 @@ async function statusOf(ctx, ids) {
   return out;
 }
 
-// Now and then, check that every photo held here is in the cloud too.
+// A registered photo reserves the largest size until its upload is confirmed.
+// Gives back what a lost phone, or one that turned sync off, left reserved.
+async function reclaim(ctx) {
+  const listed = new Set();
+  await db.items.each((it) => it.photoIds?.forEach((k) => listed.add(k)));
+  let freed = 0;
+  try {
+    for (let after = null, more = true; more; ) {
+      const page = await call(ctx, "pending_photos", { p_after: after, p_limit: 500 });
+      if (page.status !== "ok" || !Array.isArray(page.rows)) throw oddAnswer();
+      if (page.more && !page.rows.length) throw oddAnswer();
+      for (const { id, age } of page.rows) {
+        after = id;
+        // Listed: this phone or the one that has the image will send it. Recent:
+        // another phone may be sending it now, ahead of the item that lists it.
+        if (!ID.test(id) || listed.has(id) || !(age > tuning.abandoned)) continue;
+        const a = await buryPhoto(ctx, id);
+        if (a.status === "object_exists") {
+          // Uploaded but never confirmed, unless that has just changed.
+          if ((await statusOf(ctx, [id])).get(id)?.uploaded !== false) continue;
+          await clearPhoto(ctx, id);
+        } else if (a.status !== "ok") throw oddAnswer();
+        freed++;
+      }
+      more = page.more === true;
+    }
+  } finally {
+    if (freed) {
+      ctx.pushed = true;
+      await commit(ctx.on, () =>
+        log("Cloud space held by " + many(freed, "unfinished photo upload") + " was freed.", "reclaimed"),
+      );
+    }
+  }
+}
+
+// Now and then, check that every photo held here is in the cloud too. That
+// includes any registered but never uploaded: they are queued again below.
 async function audit(ctx) {
   const last = await db.syncstate.get("audit");
   if (!ctx.manual && Date.now() - (last?.at || 0) < AUDIT) return;
+  await reclaim(ctx);
   const ids = (await db.photos.toCollection().primaryKeys()).filter((k) => ID.test(k));
   const known = await statusOf(ctx, ids);
   const absent = ids.filter((k) => !known.get(k)?.uploaded);
@@ -753,12 +796,7 @@ async function fetchPhotos(ctx, ids) {
         // A hint that the registry is wrong. The server decides: it answers
         // object_exists if the photo is there after all, and otherwise clears
         // the entry so that the phone holding the photo sends it again.
-        await call(ctx, "push_photo", {
-          p_id: id,
-          p_bytes: null,
-          p_sha256: null,
-          p_deleted: true,
-        });
+        await buryPhoto(ctx, id);
         continue;
       }
       if (e?.code !== "tampered") throw e;
@@ -1012,6 +1050,8 @@ export async function connect(email, password) {
   }
   return resume();
 }
+// The cloud vault the set-up screens are talking about, or null.
+export const shownEpoch = () => setup?.epoch ?? null;
 // Carries on with a sign-in that is still valid, or resolves with null.
 export async function resume() {
   const s = await cloud.currentSession();
@@ -1106,7 +1146,7 @@ export async function enable() {
   await db.transaction("rw", TABLES(), async () => {
     await db.outbox.clear();
     await db.syncrow.clear();
-    for (const id of ["cursor", "audit", "status", "usage"]) await db.syncstate.delete(id);
+    for (const id of ["cursor", "audit", "status", "usage", "reset"]) await db.syncstate.delete(id);
     await db.syncstate.put({ id: "config", ...binding, enabled: true, on: uid() });
     await db.syncstate.put({ id: "keys", ...keys });
     const queue = [],
@@ -1145,31 +1185,53 @@ export const turnOff = () =>
   });
 
 // Deletes everything in the cloud, then turns sync off. Local data is untouched.
-export async function resetCloud(onProgress) {
+// epoch   the vault the owner was shown when they confirmed. No other vault is
+//         ever deleted, however often this is tried or whatever happens between.
+export async function resetCloud(epoch, onProgress) {
   const s = await cloud.currentSession();
   if (!s) throw new CloudError("signed-out");
+  const owner = s.user.id;
   const config = await db.syncstate.get("config");
-  if (config?.enabled && config.owner !== s.user.id) throw new CloudError("other-account");
-  const { epoch } = await rpc("vault_open");
-  // Never wipe a vault this phone has not been told about.
-  if (config?.enabled && epoch !== config.epoch) throw new CloudError("cloud-reset");
+  if (config?.enabled && config.owner !== owner) throw new CloudError("other-account");
+  const replaced = async () => {
+    await db.syncstate.delete("reset");
+    throw new CloudError("cloud-reset");
+  };
+  if (!epoch || (config?.enabled && config.epoch !== epoch)) throw new CloudError("cloud-reset");
+  // An unfinished reset was of another vault, so that one has been replaced and
+  // the owner may not know. Say so once; confirming again is then deliberate.
+  const begun = await db.syncstate.get("reset");
+  const again = begun?.owner === owner;
+  if (again && begun.epoch !== epoch) await replaced();
+  // True while the cloud still holds this vault, false once it holds none.
+  const ours = async () => {
+    const at = (await rpc("vault_open")).epoch;
+    if (at && at !== epoch) await replaced();
+    return !!at;
+  };
+  // With no vault there, only a reset this phone began can be called finished.
+  if (!(await ours()) && !again) throw new CloudError("cloud-reset");
+  await db.syncstate.put({ id: "reset", owner, epoch });
   // Off first, so this phone's own run cannot add objects while they go.
   const waiting = await turnOff();
   await running;
   setup = null;
-  for (let i = 0, gone = 0; epoch; i++) {
+  const folder = folderOf({ owner, epoch });
+  for (let i = 0, gone = 0; await ours(); i++) {
     if (i > 2000) throw oddAnswer();
-    const page = await cloud.list(s.user.id, 100, 0);
+    const page = await cloud.list(folder, 100, 0);
     if (!Array.isArray(page)) throw oddAnswer();
     if (page.length) {
-      await cloud.remove(page.map((o) => s.user.id + "/" + o.name));
+      if (!(await ours())) break;
+      await cloud.remove(page.map((o) => folder + "/" + o.name));
       onProgress?.((gone += page.length));
       continue;
     }
     const a = await rpc("vault_reset", { p_epoch: epoch });
     if (a?.status === "ok" || (a?.status === "epoch" && a.epoch === null)) break;
-    if (a?.status !== "objects_exist") throw new CloudError("cloud-reset");
+    if (a?.status !== "objects_exist") await replaced();
   }
+  await db.syncstate.delete("reset");
   await cloud.flushEgress();
   return waiting;
 }

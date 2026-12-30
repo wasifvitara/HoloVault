@@ -147,7 +147,7 @@ let previousOwner = null;
 let ownerTouched = false;
 let savedLimits = null;
 const LIMIT_COLUMNS = ["photo_bytes", "max_items", "max_item_bytes", "max_tombstone_bytes", "max_photo_bytes", "max_rows"];
-const DEFAULT_LIMITS = [838860800, 5000, 49152, 1024, 3145728, 60000];
+const DEFAULT_LIMITS = [838860800, 5000, 49152, 1024, 3145728, 20000];
 const readLimits = () => sql(`select ${LIMIT_COLUMNS.join(", ")} from private.limits`).split("|").map(Number);
 const writeLimits = (values) =>
   sql("update private.limits set " + LIMIT_COLUMNS.map((c, i) => `${c} = ${Number(values[i])}`).join(", "));
@@ -204,16 +204,22 @@ const download = (who, path) =>
 const removeObject = (who, path) => req("/storage/v1/object/vault/" + path, { method: "DELETE", ...who });
 const list = (who, prefix, offset = 0) =>
   req("/storage/v1/object/list/vault", { method: "POST", ...who, body: { prefix, limit: 100, offset } });
-// Empties a folder with the secret key, through the Storage API.
+// Empties a user's folder, whatever the epochs, with the secret key through the Storage API.
 async function emptyFolder(uid) {
   for (let i = 0; i < 100; i++) {
-    const l = await list(admin, uid);
-    assert.ok(l.ok, brief(l));
-    if (!l.json.length) return;
+    const top = await list(admin, uid);
+    assert.ok(top.ok, brief(top));
+    if (!top.json.length) return;
+    // A folder is listed as an entry without an id.
+    const names = [];
+    for (const o of top.json) {
+      if (o.id) names.push(`${uid}/${o.name}`);
+      else for (const x of (await list(admin, `${uid}/${o.name}`)).json) names.push(`${uid}/${o.name}/${x.name}`);
+    }
     const d = await req("/storage/v1/object/vault", {
       method: "DELETE",
       ...admin,
-      body: { prefixes: l.json.map((o) => `${uid}/${o.name}`) },
+      body: { prefixes: names },
     });
     assert.ok(d.ok, brief(d));
   }
@@ -238,6 +244,7 @@ const clientCalls = (epoch) => ({
   push_photo: { p_id: "z", p_bytes: 10, p_sha256: sha256("z"), p_deleted: false, p_epoch: epoch },
   mark_photo_uploaded: { p_id: "z", p_epoch: epoch },
   photo_status: { p_ids: ["z"], p_epoch: epoch },
+  pending_photos: { p_after: null, p_limit: 10, p_epoch: epoch },
 });
 const adminCalls = (uid) => ({ admin_set_owner: { p_uid: uid }, admin_get_owner: {} });
 
@@ -279,8 +286,10 @@ async function main() {
   const sb = await signIn(B);
   const asA = { bearer: sa.token };
   const asB = { bearer: sb.token };
-  const pathA = (id) => `${A.id}/${id}`;
-  const pathB = (id) => `${B.id}/${id}`;
+  // Objects are named <uid>/<epoch>/<photo id>.
+  const folderA = () => `${A.id}/${E}`;
+  const pathA = (id) => `${folderA()}/${id}`;
+  const pathB = (id) => `${B.id}/${E}/${id}`;
 
   let E = null; // the vault's epoch
   const call = async (fn, args = {}) => {
@@ -348,7 +357,8 @@ async function main() {
     assert.equal(o.json.kdf, null);
     assert.equal(o.json.key_check, null);
     assert.equal(o.json.usage.items, 0);
-    assert.deepEqual(Object.keys(o.json.limits).sort(), [...LIMIT_COLUMNS].sort());
+    assert.deepEqual(LIMIT_COLUMNS.map((c) => o.json.limits[c]), DEFAULT_LIMITS);
+    assert.equal(Object.keys(o.json.limits).length, LIMIT_COLUMNS.length);
     for (const epoch of [ANY_EPOCH, null])
       for (const [fn, args] of Object.entries(clientCalls(epoch)))
         if ("p_epoch" in args) assert.deepEqual((await rpc(fn, args, asA)).json, { status: "epoch", epoch: null }, fn);
@@ -434,8 +444,16 @@ async function main() {
     assert.equal((await push("big", null, env("x".repeat(49152 - overhead)))).status, "ok");
     const over = { status: "over_budget", reason: "item_size" };
     assert.deepEqual(await push("big2", null, env("x".repeat(49153 - overhead))), over);
-    assert.equal((await push("tomb", null, env("x".repeat(1024 - overhead)), true)).status, "ok");
-    assert.deepEqual(await push("tomb2", null, env("x".repeat(1025 - overhead)), true), over);
+    const { rev } = await push("tomb", null, env("x"));
+    assert.deepEqual(await push("tomb", rev, env("x".repeat(1025 - overhead)), true), over);
+    assert.ok((await push("tomb", rev, env("x".repeat(1024 - overhead)), true)).rev > rev);
+  });
+  await check("a tombstone for an unknown id is answered but creates no row", async () => {
+    const n = (await usage()).item_rows;
+    for (const base of [null, 5])
+      assert.deepEqual(await push("never", base, env("gone"), true), { status: "ok", rev: null });
+    assert.equal((await usage()).item_rows, n);
+    assert.ok(!(await pullAll()).some((r) => r.id === "never"));
   });
   await check("concurrent pushes: distinct ids all land with distinct revs; one id has exactly one winner", async () => {
     const many = await Promise.all(Array.from({ length: 16 }, (_, k) => push("c" + k, null, env(k))));
@@ -459,7 +477,8 @@ async function main() {
     const writers = Array.from({ length: 12 }, async () => {
       for (let k; (k = jobs.shift()) !== undefined; ) {
         const id = "p" + k;
-        const r = await push(id, null, env(k), k % 10 === 0);
+        let r = await push(id, null, env(k));
+        if (k % 10 === 0) r = await push(id, r.rev, env(k), true);
         want.set(id, r.rev);
         // Move some rows that a reader may already have passed.
         if (k % 7 === 0) want.set(id, (await push(id, r.rev, env(k + "b"), k % 10 === 0)).rev);
@@ -525,6 +544,9 @@ async function main() {
   await check("upload refused: wrong folder, name, content type or size", async () => {
     refused(await upload(asA, pathB("pa"), bytes1), [403], "another folder");
     refused(await upload(asA, "pa", bytes1), [403], "no folder");
+    refused(await upload(asA, `${A.id}/pa`, bytes1), [403], "no epoch");
+    refused(await upload(asA, `${A.id}/${ANY_EPOCH}/pa`, bytes1), [403], "another epoch");
+    refused(await upload(asA, `${B.id}/${ANY_EPOCH}/pa`, bytes1), [403], "another folder and epoch");
     refused(await upload(asA, pathA("pa.jpg"), bytes1), [403], "extension");
     refused(await upload(asA, pathA("x/pa"), bytes1), [403], "nested");
     refused(await upload(asA, pathA("pa"), bytes1, { type: "image/jpeg" }), [400, 415, 422], "jpeg");
@@ -583,7 +605,7 @@ async function main() {
     const after = await download(asA, pathA("ps"));
     // A replay from the edge cache is not storage: check the listing instead.
     if (after.ok && after.cached)
-      assert.ok(!(await list(asA, A.id)).json.some((o) => o.name === "ps"), "object still listed after delete");
+      assert.ok(!(await list(asA, folderA())).json.some((o) => o.name === "ps"), "object still listed after delete");
     else refused(after, [404], "nothing should have been stored");
   });
   await check("a resumable upload cannot be started for a confirmed photo", async () => {
@@ -609,6 +631,26 @@ async function main() {
     });
     await invalid("photo_status", { p_ids: Array(501).fill("x") }, "501 ids");
   });
+  await check("pending_photos lists registrations still waiting for an upload, in pages", async () => {
+    const pending = (after, limit) => call("pending_photos", { p_after: after, p_limit: limit });
+    const first = await pending(null, 500);
+    assert.ok(Number.isInteger(first.rows[0]?.age) && first.rows[0].age >= 0 && first.rows[0].age < 600, "age");
+    const row = { id: "pb", bytes: bytes2.length, sha256: sha256(bytes2), age: first.rows[0].age };
+    assert.deepEqual(first, { status: "ok", rows: [row], more: false });
+    for (const id of ["pc", "pd"]) assert.equal((await register(id, 10, sha1)).status, "ok");
+    const seen = [];
+    for (let after = null, more = true; more; ) {
+      const p = await pending(after, 0);
+      assert.equal(p.rows.length, 1, "p_limit must clamp to 1");
+      seen.push((after = p.rows[0].id));
+      more = p.more;
+    }
+    assert.deepEqual(seen, ["pb", "pc", "pd"]);
+    const before = (await usage()).photo_bytes;
+    for (const id of ["pc", "pd"]) assert.equal((await buryPhoto(id)).status, "ok");
+    assert.equal((await usage()).photo_bytes, before - 2 * MAX, "the reserved budget must be free again");
+    assert.deepEqual((await pending("pb", 500)).rows, []);
+  });
   await check("a wrong declared size is corrected on confirm; a zero-byte object is invalid", async () => {
     assert.equal((await register("pw", 1, sha1)).status, "ok");
     assert.ok((await upload(asA, pathA("pw"), bytes2)).ok);
@@ -622,7 +664,7 @@ async function main() {
     assert.equal((await buryPhoto("pz")).status, "ok");
   });
   await check("the owner lists and downloads their own objects", async () => {
-    const l = await list(asA, A.id);
+    const l = await list(asA, folderA());
     assert.deepEqual(l.json?.map((x) => x.name).sort(), ["pa", "pw"], brief(l));
   });
   await check("delete, tombstone, revive: each step only in that order", async () => {
@@ -734,8 +776,8 @@ async function main() {
       add(await removeObject(who, p));
     }
     assert.ok(out.every(([s]) => s >= 400), "something was allowed: " + JSON.stringify(out));
-    for (const uid of [A.id, B.id]) {
-      const l = await list(who, uid);
+    for (const folder of [A.id, B.id, folderA(), `${B.id}/${E}`]) {
+      const l = await list(who, folder);
       assert.ok(!l.ok || l.json.length === 0, "list leaked: " + brief(l));
     }
     await req("/storage/v1/object/vault", { method: "DELETE", ...who, body: { prefixes: [pathA("pa")] } });
@@ -769,14 +811,14 @@ async function main() {
       assert.equal((await push("b1", null, env("b1"))).status, "ok", "room should be free after a tombstone");
     });
   });
-  await needSql("over_budget: rows, reached by tombstones", async () => {
+  await needSql("over_budget: rows, with tombstones counted", async () => {
     const u = await usage();
     await withLimits({ max_rows: u.item_rows + 2 }, async () => {
-      assert.equal((await push("t1", null, env("t"), true)).status, "ok");
-      assert.equal((await push("t2", null, env("t"), true)).status, "ok");
+      for (const id of ["t1", "t2"])
+        assert.equal((await push(id, (await push(id, null, env("t"))).rev, env("t"), true)).status, "ok");
       const over = { status: "over_budget", reason: "rows" };
-      assert.deepEqual(await push("t3", null, env("t"), true), over);
       assert.deepEqual(await push("b2", null, env("b")), over);
+      assert.deepEqual(await push("t3", null, env("t"), true), { status: "ok", rev: null });
     });
     await withLimits({ max_rows: u.photo_rows }, async () => {
       assert.deepEqual(await register("pn", 10, sha1), { status: "over_budget", reason: "rows" });
@@ -811,26 +853,71 @@ async function main() {
       assert.deepEqual(await attempts(), roomy);
     });
   });
-  await needSql("no oracle: a stranger is refused without waiting for the owner's lock", async () => {
-    const key = `hashtextextended('holovault:${A.id}', 0)`;
-    const holder = spawn("psql", ["-X", "-At", "-v", "ON_ERROR_STOP=1"], { env: pgEnv, stdio: ["pipe", "pipe", "ignore"] });
-    try {
-      const locked = new Promise((resolve, reject) => {
-        holder.stdout.on("data", (d) => String(d).includes("locked") && resolve());
-        holder.on("exit", () => reject(new Error("the lock holder exited")));
+  const ownerLock = `hashtextextended('holovault:${A.id}', 0)`;
+  // A database session that has the owner's lock until release(). ask() runs one query in it.
+  const holdLock = async () => {
+    const psql = spawn("psql", ["-X", "-At", "-v", "ON_ERROR_STOP=1"], { env: pgEnv, stdio: ["pipe", "pipe", "ignore"] });
+    let answer = null;
+    psql.stdout.on("data", (d) => answer?.resolve(String(d).trim()));
+    psql.on("exit", () => answer?.reject(new Error("the lock holder exited")));
+    const ask = (query) =>
+      new Promise((resolve, reject) => {
+        answer = { resolve, reject };
+        psql.stdin.write(query + ";\n");
       });
-      holder.stdin.write(`select pg_advisory_lock(${key});\nselect 'locked';\n`);
-      await locked;
+    await ask(`select 'locked' from (select pg_advisory_lock(${ownerLock})) l`);
+    return { ask, release: () => psql.stdin.end(), kill: () => psql.kill() };
+  };
+  await needSql("no oracle: a stranger is refused without waiting for the owner's lock", async () => {
+    const holder = await holdLock();
+    try {
       const state = { owner: "waiting" };
       const mine = push("locked", null, env("x")).then((r) => ((state.owner = "done"), r));
       for (const [fn, args] of Object.entries(clientCalls(E))) refused(await rpc(fn, args, asB), [403], fn);
       refused(await upload(asB, pathA("pb"), bytes1), [403], "stranger upload");
       assert.equal(state.owner, "waiting", "the lock was not actually held, so this proves nothing");
-      holder.stdin.end();
+      holder.release();
       assert.equal((await mine).status, "ok");
     } finally {
       holder.kill();
     }
+  });
+  await needSql("owner rotation waits for a write in progress, and refuses one that was still waiting", async () => {
+    // Asked over the holder's own connection: a waiting call has only seconds before it times out.
+    const until = async (n) => {
+      for (let i = 0; i < 60; i++) {
+        const waiting = await holder.ask(`select count(*) from pg_locks where locktype = 'advisory' and not granted
+          and (classid::bigint << 32 | objid::bigint) = ${ownerLock}`);
+        if (Number(waiting) === n) return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error(n + " calls should be waiting for the lock");
+    };
+    const write = (id) =>
+      rpc("push_item", { p_id: id, p_base_rev: null, p_data: env(id), p_deleted: false, p_epoch: E }, asA);
+    const holder = await holdLock();
+    try {
+      // The lock is granted in the order it was asked for.
+      const early = write("early");
+      await until(1);
+      let rotated = false;
+      const rotation = setOwner(B.id).then(() => (rotated = true));
+      await until(2);
+      // This one has passed the first owner check too: nothing is committed yet.
+      const late = write("late");
+      await until(3);
+      assert.equal(rotated, false, "the rotation did not wait");
+      holder.release();
+      const [a, , b] = await Promise.all([early, rotation, late]);
+      assert.equal(a.json?.status, "ok", brief(a));
+      refused(b, [403], "a write that outlived the rotation");
+      assert.equal(b.json?.code, "42501");
+    } finally {
+      holder.kill();
+      await setOwner(A.id);
+    }
+    const ids = (await pullAll()).map((r) => r.id);
+    assert.ok(ids.includes("early") && !ids.includes("late"));
   });
 
   // --- tokens ------------------------------------------------------------------------
@@ -877,8 +964,10 @@ async function main() {
       refused(await download(asA, pathA("pr")), [400, 403, 404], "download");
       const replay = await download(asA, pathA("pa"));
       if (!(replay.ok && replay.cached)) refused(replay, [400, 403, 404], "download of an object fetched earlier");
-      const l = await list(asA, A.id);
-      assert.ok(!l.ok || l.json.length === 0, "list leaked");
+      for (const folder of [A.id, folderA()]) {
+        const l = await list(asA, folder);
+        assert.ok(!l.ok || l.json.length === 0, "list leaked");
+      }
       await removeObject(asA, pathA("pa"));
       assert.equal((await rpc("vault_open", {}, asB)).json.epoch, null);
       refused(await download(asB, pathA("pa")), [400, 403, 404], "new owner reading the old folder");
@@ -891,7 +980,7 @@ async function main() {
   // --- reset -----------------------------------------------------------------------------
   await check("vault_reset: wrong epoch, then objects_exist, then a clean start with a new epoch", async () => {
     assert.deepEqual((await rpc("vault_reset", { p_epoch: ANY_EPOCH }, asA)).json, { status: "epoch", epoch: E });
-    const names = (await list(asA, A.id)).json.map((o) => pathA(o.name));
+    const names = (await list(asA, folderA())).json.map((o) => pathA(o.name));
     assert.ok(names.length > 0);
     assert.deepEqual(await call("vault_reset"), { status: "objects_exist", count: names.length });
     assert.equal((await rpc("vault_open", {}, asA)).json.epoch, E, "a refused reset changed the vault");
@@ -908,6 +997,28 @@ async function main() {
     assert.equal(again.status, "ok");
     assert.notEqual(again.epoch, old);
     assert.deepEqual((await rpc("vault_usage", { p_epoch: old }, asA)).json, { status: "epoch", epoch: again.epoch });
+    E = again.epoch;
+    // A phone that still knows only the old epoch cannot reach the new vault's folder.
+    assert.equal((await register("pa", bytes1.length, sha1)).status, "ok");
+    refused(await upload(asA, `${A.id}/${old}/pa`, bytes1), [403], "upload under the old epoch");
+    assert.ok((await upload(asA, pathA("pa"), bytes1)).ok);
+    assert.equal((await mark("pa")).status, "ok");
+    await req("/storage/v1/object/vault", { method: "DELETE", ...asA, body: { prefixes: [`${A.id}/${old}/pa`] } });
+    assert.ok((await download(asA, pathA("pa"))).ok, "a stale phone deleted the new vault's object");
+  });
+  await needSql("an object left under an old epoch blocks nothing, and the owner can delete it", async () => {
+    const left = pathA("pa");
+    assert.deepEqual(await buryPhoto("pa"), { status: "object_exists" });
+    E = sql(`update public.vault_meta set epoch = gen_random_uuid() where owner = '${A.id}' returning epoch`).split("\n")[0];
+    assert.deepEqual(await mark("pa"), { status: "missing" });
+    assert.equal((await buryPhoto("pa")).status, "ok", "object_exists looked outside the current epoch");
+    assert.deepEqual(await call("vault_reset"), { status: "ok" });
+    assert.ok((await download(asA, left)).ok, "the owner can still read it");
+    await removeObject(asB, left);
+    assert.ok((await download(asA, left)).ok, "a stranger deleted it");
+    assert.ok((await removeObject(asA, left)).ok);
+    refused(await download(asA, left), [404], "download after delete");
+    assert.deepEqual((await list(asA, A.id)).json, []);
   });
   await check("a signed-out session cannot be refreshed", async () => {
     const out = await req("/auth/v1/logout?scope=global", { method: "POST", ...asA });

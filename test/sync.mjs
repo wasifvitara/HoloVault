@@ -182,7 +182,7 @@ const reply = (status, body = {}, headers = {}) => ({
   body: JSON.stringify(body),
 });
 const isCall = (r, name) => r.method() !== "OPTIONS" && r.url().includes(name);
-const LIMITS = "photo_bytes=838860800, max_items=5000, max_item_bytes=49152, max_tombstone_bytes=1024, max_photo_bytes=3145728, max_rows=60000";
+const LIMITS = "photo_bytes=838860800, max_items=5000, max_item_bytes=49152, max_tombstone_bytes=1024, max_photo_bytes=3145728, max_rows=20000";
 
 try {
   assert.equal(sql("select count(*) from private.owner"), "0", "an owner is already registered on this stack");
@@ -744,6 +744,204 @@ try {
     assert.match(await b.generated(), /^([A-HJ-NP-Z2-9]{5}-){4}[A-HJ-NP-Z2-9]{5}$/);
   });
 
+  const OTHER = "another long passphrase";
+  const replace = async (f) => {
+    assert((await f.reset()).ok);
+    assert((await f.join(OTHER)).ok);
+    settled(await f.enable());
+  };
+  // Asking vault_reset is harmless: the server refuses it for any other epoch.
+  const deletions = (f, from = 0) => f.seen.slice(from).filter((u) => u.startsWith("DELETE "));
+  await test("a stale phone's reset deletes nothing once the vault has been replaced", async () => {
+    // The other phone replaces the vault just before each of these requests:
+    // after the first check, and between listing the photos and deleting them.
+    for (const [name, nth] of [["rpc/vault_open", 2], ["object/list/vault", 1]]) {
+      const a = await synced();
+      await a.add("Kept", 2);
+      await go(a);
+      const b = await synced();
+      const epoch = await b.shown();
+      let hits = 0;
+      await b.ctx.route(API + "/**", async (r) => {
+        if (isCall(r.request(), name) && ++hits === nth) await replace(a);
+        return r.fallback();
+      });
+      assert.equal((await b.reset(epoch)).code, "cloud-reset", name);
+      assert(hits >= nth);
+      // Trying again must not mean the new vault either.
+      assert.equal((await b.reset(epoch)).code, "cloud-reset", name);
+      assert.deepEqual(deletions(b), [], name);
+      assert.deepEqual(cloudCounts(), counts(1, 1, 2));
+      assert.equal((await b.vault()).photos, 2);
+      // Shown the new vault, the owner may delete that one.
+      assert.equal((await b.look()).value.vault, "exists");
+      assert((await b.reset()).ok);
+      assert.deepEqual(cloudCounts(), counts(0, 0, 0));
+    }
+  });
+
+  await test("a photo deletion from a phone that missed a reset cannot reach the new vault", async () => {
+    const a = await synced();
+    const id = await a.add("Same ids", 1);
+    await go(a);
+    const b = await synced();
+    await b.drop(id);
+    // Replaced once B has checked everything and is about to delete the object.
+    let hits = 0;
+    await b.ctx.route(API + "/**", async (r) => {
+      if (r.request().method() === "DELETE" && !hits++) await replace(a);
+      return r.fallback();
+    });
+    assert.equal((await b.syncNow()).reason, "cloud-reset");
+    assert.equal(hits, 1);
+    assert.deepEqual(cloudCounts(), counts(1, 1, 1));
+  });
+
+  // The reset lands but its answer does not arrive.
+  const loseReset = async (f) => {
+    let hits = 0;
+    const lose = async (r) => {
+      if (!isCall(r.request(), "rpc/vault_reset") || hits++) return r.fallback();
+      await r.fetch();
+      await r.abort();
+    };
+    await f.ctx.route(API + "/**", lose);
+    const epoch = await f.shown();
+    assert.equal((await f.reset(epoch)).code, "offline");
+    assert.equal(sql("select count(*) from vault_meta"), "0");
+    await f.ctx.unroute(API + "/**", lose);
+    return epoch;
+  };
+  await test("a reset whose answer was lost, retried after another phone made a new vault, deletes nothing", async () => {
+    // With sync on, and from the set-up screen of a phone that never had it on.
+    for (const bound of [true, false]) {
+      const b = await synced();
+      await b.add("From B", 2);
+      await go(b);
+      const a = bound ? await synced() : await phone();
+      if (!bound) {
+        await a.adoptSession(shared);
+        assert.equal((await a.look()).value.vault, "exists");
+        assert.equal(await a.config(), undefined);
+      }
+      const epoch = await loseReset(a);
+      await b.turnOff();
+      assert((await b.join(OTHER)).ok);
+      settled(await b.enable());
+      assert.deepEqual(cloudCounts(), counts(1, 1, 2));
+      const from = a.seen.length;
+      if (bound) assert.equal((await a.reset(epoch)).code, "cloud-reset");
+      else {
+        // Even after a restart, when the set-up screen shows the new vault.
+        await a.p.reload();
+        assert.equal((await a.look()).value.vault, "exists");
+        assert.notEqual(await a.shown(), epoch);
+        assert.equal((await a.reset()).code, "cloud-reset");
+      }
+      assert.equal((await a.reset(epoch)).code, "cloud-reset");
+      assert.deepEqual(deletions(a, from), []);
+      assert.deepEqual(cloudCounts(), counts(1, 1, 2));
+      await wipeCloud();
+    }
+  });
+  await test("retrying a reset that did complete reports success", async () => {
+    const a = await synced();
+    await a.add("Kept", 1);
+    await go(a);
+    const epoch = await loseReset(a);
+    await a.p.reload();
+    assert((await a.reset(epoch)).ok);
+    // Finished: from here on it is an unknown vault like any other.
+    assert.equal((await a.reset(epoch)).code, "cloud-reset");
+    assert.equal((await a.join(PASS)).value.vault, "new");
+    settled(await a.enable());
+    assert.deepEqual(cloudCounts(), counts(1, 1, 1));
+  });
+
+  await test("abandoned uploads give their space back; recent ones are left alone", async () => {
+    const a = await synced();
+    await a.add("Bystander", 1);
+    await go(a);
+    const rpc = async (name, args) => {
+      const res = await fetch(API + "/rest/v1/rpc/" + name, {
+        method: "POST",
+        headers: { apikey: PUB, authorization: "Bearer " + shared.access_token, "content-type": "application/json" },
+        body: JSON.stringify({ ...args, p_epoch: sql("select epoch from vault_meta") }),
+      });
+      return res.json();
+    };
+    const register = async (id, age) => {
+      assert.equal((await rpc("push_photo", { p_id: id, p_bytes: 9, p_sha256: "a".repeat(64), p_deleted: false })).status, "ok");
+      sql(`update vault_photos set updated_at = now() - interval '${age} seconds' where id='${id}'`);
+    };
+    const waiting = () => sql("select string_agg(id, ',' order by id) from vault_photos where not deleted and not uploaded");
+    await register("lost", 1000);
+    await register("sending", 10);
+    // This one arrived, but was never confirmed.
+    await register("landed", 1000);
+    const up = await fetch(API + "/storage/v1/object/vault/" + owner.id + "/" + sql("select epoch from vault_meta") + "/landed", {
+      method: "POST",
+      headers: { apikey: PUB, authorization: "Bearer " + shared.access_token, "content-type": "application/octet-stream" },
+      body: new Uint8Array(9),
+    });
+    assert(up.ok);
+    await go(a);
+    assert.equal(waiting(), "landed,lost,sending", "a day has not passed");
+    assert.deepEqual(await codes(a), []);
+
+    await a.tune({ abandoned: 500 });
+    const used = async () => (await rpc("vault_usage", {})).photo_bytes;
+    const before = await used();
+    await go(a);
+    assert.equal(waiting(), "sending");
+    assert.equal(before - (await used()), 2 * 3145728);
+    assert.deepEqual((await a.log()).map((l) => [l.code, l.text]), [
+      ["reclaimed", "Cloud space held by 2 unfinished photo uploads was freed."],
+    ]);
+    assert.equal(objects(owner.id).length, 1);
+    await go(a);
+    assert.equal((await a.log()).length, 1, "nothing more to say");
+
+    // Past the first page as well.
+    await register("zz", 1000);
+    sql(`insert into vault_photos (owner, id, rev, bytes, sha256) select '${owner.id}', 'm' || n, nextval('private.rev'), 1, repeat('a', 64) from generate_series(1, 600) n`);
+    await go(a);
+    assert.equal(sql("select deleted from vault_photos where id='zz'"), "t");
+    assert.equal(waiting().split(",").length, 601);
+  });
+
+  await test("a registered photo this phone holds is uploaded, however old the registration", async () => {
+    const a = await synced();
+    const id = await a.add("Half sent", 1);
+    const block = (r) => (isCall(r.request(), "object/vault/") ? r.abort() : r.fallback());
+    await a.ctx.route(API + "/**", block);
+    await a.syncNow();
+    await a.syncNow();
+    await a.ctx.unroute(API + "/**", block);
+    await a.forgetPhotoQueue();
+    sql("update vault_photos set updated_at = now() - interval '3 days'");
+    assert.deepEqual(cloudCounts(), { items: 1, rows: 1, photos: 0, live: 1, objects: 0 });
+    // A phone that lists it without having the image leaves it for the other.
+    const b = await synced();
+    assert.equal(cloudCounts().live, 1);
+    await go(a, b);
+    assert.deepEqual(cloudCounts(), counts(1, 1, 1));
+    assert((await agree(a, b)).items[id].shots[0]);
+    assert.deepEqual([await codes(a), await codes(b)], [[], []]);
+  });
+
+  await test("deleting an item whose first push never arrived leaves nothing behind", async () => {
+    const a = await synced();
+    const block = (r) => (isCall(r.request(), "rpc/push_item") ? r.abort() : r.fallback());
+    await a.ctx.route(API + "/**", block);
+    const id = await a.add("Never arrived");
+    assert.equal((await a.syncNow()).reason, "offline");
+    await a.ctx.unroute(API + "/**", block);
+    await a.drop(id);
+    await go(a);
+    assert.equal(cloudCounts().rows, 0);
+  });
+
   await test("restoring a backup turns sync off, and turning it on previews the merge", async () => {
     const a = await synced();
     const id = await a.add("In backup", 1);
@@ -798,6 +996,9 @@ try {
         b = await synced();
       let bad = true,
         word = 0;
+      // Text a phone had in front of it when it edited or deleted the item. It
+      // was replaced on purpose, even if its own phone still has it queued.
+      const replaced = new Set();
       for (const f of [a, b])
         await f.ctx.route(API + "/**", async (r) => {
           const luck = bad && r.request().method() !== "OPTIONS" ? rnd(12) : 9;
@@ -814,6 +1015,7 @@ try {
         const ids = Object.keys(v.items).sort();
         const id = ids[rnd(ids.length || 1)];
         const what = rnd(10);
+        if (id && what >= 2 && what <= 5) replaced.add(v.items[id].notes);
         if (!id || what < 2) await f.add("R" + i, rnd(3), { notes: "w" + ++word });
         else if (what < 5) await f.edit(id, { notes: "w" + ++word });
         else if (what === 5) await f.drop(id);
@@ -831,7 +1033,7 @@ try {
       await go(a, b);
       const v = await agree(a, b);
       const notes = Object.values(v.items).map((i) => i.notes);
-      assert.deepEqual(unsent.filter((n) => !notes.includes(n)), [], "an unsent edit was lost");
+      assert.deepEqual(unsent.filter((n) => !notes.includes(n) && !replaced.has(n)), [], "an unsent edit was lost");
       const c = cloudCounts();
       assert.deepEqual([c.items, c.photos, c.live, c.objects], [notes.length, v.photos, v.photos, v.photos]);
       for (const f of [a, b])
@@ -882,6 +1084,25 @@ try {
     await button("Turn sync off").click();
     await button("Set up cloud sync").waitFor();
     assert.equal(cloudCounts().items, 1);
+    // The forgotten-passphrase reset, with sync off, then the one with it on.
+    const wipe = async () => {
+      await p.getByLabel("Type RESET to confirm").fill("RESET");
+      await button("Delete cloud copy").click();
+      await button("Set up cloud sync").waitFor();
+      assert.equal(sql("select count(*) from vault_meta"), "0");
+    };
+    await button("Set up cloud sync").click();
+    await button("Forgotten it? Reset cloud copy").click();
+    await wipe();
+    await button("Set up cloud sync").click();
+    await p.getByLabel(/^Sync passphrase|^New passphrase|^Passphrase/).first().fill(PASS);
+    await p.getByLabel(/again|repeat|confirm/i).first().fill(PASS);
+    await button("Continue").click();
+    await button("Merge and turn on").click();
+    await p.getByText("Up to date").waitFor();
+    assert.equal(cloudCounts().items, 1);
+    await button("Reset cloud copy").click();
+    await wipe();
   });
 
   console.log(`sync tests passed: ${passed}, failed: ${failed}`);

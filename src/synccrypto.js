@@ -57,14 +57,15 @@ export function toBase64(bytes) {
 // Accepts only the exact text toBase64 produces. atob alone also takes
 // whitespace, missing padding and stray trailing bits, which would let an
 // envelope be altered without changing the bytes that are authenticated.
-// Text too long to hold `max` bytes is refused before anything is allocated.
+// Text holding more than `max` bytes is refused before anything is allocated.
 export function fromBase64(text, max = Infinity) {
   if (typeof text !== "string" || text.length % 4) fail("invalid", "Bad base64");
-  if (text.length > encodedLength(max)) fail("invalid", "Base64 too long");
   const pad = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  const size = (text.length / 4) * 3 - pad;
+  if (size > max) fail("invalid", "Base64 too long");
   if (/[^A-Za-z0-9+/]/.test(text.slice(0, text.length - pad)))
     fail("invalid", "Bad base64");
-  const out = new Uint8Array((text.length / 4) * 3 - pad);
+  const out = new Uint8Array(size);
   const step = 32768;
   for (let i = 0, o = 0; i < text.length; i += step) {
     const part = atob(text.slice(i, i + step));
@@ -120,18 +121,33 @@ export async function deriveKek(
   );
 }
 
+// Reads a field through CryptoKey's own getter, which a plain object cannot
+// satisfy, whatever fields or prototype it was given.
+function keyField(key, name) {
+  try {
+    if (!(key instanceof CryptoKey)) return undefined;
+    return Object.getOwnPropertyDescriptor(CryptoKey.prototype, name).get.call(key);
+  } catch {
+    return undefined;
+  }
+}
+
 // A wrong key object, or one without the usage the caller needs, is a caller's
 // bug and must not be reported as tampering.
+function needUsage(key, usage) {
+  if (!keyField(key, "usages")?.includes(usage)) fail("invalid", "Key cannot " + usage);
+}
+
 function needKey(key, usage) {
-  if (key?.algorithm?.name !== "AES-GCM" || key.algorithm.length !== 256)
-    fail("invalid", "Bad key");
-  if (!key.usages?.includes(usage)) fail("invalid", "Key cannot " + usage);
+  const a = keyField(key, "algorithm");
+  if (a?.name !== "AES-GCM" || a.length !== 256) fail("invalid", "Bad key");
+  needUsage(key, usage);
 }
 
 function needKeys(keys, usage) {
   needKey(keys?.enc, usage);
-  const mac = keys.mac?.algorithm;
-  if (mac?.name !== "HMAC" || mac.hash.name !== "SHA-256")
+  const a = keyField(keys.mac, "algorithm");
+  if (a?.name !== "HMAC" || a.hash?.name !== "SHA-256" || a.length !== 256)
     fail("invalid", "Bad key");
 }
 
@@ -284,7 +300,7 @@ async function photoNonce(mac, id, bytes) {
 
 export async function sealPhoto(keys, id, bytes) {
   needKeys(keys, "encrypt");
-  if (!keys.mac.usages?.includes("sign")) fail("invalid", "Key cannot sign");
+  needUsage(keys.mac, "sign");
   needId(id);
   if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > MAX_PHOTO)
     fail("invalid", "Bad photo size");

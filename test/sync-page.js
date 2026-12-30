@@ -42,7 +42,13 @@ export async function syncNow() {
 }
 export const start = () => void sync.start();
 export const turnOff = () => sync.turnOff();
-export const reset = () => attempt(() => sync.resetCloud());
+// As the panel does: the epoch is fixed when the owner asks, and kept for retries.
+export async function shown() {
+  const config = await db.syncstate.get("config");
+  return config?.enabled ? config.epoch : sync.shownEpoch();
+}
+export const look = () => attempt(() => sync.resume());
+export const reset = (epoch) => attempt(async () => sync.resetCloud(epoch ?? (await shown())));
 export const unlock = (p) => attempt(() => sync.unlock(p));
 export const forgetKeys = () => db.syncstate.delete("keys");
 export const generated = () => sync.generatePassphrase();
@@ -108,6 +114,8 @@ export const queue = async () =>
   (await db.outbox.toArray()).map((o) => [o.kind, o.key, o.op, o.stamp, o.aside || ""].join(" ")).sort();
 export const log = async () => (await db.synclog.toArray()).map((l) => ({ code: l.code, text: l.text, key: l.key }));
 export const clearLog = () => db.synclog.clear();
+// The queue entries for photos are gone, but not the photos.
+export const forgetPhotoQueue = () => db.outbox.where("[kind+key]").between(["photo", ""], ["photo", "\uffff"]).delete();
 export const row = (id) => db.syncrow.get(["item", id]);
 export const config = () => db.syncstate.get("config");
 export const tended = () => tend();

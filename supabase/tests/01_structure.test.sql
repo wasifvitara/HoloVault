@@ -1,7 +1,7 @@
 -- Structure: what exists, who may touch it. Nothing here writes vault rows.
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(76);
+select plan(77);
 
 create temp table vault_tables (s name, t name) on commit drop;
 insert into vault_tables values
@@ -59,7 +59,8 @@ insert into client_fns values
   ('public.pull_items(bigint,integer,uuid)'),
   ('public.push_photo(text,integer,text,boolean,uuid)'),
   ('public.mark_photo_uploaded(text,uuid)'),
-  ('public.photo_status(text[],uuid)');
+  ('public.photo_status(text[],uuid)'),
+  ('public.pending_photos(text,integer,uuid)');
 create temp table expected_exec (sig regprocedure, grantee text) on commit drop;
 insert into expected_exec select sig::regprocedure, 'authenticated' from client_fns;
 insert into expected_exec values
@@ -67,7 +68,7 @@ insert into expected_exec values
   ('public.admin_get_owner()', 'service_role'),
   ('private.is_owner()', 'authenticated'),
   ('private.can_upload(text)', 'authenticated');
--- Every function this migration created, in either schema.
+-- Every function the migrations created, in either schema.
 create temp view vault_fns as
   select p.oid, p.oid::regprocedure as sig, n.nspname, p.prosecdef, p.proconfig, p.proowner, p.proacl
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -125,7 +126,7 @@ select is(
 select is(
   (select to_jsonb(l) - 'singleton' from private.limits l),
   '{"photo_bytes": 838860800, "max_items": 5000, "max_item_bytes": 49152, "max_tombstone_bytes": 1024,
-    "max_photo_bytes": 3145728, "max_rows": 60000}'::jsonb,
+    "max_photo_bytes": 3145728, "max_rows": 20000}'::jsonb,
   'limits hold the default budgets'
 );
 select throws_ok($$insert into private.limits (singleton) values (false)$$, '23514', null, 'limits is a single row');

@@ -109,7 +109,9 @@ function Panel({ say }) {
     [code, setCode] = useState(false),
     [stored, setStored] = useState(false),
     [plan, setPlan] = useState(null),
-    [typed, setTyped] = useState("");
+    [typed, setTyped] = useState(""),
+    // The cloud vault on show when a reset was asked for.
+    [doomed, setDoomed] = useState(null);
   const live = useLiveQuery(async () => {
     const [config, status, usage, egress] = await db.syncstate.bulkGet([
       "config",
@@ -156,6 +158,10 @@ function Panel({ say }) {
 
   const NEXT = { new: "create", exists: "unlock", bound: null };
   const found = (r) => go(r ? NEXT[r.vault] : "signin");
+  const askReset = (epoch) => {
+    setDoomed(epoch);
+    go("reset");
+  };
   const showPlan = async (s) => {
     setBusy("Comparing this phone with the cloud…");
     setPlan(await s.preview());
@@ -293,7 +299,11 @@ function Panel({ say }) {
           <button className="primary">Continue</button>
           {cancel}
         </div>
-        <button type="button" className="wide" onClick={() => go("reset")}>
+        <button
+          type="button"
+          className="wide"
+          onClick={() => act("One moment…", async (s) => askReset(on ? config.epoch : s.shownEpoch()))}
+        >
           Forgotten it? Reset cloud copy
         </button>
       </form>
@@ -363,7 +373,7 @@ function Panel({ say }) {
           if (typed.trim().toUpperCase() !== "RESET")
             return setError("Type RESET to confirm.");
           act("Deleting the cloud copy…", async (s) => {
-            await s.resetCloud((n) =>
+            await s.resetCloud(doomed, (n) =>
               setBusy("Deleting the cloud copy · " + plural(n, "photo")),
             );
             go(null);
@@ -512,7 +522,7 @@ function Panel({ say }) {
         </button>
       </div>
       {!ended && !["not-owner", "other-account"].includes(reason) && (
-        <button className="wide down" onClick={() => go("reset")}>
+        <button className="wide down" onClick={() => askReset(config.epoch)}>
           Reset cloud copy
         </button>
       )}

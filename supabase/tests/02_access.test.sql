@@ -2,7 +2,7 @@
 -- Everything runs in one transaction and rolls back.
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(355);
+select plan(367);
 
 \set A '00000000-0000-4000-a000-00000000000a'
 \set B '00000000-0000-4000-a000-00000000000b'
@@ -26,7 +26,8 @@ insert into calls values
   ('pull_items', 'select public.pull_items(0, 10, %1$L)'),
   ('push_photo', 'select public.push_photo(''x'', 10, repeat(''a'', 64), false, %1$L)'),
   ('mark_photo_uploaded', 'select public.mark_photo_uploaded(''x'', %1$L)'),
-  ('photo_status', 'select public.photo_status(array[''x''], %1$L)');
+  ('photo_status', 'select public.photo_status(array[''x''], %1$L)'),
+  ('pending_photos', 'select public.pending_photos(null, 10, %1$L)');
 grant select on calls to anon, authenticated, service_role;
 create function pg_temp.run(p_sql text) returns jsonb language plpgsql as $$
 declare r jsonb; begin execute p_sql into r; return r; end;
@@ -75,6 +76,8 @@ from (values
 select public.vault_init(:'kdf', 'kc') as init \gset
 select is(:'init'::jsonb ->> 'status', 'ok', 'vault_init creates the vault');
 select :'init'::jsonb ->> 'epoch' as e \gset
+-- The folders photos go in: <uid>/<epoch>
+select :'A' || '/' || :'e' as "AE", :'B' || '/' || :'e' as "BE" \gset
 select is(
   public.vault_init('{"name":"PBKDF2-SHA256","salt":"other","iterations":100000}', 'other'),
   jsonb_build_object('status', 'exists', 'epoch', :'e', 'kdf', :'kdf'::jsonb, 'key_check', 'kc'),
@@ -126,7 +129,11 @@ select is(
 );
 select is(public.push_item('i1', :r3, pg_temp.env('gone'), true, :'e'), jsonb_build_object('status', 'ok', 'rev', :r4), 'tombstone retry is safe');
 select is(public.push_item('i1', :r4, pg_temp.env('back'), false, :'e') ->> 'status', 'ok', 'a tombstone can be revived at its rev');
-select is(public.push_item('t1', null, pg_temp.env('t'), true, :'e') ->> 'status', 'ok', 'a tombstone for an unknown id is stored');
+select is(public.push_item('t1', b, pg_temp.env('t'), true, :'e'), '{"status":"ok","rev":null}'::jsonb, 'a tombstone for an unknown id is answered, base ' || coalesce(b::text, 'null'))
+from unnest(array[null, 5]) b;
+select is((public.vault_usage(:'e') ->> 'item_rows')::int, 2, '... and not stored');
+select public.push_item('t1', null, pg_temp.env('t'), false, :'e') ->> 'rev' as t1 \gset
+select is(public.push_item('t1', :t1, pg_temp.env('t'), true, :'e') ->> 'status', 'ok', 'a tombstone for a known id is stored');
 
 -- Pull shape
 select is(public.pull_items(0, 2, :'e') -> 'more', 'true'::jsonb, 'more is true when rows remain');
@@ -137,6 +144,10 @@ select is(jsonb_array_length(public.pull_items(null, null, :'e') -> 'rows'), 3, 
 
 -- Item budgets
 reset role;
+update private.limits set max_items = 3;
+set local role authenticated;
+select public.push_item('t2', null, pg_temp.env('t'), false, :'e') ->> 'rev' as t2 \gset
+reset role;
 update private.limits set max_items = 2;
 set local role authenticated;
 select is(public.push_item('i3', null, pg_temp.env('x'), false, :'e'), '{"status":"over_budget","reason":"items"}'::jsonb, 'over budget: items on insert');
@@ -145,14 +156,14 @@ select is(
   '{"status":"over_budget","reason":"items"}'::jsonb, 'over budget: items on revive'
 );
 select is(public.push_item(repeat('Z', 64), :r2, pg_temp.env('edit'), false, :'e') ->> 'status', 'ok', 'editing a live item is allowed at the item limit');
-select is(public.push_item('t2', null, pg_temp.env('t'), true, :'e') ->> 'status', 'ok', 'a tombstone is allowed at the item limit');
+select is(public.push_item('t2', :t2, pg_temp.env('t'), true, :'e') ->> 'status', 'ok', 'a tombstone is allowed at the item limit');
 reset role;
 update private.limits set max_items = 5000, max_rows = 4;
 set local role authenticated;
 select is(public.push_item('i3', null, pg_temp.env('x'), false, :'e'), '{"status":"over_budget","reason":"rows"}'::jsonb, 'over budget: rows, reached with tombstones');
-select is(public.push_item('t3', null, pg_temp.env('x'), true, :'e'), '{"status":"over_budget","reason":"rows"}'::jsonb, 'over budget: rows applies to tombstones too');
+select is(public.push_item('t3', null, pg_temp.env('x'), true, :'e'), '{"status":"ok","rev":null}'::jsonb, 'at the row ceiling an unknown tombstone still needs no row');
 reset role;
-update private.limits set max_rows = 60000, max_item_bytes = octet_length(pg_temp.env(repeat('x', 100))::text), max_tombstone_bytes = octet_length(pg_temp.env(repeat('x', 50))::text);
+update private.limits set max_rows = 20000, max_item_bytes = octet_length(pg_temp.env(repeat('x', 100))::text), max_tombstone_bytes = octet_length(pg_temp.env(repeat('x', 50))::text);
 set local role authenticated;
 select is(public.push_item('i3', null, pg_temp.env(repeat('x', 101)), false, :'e'), '{"status":"over_budget","reason":"item_size"}'::jsonb, 'over budget: item_size');
 select is(public.push_item('i3', null, pg_temp.env(repeat('x', 51)), true, :'e'), '{"status":"over_budget","reason":"item_size"}'::jsonb, 'over budget: tombstone size');
@@ -182,7 +193,7 @@ select throws_ok(format('select public.push_photo(''p1'', 10, %L, false, %L)', h
 from unnest(array[null, '', repeat('A', 64), repeat('a', 63), repeat('a', 65), repeat('a', 100000)]) h;
 select throws_ok(format('select public.push_photo(''a/b'', 10, %L, false, %L)', :'sha', :'e'), '22023', null, 'push_photo rejects a bad id');
 select throws_ok(format('select public.push_photo(''p1'', 10, %L, null, %L)', :'sha', :'e'), '22023', null, 'push_photo needs p_deleted');
-select throws_ok(format('select pg_temp.put(%L)', :'A' || '/p1'), '42501', null, 'storage refuses an unregistered name');
+select throws_ok(format('select pg_temp.put(%L)', :'AE' || '/p1'), '42501', null, 'storage refuses an unregistered name');
 
 select public.push_photo('p1', 1000, :'sha', false, :'e') as p \gset
 select is(:'p'::jsonb - 'rev', '{"status":"ok","uploaded":false}'::jsonb, 'register a photo');
@@ -193,8 +204,8 @@ select is((public.vault_usage(:'e') ->> 'photo_bytes')::int, 3145728, 'a pending
 select is(public.mark_photo_uploaded('p1', :'e'), '{"status":"missing"}'::jsonb, 'mark before upload: missing');
 
 select throws_ok(format('select pg_temp.put(%L)', n), '42501', null, 'storage refuses ' || n)
-from unnest(array[:'B' || '/p1', :'A' || '/p1.jpg', :'A' || '/x/p1', :'A' || '/', 'p1']) n;
-select lives_ok(format('select pg_temp.put(%L)', :'A' || '/p1'), 'storage accepts a registered, pending photo');
+from unnest(array[:'BE' || '/p1', :'AE' || '/p1.jpg', :'AE' || '/x/p1', :'AE' || '/', 'p1']) n;
+select lives_ok(format('select pg_temp.put(%L)', :'AE' || '/p1'), 'storage accepts a registered, pending photo');
 select is(public.push_photo('p1', null, null, true, :'e'), '{"status":"object_exists"}'::jsonb, 'tombstone refused while the object exists');
 select public.mark_photo_uploaded('p1', :'e') as m \gset
 select is(:'m'::jsonb - 'rev', '{"status":"ok","bytes":1234}'::jsonb, 'mark records the real size');
@@ -206,8 +217,8 @@ reset role;
 select throws_ok($$update storage.objects set version = 'v2' where bucket_id = 'vault'$$, '42501', 'vault objects are immutable', 'guard, RLS bypassed: no overwrite');
 select lives_ok($$update storage.objects set last_accessed_at = now() where bucket_id = 'vault'$$, 'guard, RLS bypassed: bookkeeping updates pass');
 set local role authenticated;
-select is(pg_temp.del(:'A' || '/p1'), 1, 'the owner can delete the object');
-select throws_ok(format('select pg_temp.put(%L)', :'A' || '/p1'), '42501', null, 'no second upload while the row still says uploaded');
+select is(pg_temp.del(:'AE' || '/p1'), 1, 'the owner can delete the object');
+select throws_ok(format('select pg_temp.put(%L)', :'AE' || '/p1'), '42501', null, 'no second upload while the row still says uploaded');
 select is(public.mark_photo_uploaded('p1', :'e'), '{"status":"missing"}'::jsonb, 'mark after the object is gone: missing');
 select public.push_photo('p1', null, null, true, :'e') as t \gset
 select is(:'t'::jsonb ->> 'status', 'ok', 'tombstone accepted once the object is gone');
@@ -217,7 +228,7 @@ select is(
   '{"status":"ok","rows":[{"id":"p1","uploaded":false,"deleted":true,"bytes":0,"sha256":""}]}'::jsonb,
   'photo_status shows a cleared tombstone and skips unknown ids'
 );
-select throws_ok(format('select pg_temp.put(%L)', :'A' || '/p1'), '42501', null, 'no upload to a tombstone');
+select throws_ok(format('select pg_temp.put(%L)', :'AE' || '/p1'), '42501', null, 'no upload to a tombstone');
 select is(public.mark_photo_uploaded('p1', :'e'), '{"status":"missing"}'::jsonb, 'mark on a tombstone: missing');
 select is(public.push_photo('ghost', null, null, true, :'e'), '{"status":"ok","rev":null}'::jsonb, 'tombstoning an unknown photo');
 select is((public.vault_usage(:'e') ->> 'photo_rows')::int, 1, '... creates no row');
@@ -227,23 +238,23 @@ select is(jsonb_array_length(public.photo_status(array_fill('x'::text, array[500
 -- Storage commits with RLS bypassed, so the guards must hold for a privileged writer too.
 reset role;
 select throws_ok(format('select pg_temp.put(%L)', n), '42501', 'no photo is waiting for this object', 'guard, RLS bypassed: ' || why)
-from (values (:'A' || '/p1', 'tombstoned row'), (:'A' || '/p2', 'no row'), (:'B' || '/p1', 'not the owner folder'), ('p1', 'no folder')) v (n, why);
+from (values (:'AE' || '/p1', 'tombstoned row'), (:'AE' || '/p2', 'no row'), (:'BE' || '/p1', 'not the owner folder'), ('p1', 'no folder')) v (n, why);
 select lives_ok($$insert into storage.buckets (id, name) values ('other', 'other')$$, 'another bucket');
 select lives_ok($$insert into storage.objects (bucket_id, name, version) values ('other', 'free', 'v1')$$, 'the guard ignores other buckets');
-select throws_ok(format($$update storage.objects set bucket_id = 'vault', name = %L where bucket_id = 'other'$$, :'A' || '/p2'),
+select throws_ok(format($$update storage.objects set bucket_id = 'vault', name = %L where bucket_id = 'other'$$, :'AE' || '/p2'),
   '42501', 'vault objects are immutable', 'nothing can be moved into the vault');
 
 -- An object with no live row, as could be left from before the guard existed
 update public.vault_photos set deleted = false, bytes = 1, sha256 = :'sha' where owner = :'A' and id = 'p1';
 insert into public.vault_photos (owner, id, rev, bytes, sha256) values (:'A', 'p2', nextval('private.rev'), 1, :'sha');
-select pg_temp.put(:'A' || '/p1');
-select pg_temp.put(:'A' || '/p2');
+select pg_temp.put(:'AE' || '/p1');
+select pg_temp.put(:'AE' || '/p2');
 update public.vault_photos set deleted = true, bytes = 0, sha256 = '' where owner = :'A' and id = 'p1';
 delete from public.vault_photos where owner = :'A' and id = 'p2';
 set local role authenticated;
 select is(public.push_photo('p1', 10, :'sha', false, :'e'), '{"status":"object_exists"}'::jsonb, 'revive refused while an object sits at the path');
 select is(public.push_photo('p2', 10, :'sha', false, :'e'), '{"status":"object_exists"}'::jsonb, 'register refused while an object sits at the path');
-select is(pg_temp.del(:'A' || '/p1') + pg_temp.del(:'A' || '/p2'), 2, 'the owner can clear them');
+select is(pg_temp.del(:'AE' || '/p1') + pg_temp.del(:'AE' || '/p2'), 2, 'the owner can clear them');
 select is(public.push_photo('p1', 20, :'sha2', false, :'e') ->> 'uploaded', 'false', 'revive with new content');
 
 -- Sizes storage should never report, but which must not be trusted
@@ -251,9 +262,9 @@ create temp table sizes (n int, meta jsonb) on commit drop;
 insert into sizes values (1, null), (2, '{}'), (3, '{"size":null}'), (4, '{"size":0}'), (5, '{"size":-5}'),
   (6, '{"size":3145729}'), (7, '{"size":"abc"}'), (8, '{"size":99999999999999999999999}');
 select is(public.push_photo('s' || n, 10, :'sha', false, :'e') ->> 'status', 'ok', 'register s' || n) from sizes;
-select lives_ok(format('select pg_temp.put(%L, %L)', :'A' || '/s' || n, meta), 'store s' || n) from sizes;
+select lives_ok(format('select pg_temp.put(%L, %L)', :'AE' || '/s' || n, meta), 'store s' || n) from sizes;
 select is(public.mark_photo_uploaded('s' || n, :'e'), '{"status":"invalid_object"}'::jsonb, 'invalid object size: ' || coalesce(meta::text, 'no metadata')) from sizes;
-select is(pg_temp.del(:'A' || '/s' || n), 1, 'clear s' || n) from sizes;
+select is(pg_temp.del(:'AE' || '/s' || n), 1, 'clear s' || n) from sizes;
 select is(public.push_photo('s' || n, null, null, true, :'e') ->> 'status', 'ok', 'tombstone s' || n) from sizes;
 
 -- Photo budgets. p1 is live and pending, so it is accounted at 3 MiB.
@@ -274,7 +285,7 @@ select is((public.vault_usage(:'e') ->> 'photo_rows')::int, 10, 'ten photo rows,
 select is(public.push_photo('p3', 1, :'sha', false, :'e'), '{"status":"over_budget","reason":"rows"}'::jsonb, 'photo rows ceiling counts tombstones');
 select is(public.push_photo('s1', 1, :'sha', false, :'e') ->> 'status', 'ok', 'reviving adds no row, so the ceiling does not block it');
 reset role;
-update private.limits set max_rows = 60000;
+update private.limits set max_rows = 20000;
 
 -- ---------------------------------------------------------------------------
 -- Constraints hold even for a writer that skips the functions
@@ -327,7 +338,7 @@ reset role;
 -- ---------------------------------------------------------------------------
 -- Signed-in stranger: same refusal everywhere, whether or not the owner is at budget
 -- ---------------------------------------------------------------------------
-select pg_temp.put(:'A' || '/p2');
+select pg_temp.put(:'AE' || '/p2');
 select pg_temp.act_as(:'B');
 set local role authenticated;
 select throws_ok(format(sql, :'e'), '42501', 'not the vault owner', 'stranger: ' || label || ' refused') from calls;
@@ -337,11 +348,11 @@ update private.limits set max_items = 0, photo_bytes = 0, max_rows = 0;
 set local role authenticated;
 select throws_ok(format(sql, :'e'), '42501', 'not the vault owner', 'stranger, owner at budget: ' || label || ' refused the same way') from calls;
 select is((select count(*)::int from storage.objects), 0, 'stranger sees no objects');
-select is(pg_temp.del(:'A' || '/p2'), 0, 'stranger deletes nothing');
+select is(pg_temp.del(:'AE' || '/p2'), 0, 'stranger deletes nothing');
 select throws_ok(format('select pg_temp.put(%L)', n), '42501', null, 'stranger cannot store ' || n)
-from unnest(array[:'A' || '/p1', :'B' || '/p1']) n;
+from unnest(array[:'AE' || '/p1', :'BE' || '/p1']) n;
 reset role;
-update private.limits set max_items = 5000, photo_bytes = 838860800, max_rows = 60000;
+update private.limits set max_items = 5000, photo_bytes = 838860800, max_rows = 20000;
 
 -- ---------------------------------------------------------------------------
 -- Owner rotation, then reset
@@ -351,7 +362,7 @@ select pg_temp.act_as(:'A');
 set local role authenticated;
 select throws_ok(format(sql, :'e'), '42501', 'not the vault owner', 'previous owner: ' || label || ' refused') from calls;
 select is((select count(*)::int from storage.objects), 0, 'previous owner sees no objects');
-select throws_ok(format('select pg_temp.put(%L)', :'A' || '/p1'), '42501', null, 'previous owner cannot upload');
+select throws_ok(format('select pg_temp.put(%L)', :'AE' || '/p1'), '42501', null, 'previous owner cannot upload');
 select pg_temp.act_as(:'B');
 select is(public.vault_open() -> 'epoch', 'null'::jsonb, 'the new owner does not inherit the old vault');
 select is(public.vault_init(:'kdf', 'kc') ->> 'status', 'ok', 'the new owner starts their own');
@@ -361,7 +372,7 @@ select pg_temp.act_as(:'A');
 set local role authenticated;
 select is(public.vault_reset(:'e'), '{"status":"objects_exist","count":1}'::jsonb, 'reset refused while objects exist');
 select is(public.vault_open() ->> 'epoch', :'e', '... and nothing was deleted');
-select is(pg_temp.del(:'A' || '/p2'), 1, 'owner removes the object');
+select is(pg_temp.del(:'AE' || '/p2'), 1, 'owner removes the object');
 select is(public.vault_reset(:'B')->> 'status', 'epoch', 'reset refused with a wrong epoch');
 select is(public.vault_reset(:'e'), '{"status":"ok"}'::jsonb, 'reset works');
 select is(public.vault_open() -> 'epoch', 'null'::jsonb, 'the vault is uninitialised again');

@@ -98,9 +98,9 @@ await test("oversized server text is refused before it is decoded", async () => 
   let calls = 0;
   globalThis.atob = (s) => (calls++, real(s));
   try {
-    for (const salt of [text(34), huge])
+    for (const salt of [text(33), text(34), huge])
       await rejects("invalid", () => deriveKek(PASS, { ...kdf, salt }, LOW));
-    for (const blob of [text(94), huge])
+    for (const blob of [text(93), text(94), huge])
       await rejects("passphrase", () => openVaultKeys(kek, blob));
     for (const n of [text(13), huge])
       await rejects("tampered", () => openRow(key, "item", "a", { ...row, n }));
@@ -487,6 +487,68 @@ await test("base64", () => {
     assert.throws(() => fromBase64(bad), { code: "invalid" }, String(bad));
   for (const bad of ["text", [1, 2], null])
     assert.throws(() => toBase64(bad), { code: "invalid" });
+});
+
+await test("the base64 limit is exact, and checked before decoding", () => {
+  const real = globalThis.atob;
+  let calls = 0;
+  globalThis.atob = (s) => (calls++, real(s));
+  try {
+    for (const max of [0, 1, 2, 3, 12, 16, 31, 32, 33, 92, MAX_ROW + 16]) {
+      for (const n of [max, max - 1].filter((n) => n >= 0))
+        assert.equal(fromBase64(toBase64(new Uint8Array(n)), max).length, n);
+      calls = 0;
+      for (const n of [max + 1, max + 2, max + 3])
+        assert.throws(() => fromBase64(toBase64(new Uint8Array(n)), max), { code: "invalid" }, n + " over " + max);
+      assert.equal(calls, 0);
+    }
+  } finally {
+    globalThis.atob = real;
+  }
+});
+
+await test("objects shaped like keys are misuse, never tampering or a wrong passphrase", async () => {
+  const row = await sealRow(key, "item", "a", payload);
+  const photo = await sealPhoto(key, "a", bytesOf(9));
+  const shape = (k) => ({
+    type: k.type, extractable: k.extractable, usages: [...k.usages],
+    algorithm: { ...k.algorithm, ...(k.algorithm.hash && { hash: { ...k.algorithm.hash } }) },
+  });
+  const fakes = (k) => [
+    shape(k),
+    Object.assign(Object.create(null), shape(k)),
+    // Passes instanceof, with and without fields of its own.
+    Object.create(CryptoKey.prototype),
+    Object.create(CryptoKey.prototype, Object.getOwnPropertyDescriptors(shape(k))),
+    { get algorithm() { throw TypeError("trap"); } },
+    null, undefined, 1, "key", [], () => 1,
+  ];
+  const pairs = [
+    ...fakes(key.enc).map((enc) => ({ enc, mac: key.mac })),
+    ...fakes(key.mac).map((mac) => ({ enc: key.enc, mac })),
+    { enc: key.enc, mac: { algorithm: { name: "HMAC" }, usages: ["sign"] } },
+  ];
+  for (const [i, k] of pairs.entries()) {
+    await rejects("invalid", () => sealRow(k, "item", "a", {}), "sealRow " + i);
+    await rejects("invalid", () => openRow(k, "item", "a", row), "openRow " + i);
+    await rejects("invalid", () => sealPhoto(k, "a", bytesOf(9)), "sealPhoto " + i);
+    await rejects("invalid", () => openPhoto(k, "a", photo), "openPhoto " + i);
+  }
+  for (const [i, k] of fakes(kek).entries()) {
+    await rejects("invalid", () => createVaultKeys(k), "createVaultKeys " + i);
+    await rejects("invalid", () => openVaultKeys(k, wrapped), "openVaultKeys " + i);
+  }
+  // Real keys of the wrong kind.
+  const aes = (name, bytes) =>
+    crypto.subtle.importKey("raw", new Uint8Array(bytes), name, false, ["encrypt", "decrypt"]);
+  const hmac = (hash, bytes) =>
+    crypto.subtle.importKey("raw", new Uint8Array(bytes), { name: "HMAC", hash }, false, ["sign"]);
+  for (const enc of [await aes("AES-GCM", 16), await aes("AES-CBC", 32)])
+    await rejects("invalid", () => sealRow({ enc, mac: key.mac }, "item", "a", {}));
+  for (const mac of [await hmac("SHA-1", 32), await hmac("SHA-512", 32), await hmac("SHA-256", 16)])
+    await rejects("invalid", () => sealRow({ enc: key.enc, mac }, "item", "a", {}));
+  // Keys kept in IndexedDB come back as structured clones.
+  assert.deepEqual(await openRow(structuredClone(key), "item", "a", row), payload);
 });
 
 await test("content hash", async () => {
