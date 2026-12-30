@@ -6,7 +6,6 @@ import android.content.*;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.hardware.biometrics.*;
-import android.hardware.camera2.CameraManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
@@ -142,12 +141,8 @@ public class Main extends Activity {
   // Request codes for the camera permission, a fresh one each time, so a late
   // answer is never taken for a newer request's. 4 is the notification one.
   private static final int FIRST_ASK = 100;
-  // How long a page told to stop may keep the camera, and how long after a
-  // grant a camera can still be opening because of it.
+  // How long a page told to stop may keep the camera.
   private static final long CAMERA_GRACE = 3000;
-  private static final long CAMERA_OPENING = 10000;
-  // Once one has opened, how long a second id may still be the same start.
-  private static final long CAMERA_SETTLING = 2000;
   // How long each further step may take to get the camera back.
   private static final long CAMERA_STEP = 2000;
   // How long the page opened after that may take to load.
@@ -171,14 +166,10 @@ public class Main extends Activity {
   private Boolean answer;
 
   private final Handler main = new Handler(Looper.getMainLooper());
-  // This page has been given the camera, and one that opens before this time
-  // is taken to be opening because of the latest grant.
-  private boolean granted;
-  private long openingUntil;
-  // Cameras that opened under this page's grant and have been in use ever
-  // since, as Android reports it. Nothing the page says changes this.
-  private final Set<String> held = new HashSet<>();
   private boolean watching;
+  // When a page told to stop must have let go, or 0. Coming back to the app
+  // does not clear it: only letting go does.
+  private long due;
   private long checkAt;
   private final Runnable cameraCheck = this::checkCamera;
   // How far taking the camera back has gone. No page is opened meanwhile: it
@@ -193,28 +184,15 @@ public class Main extends Activity {
   private boolean unproven;
   private long loadAt;
   private final Runnable loadCheck = this::checkLoad;
-  // Android reports every app's use of a camera and does not say whose it is,
-  // so when one opens decides whether it counts as this page's. WebView asks
-  // again for every getUserMedia, so each start of the scanner has a grant
-  // just before it. (Not so a page's applyConstraints, which can reopen the
-  // camera without asking: the scanner must not use it.)
-  private final CameraManager.AvailabilityCallback cameras =
-    new CameraManager.AvailabilityCallback() {
-      public void onCameraAvailable(String id) {
-        held.remove(id);
-        settle();
-      }
-
-      public void onCameraUnavailable(String id) {
-        // Being the app in use proves nothing: a video call in a corner of the
-        // screen takes its camera back as soon as the scanner stops.
-        long now = SystemClock.elapsedRealtime();
-        if (!granted || now >= openingUntil) return;
-        held.add(id);
-        openingUntil = Math.min(openingUntil, now + CAMERA_SETTLING);
-        if (!active()) expectRelease(CAMERA_GRACE);
-      }
-    };
+  private final AppOpsManager.OnOpActiveChangedListener record = (
+    op,
+    uid,
+    name,
+    on
+  ) -> cameraUse(on);
+  // Tells the current activity from one that was destroyed before it.
+  private static int instances;
+  private final int instance = ++instances;
   private long hapticAt = -HAPTIC_GAP;
 
   void toast(String s) {
@@ -376,8 +354,6 @@ public class Main extends Activity {
   }
 
   private void grant(PermissionRequest request) {
-    granted = true;
-    openingUntil = SystemClock.elapsedRealtime() + CAMERA_OPENING;
     request.grant(new String[] { PermissionRequest.RESOURCE_VIDEO_CAPTURE });
   }
 
@@ -442,7 +418,6 @@ public class Main extends Activity {
   // The app has gone out of sight or been locked.
   private void releaseCamera() {
     dropAsk();
-    // An open question suspends the page's scripts.
     if (question != null) question.cancel();
     stopCamera();
   }
@@ -452,19 +427,14 @@ public class Main extends Activity {
     // Our own permission dialog leads here too. The page is still
     // waiting for the answer, and being told to stop would make it give up.
     // Without the permission no camera is running.
-    if (asked != 0 && held.isEmpty()) return;
-    // Only a question in the way of stopping the camera has to go.
-    if (
-      question != null &&
-      (!held.isEmpty() ||
-        (granted && SystemClock.elapsedRealtime() < openingUntil))
-    ) question.cancel();
+    if (asked != 0 && !cameraOn()) return;
     stopCamera();
   }
 
   // Tells the page it may start the camera again, if it had to stop it.
   private void resumeCamera() {
     if (!active()) return;
+    // Whatever is due stays due, for when the app is next left.
     main.removeCallbacks(cameraCheck);
     // A page whose request is about to be answered was never told to stop,
     // and one that is still loading has nothing to resume.
@@ -477,12 +447,51 @@ public class Main extends Activity {
   // Asks the page to let go of the camera, then checks that it is off.
   private void stopCamera() {
     if (web != null) web.evaluateJavascript(STOP_CAMERA, null);
-    if (!held.isEmpty()) expectRelease(CAMERA_GRACE);
+    if (cameraOn()) expectRelease();
+    else forgive();
   }
 
-  // A check already on its way stands, so nothing can keep putting it off.
-  private void expectRelease(long wait) {
-    if (main.hasCallbacks(cameraCheck)) return;
+  // Android's own record of this app using a camera. Nothing the page says
+  // changes it, and no other app's camera counts.
+  private boolean cameraOn() {
+    return getSystemService(AppOpsManager.class).isOpActive(
+      AppOpsManager.OPSTR_CAMERA,
+      android.os.Process.myUid(),
+      getPackageName()
+    );
+  }
+
+  // The record changed. The end of one use may be reported when the next has
+  // already begun, so it settles what was due even if the camera is on again.
+  private void cameraUse(boolean on) {
+    if (isDestroyed()) return;
+    if (!on) {
+      forgive();
+      settle();
+    }
+    if (cameraOn() && !active()) expectRelease();
+  }
+
+  // The page has let go, so nothing is due. A page already being closed is
+  // past that: its steps run to the end.
+  private void forgive() {
+    if (ending != NOT_ENDING) return;
+    due = 0;
+    main.removeCallbacks(cameraCheck);
+  }
+
+  // The app is not in use and the camera is on.
+  private void expectRelease() {
+    // An open question suspends the page's scripts.
+    if (question != null) question.cancel();
+    if (ending != NOT_ENDING) return;
+    long now = SystemClock.elapsedRealtime();
+    if (due == 0) due = now + CAMERA_GRACE;
+    checkIn(Math.max(0, due - now));
+  }
+
+  private void checkIn(long wait) {
+    main.removeCallbacks(cameraCheck);
     checkAt = SystemClock.elapsedRealtime() + wait;
     main.postDelayed(cameraCheck, wait);
   }
@@ -493,17 +502,20 @@ public class Main extends Activity {
     // The phone slept through the wait, so news of the camera being let go may
     // still be on its way.
     if (SystemClock.elapsedRealtime() - checkAt > CAMERA_GRACE) {
-      expectRelease(CAMERA_STEP);
-    } else if (ending == NOT_ENDING) {
-      if (web == null || held.isEmpty() || active()) return;
+      checkIn(CAMERA_STEP);
+      return;
+    }
+    if (ending == NOT_ENDING) {
+      if (!cameraOn()) forgive();
+      if (due == 0 || web == null || active()) return;
       ending = RENDERER_ENDING;
-      expectRelease(CAMERA_STEP);
+      checkIn(CAMERA_STEP);
       // Its end arrives in onRenderProcessGone. Closing the page first would
       // lose that, and with it any way to know the renderer is really gone.
       if (!endRenderer() && web != null) closePage();
     } else if (ending == RENDERER_ENDING && web != null) closePage();
-    else if (held.isEmpty()) ended();
-    else quit();
+    else if (cameraOn()) quit();
+    else ended();
   }
 
   // False if there is no separate renderer, or none that can be ended.
@@ -516,21 +528,18 @@ public class Main extends Activity {
   // whole step is waited out even if the camera is free sooner.
   private void closePage() {
     ending = PAGE_CLOSED;
-    main.removeCallbacks(cameraCheck);
-    expectRelease(CAMERA_STEP);
+    checkIn(CAMERA_STEP);
     pageGone();
   }
 
   // The renderer is known to be gone and the camera to be free.
   private void settle() {
-    if (
-      ending == RENDERER_ENDING && web == null && held.isEmpty()
-    ) ended();
+    if (ending == RENDERER_ENDING && web == null && !cameraOn()) ended();
   }
 
   private void ended() {
     ending = NOT_ENDING;
-    main.removeCallbacks(cameraCheck);
+    forgive();
     unproven = true;
     if (started && !locked && !isFinishing()) reveal();
   }
@@ -558,21 +567,21 @@ public class Main extends Activity {
     android.os.Process.killProcess(android.os.Process.myPid());
   }
 
-  private void watchCameras() {
+  private void watchCamera() {
     if (watching) return;
     try {
-      getSystemService(CameraManager.class).registerAvailabilityCallback(
-        cameras,
-        main
+      getSystemService(AppOpsManager.class).startWatchingActive(
+        new String[] { AppOpsManager.OPSTR_CAMERA },
+        getMainExecutor(),
+        record
       );
       watching = true;
     } catch (RuntimeException e) {}
   }
 
-  private void unwatchCameras() {
-    if (watching) getSystemService(
-      CameraManager.class
-    ).unregisterAvailabilityCallback(cameras);
+  private void unwatchCamera() {
+    if (!watching) return;
+    getSystemService(AppOpsManager.class).stopWatchingActive(record);
     watching = false;
   }
 
@@ -630,9 +639,7 @@ public class Main extends Activity {
   }
 
   private void openVault() {
-    // Long before any grant: Android starts by reporting every camera, and one
-    // another app is using then must not count as the page's.
-    watchCameras();
+    watchCamera();
     WebView page = new WebView(this);
     web = page;
     web.setBackgroundColor(0xff0c0e12);
@@ -739,10 +746,7 @@ public class Main extends Activity {
 
         public void onPageStarted(WebView v, String url, Bitmap icon) {
           connected = false;
-          // The grant went with the previous page. Any camera it still has
-          // stays in held until Android reports it free.
           dropAsk();
-          granted = false;
         }
 
         // The page runs in a process of its own. Android can take that
@@ -839,7 +843,7 @@ public class Main extends Activity {
           String message,
           JsResult result
         ) {
-          if (!showing()) {
+          if (!active()) {
             result.cancel();
             return true;
           }
@@ -936,14 +940,12 @@ public class Main extends Activity {
     // Its file request went with it, so there is nobody to answer.
     photo = false;
     picker = null;
-    // The new page starts without a grant, so no camera opened from now on
-    // counts as its own.
-    granted = false;
     // Its renderer went by itself. The camera must still be seen to go.
-    if (ending == NOT_ENDING && !held.isEmpty()) {
-      ending = RENDERER_ENDING;
-      main.removeCallbacks(cameraCheck);
-      expectRelease(CAMERA_STEP);
+    if (ending == NOT_ENDING) {
+      if (cameraOn()) {
+        ending = RENDERER_ENDING;
+        checkIn(CAMERA_STEP);
+      } else forgive();
     }
     closeChannel();
     cancelExport();
@@ -1628,15 +1630,15 @@ public class Main extends Activity {
     if (question != null) question.cancel();
     main.removeCallbacks(cameraCheck);
     main.removeCallbacks(loadCheck);
-    if (held.isEmpty()) unwatchCameras();
-    else {
-      // The process outlives the activity, so the camera could too.
+    unwatchCamera();
+    if (cameraOn()) {
+      // The process outlives the activity, so the camera could too. A newer
+      // activity looks after itself.
       if (web != null) endRenderer();
       main.postDelayed(() -> {
-        if (!held.isEmpty()) android.os.Process.killProcess(
-          android.os.Process.myPid()
-        );
-        unwatchCameras();
+        if (instance == instances && cameraOn()) {
+          android.os.Process.killProcess(android.os.Process.myPid());
+        }
       }, CAMERA_STEP);
     }
     if (listening) try {
