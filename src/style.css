@@ -447,6 +447,8 @@ aside {
   display: flex;
   gap: 10px;
   align-items: center;
+  /* Clear of the button or strip above and the link below. */
+  margin: 12px 0;
 }
 .compare img {
   width: 48%;
