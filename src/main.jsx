@@ -998,7 +998,7 @@ function Scan({ edit, go, say }) {
       {!pics.length && <CaptureGuide mode={mode} busy={busy} />}
       <p>
         {mode === "Single"
-          ? "One item per scan. Include the front, back and visible wear. Photos stay on this device."
+          ? "One item per scan. Include the front, back and visible wear. Photos stay on this device unless you have turned on cloud sync."
           : "Fill the frame with one straight binder page. Tap empty or misaligned pockets to skip them."}
       </p>
       <div className="links">

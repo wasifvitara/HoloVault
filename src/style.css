@@ -1212,6 +1212,10 @@ aside svg {
 .sheet.settings > .heading + h2 {
   margin-top: 0;
 }
+/* A full-width button directly above a row of buttons needs a gap between them. */
+.sheet form .wide + .links {
+  margin-top: 12px;
+}
 /* A file button is a label, and must not pick up a form label's spacing:
    either margin would shift it against the button beside it. */
 .links > .file {
