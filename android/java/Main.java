@@ -127,8 +127,12 @@ public class Main extends Activity {
   // Whether the activity is on screen, and how often the page has had to be
   // started again lately.
   private boolean started;
-  // On screen but not resumed: behind Recents or a system dialog.
+  // Cleared behind a system dialog, though the activity is still on screen.
   private boolean resumed;
+  // The app in use, as Android sees it. Recents and split screen take this
+  // away and leave the activity resumed. Only Android's own callback changes
+  // it: a pause just to deliver a result keeps it and reports nothing.
+  private boolean top;
   private int gone;
   private long goneSince;
   private static final int GONE_LIMIT = 3;
@@ -156,8 +160,8 @@ public class Main extends Activity {
   private int asks;
   private PermissionRequest scanner;
   private boolean photo;
-  // Android's answer, kept until the activity resumes: it always arrives just
-  // before that. Null while there is none.
+  // Android's answer, kept until the app is in use again: it always arrives
+  // just before that. Null while there is none.
   private Boolean answer;
 
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -257,17 +261,32 @@ public class Main extends Activity {
     super.onResume();
     resumed = true;
     checkOnline();
-    // Unlocking tells the page itself.
-    if (!locked) resumeCamera();
-    else if (prompt == null) unlock();
-    if (answer != null) cameraAnswered(answer);
+    // Before unlocking, which tells the page itself.
+    if (top) inUse();
+    if (locked && prompt == null) unlock();
   }
 
-  // In Recents the activity is only paused, with its live picture on show.
   protected void onPause() {
+    boolean was = resumed && top;
     resumed = false;
-    pauseCamera();
+    if (was) pauseCamera();
     super.onPause();
+  }
+
+  // Recents shows the app's live picture without pausing it: this is the only
+  // word of it. Normally comes just after onResume and just before onPause.
+  public void onTopResumedActivityChanged(boolean now) {
+    super.onTopResumedActivityChanged(now);
+    boolean was = resumed && top;
+    top = now;
+    if (was && !now) pauseCamera();
+    else if (!was && now && resumed) inUse();
+  }
+
+  // Resumed and on top, whichever came last.
+  private void inUse() {
+    resumeCamera();
+    if (answer != null) cameraAnswered(answer);
   }
 
   protected void onStop() {
@@ -306,7 +325,7 @@ public class Main extends Activity {
 
   // Whether the page may have the camera at this moment.
   private boolean active() {
-    return resumed && showing();
+    return resumed && top && showing();
   }
 
   private void askScanner(WebView v, PermissionRequest request) {
@@ -349,7 +368,7 @@ public class Main extends Activity {
 
   // decided is false if the question was interrupted, not answered.
   private void cameraAnswered(boolean decided) {
-    if (!resumed) {
+    if (!resumed || !top) {
       answer = decided;
       return;
     }
@@ -404,8 +423,9 @@ public class Main extends Activity {
     stopCamera();
   }
 
+  // The app is no longer the one in use, though it may still be in view.
   private void pauseCamera() {
-    // Our own permission dialog pauses the activity too. The page is still
+    // Our own permission dialog leads here too. The page is still
     // waiting for the answer, and being told to stop would make it give up.
     // Without the permission no camera is running.
     if (asked != 0 && held.isEmpty()) return;
