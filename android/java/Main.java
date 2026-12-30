@@ -123,6 +123,13 @@ public class Main extends Activity {
   private boolean shooting;
   private long shotAt = -SCRATCH_MS;
   private AlertDialog question;
+  // Whether the activity is on screen, and how often the page has had to be
+  // started again lately.
+  private boolean started;
+  private int gone;
+  private long goneSince;
+  private static final int GONE_LIMIT = 3;
+  private static final long GONE_WINDOW = 120000;
 
   void toast(String s) {
     Toast.makeText(this, s, Toast.LENGTH_LONG).show();
@@ -161,6 +168,7 @@ public class Main extends Activity {
   // Decided before the first frame is drawn, so the vault never flashes up.
   protected void onStart() {
     super.onStart();
+    started = true;
     allowScreenshots(security().getBoolean("screenshots", false));
     long since = stoppedAt;
     stoppedAt = -1;
@@ -175,6 +183,8 @@ public class Main extends Activity {
       secure() &&
       SystemClock.elapsedRealtime() - since >= limit * 1000L
     ) lock();
+    // The page was lost while the app was out of sight.
+    if (!locked && web == null) reveal();
   }
 
   // Prompting waits for this: with another activity still on top, such as the
@@ -186,6 +196,7 @@ public class Main extends Activity {
   }
 
   protected void onStop() {
+    started = false;
     long now = SystemClock.elapsedRealtime();
     // Every stop counts. The permission dialog is translucent and only pauses
     // this activity, so it never reaches here by itself.
@@ -203,7 +214,7 @@ public class Main extends Activity {
     locked = true;
     cover.setVisibility(View.VISIBLE);
     // Also keeps screen readers and the keyboard away from the content.
-    web.setVisibility(View.INVISIBLE);
+    if (web != null) web.setVisibility(View.INVISIBLE);
     if (question != null) question.cancel();
   }
 
@@ -354,6 +365,17 @@ public class Main extends Activity {
           connected = false;
         }
 
+        // The page runs in a process of its own. Android can take that
+        // process back for memory, or it can fail, while this activity
+        // lives on. Unhandled, either one closes the whole app.
+        public boolean onRenderProcessGone(
+          WebView v,
+          RenderProcessGoneDetail detail
+        ) {
+          if (v == web) pageGone();
+          return true;
+        }
+
         public void onPageFinished(WebView v, String url) {
           // Can be called more than once for one load.
           if (connected || !url.equals(ROOT + "/index.html")) return;
@@ -489,6 +511,35 @@ public class Main extends Activity {
     );
     web.loadUrl(ROOT + "/index.html");
     reportUnfinished();
+  }
+
+  // Nothing of the old page can be used again, and nothing it was waiting
+  // for can be delivered. The collection itself is on disk and unaffected.
+  private void pageGone() {
+    WebView old = web;
+    web = null;
+    connected = false;
+    closeChannel();
+    cancelExport();
+    if (question != null) question.cancel();
+    picker = null;
+    ViewParent parent = old.getParent();
+    if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(old);
+    old.destroy();
+    long now = SystemClock.elapsedRealtime();
+    if (gone == 0 || now - goneSince > GONE_WINDOW) {
+      gone = 0;
+      goneSince = now;
+    }
+    if (++gone > GONE_LIMIT) {
+      // Starting again is not helping, so stop instead of looping.
+      toast("HoloVault could not stay open. Close other apps and try again.");
+      finish();
+      return;
+    }
+    // Out of sight, the memory has only just been taken back: wait until the
+    // owner returns. Locked, the page opens after the next unlock.
+    if (started && !locked) reveal();
   }
 
   private void closeChannel() {
@@ -1072,7 +1123,14 @@ public class Main extends Activity {
       );
       return;
     }
-    if (picker == null) return;
+    if (picker == null) {
+      // The page that asked has been replaced, so nothing can receive this.
+      if (req == 1) {
+        revokeUriPermission(Photo.URI, 3);
+        capture.delete();
+      }
+      return;
+    }
     ArrayList<Uri> uris = new ArrayList<>();
     if (req == 1) {
       revokeUriPermission(Photo.URI, 3);
