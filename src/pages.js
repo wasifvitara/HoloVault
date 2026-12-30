@@ -92,12 +92,38 @@ export const nudge = (id, key, by) =>
     return { cut: { ...cut, [key]: Math.min(max, Math.max(min, cut[key] + by * STEP[key])) } };
   });
 
+// Pages with a replacement photo still being prepared. Kept here and not in the
+// open sheet, which may be closed and opened again before the photo is ready.
+const replacing = new Map();
+const told = new Set();
+export const isReplacing = (id) => replacing.has(id);
+export const onReplacing = (fn) => {
+  told.add(fn);
+  return () => told.delete(fn);
+};
+const count = (id, by) => {
+  const n = (replacing.get(id) || 0) + by;
+  if (n) replacing.set(id, n);
+  else replacing.delete(id);
+  told.forEach((fn) => fn());
+};
+
+// Resolves with false if the page had gone by the time the photo was ready, and
+// the photo was therefore not used.
 export async function retakePocket(id, i, file) {
+  count(id, 1);
+  try {
+    return await replacePocket(id, i, file);
+  } finally {
+    count(id, -1);
+  }
+}
+async function replacePocket(id, i, file) {
   const [blob] = await crops(file);
   const shot = uid();
-  await db.transaction("rw", db.pages, async () => {
+  return db.transaction("rw", db.pages, async () => {
     const page = await db.pages.get(id);
-    if (!page) return;
+    if (!page) return false;
     if (page.retakes[i]) await db.pages.delete(part(id, page.retakes[i]));
     await db.pages.put({ id: part(id, shot), blob });
     // Nobody photographs a pocket again to leave it out.
@@ -106,6 +132,7 @@ export async function retakePocket(id, i, file) {
       keep: keep.filter((x) => x !== i),
       retakes: { ...retakes, [i]: shot },
     }));
+    return true;
   });
 }
 
@@ -150,11 +177,15 @@ export const selected = (page) =>
 // Turns the page into one item per selected pocket and removes it, all in one
 // transaction: a second tap, a retry or a restart finds either the page and no
 // items, or the items and no page. template(i) gives pocket i's item. Resolves
-// with how many items were added, 0 if the page had already gone.
+// with { saved }, how many items were added. If that is 0, `why` is "gone" for
+// a page already saved or discarded, or "empty" when no pocket is selected, and
+// the page is then left as it is.
 export async function savePage(id, template) {
   for (;;) {
     const page = await db.pages.get(id);
-    if (!page) return 0;
+    if (!page) return { saved: 0, why: "gone" };
+    // Checked on every round: pockets can be deselected while others are cut.
+    if (!selected(page).length) return { saved: 0, why: "empty" };
     const list = [],
       kept = [];
     let img = null;
@@ -187,7 +218,7 @@ export async function savePage(id, template) {
       await drop(id);
       await db.checks.bulkPut(kept);
     });
-    if (done === "gone") return 0;
-    if (!done) return list.length;
+    if (done === "gone") return { saved: 0, why: "gone" };
+    if (!done) return { saved: list.length };
   }
 }

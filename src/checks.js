@@ -9,6 +9,26 @@ import { METHOD, idle, measureBlob } from "./quality";
 
 export const checkId = (photo) => "q:" + photo;
 
+// Removes what was worked out from photos that no longer exist: these rows and
+// the readings ("t:" + photo id) that Identify.jsx keeps beside them. The rows
+// are listed first and removed when the page is idle, so a "Keep" made
+// meanwhile on a photo that is not saved yet is never taken for a leftover.
+export async function sweepChecks() {
+  const keys = await db.checks.where("id").startsWithAnyOf("q:", "t:").primaryKeys();
+  while (keys.length) {
+    await idle();
+    const some = keys.splice(0, 500);
+    await db.transaction("rw", db.checks, db.photos, async () => {
+      const ids = some.map((k) => k.slice(2));
+      // Keys only: no photo is loaded.
+      const held = new Set(await db.photos.where("id").anyOf(ids).primaryKeys());
+      await db.checks.bulkDelete(some.filter((k) => !held.has(k.slice(2))));
+    });
+  }
+}
+let swept = null;
+const sweepOnce = () => (swept ??= sweepChecks().catch(() => {}));
+
 const merge = (photo, fields) =>
   db.transaction("rw", db.checks, async () => {
     const id = checkId(photo);
@@ -30,15 +50,17 @@ async function issuesOf(p) {
   return found.issues;
 }
 
-// The issues of each photo by id, filled in one photo at a time in the
-// background, and keep(id) to close a photo's warning for good.
+// A Map from photo id to its issues, filled in one photo at a time in the
+// background, and keep(id) to close a photo's warning for good. A Map because
+// ids can come from a restored file: "constructor" is a valid one.
 export function usePhotoIssues(pics) {
-  const [issues, set] = useState({});
+  const [issues, set] = useState(() => new Map());
   const asked = useRef(new Set());
   const line = useRef(Promise.resolve());
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
+    sweepOnce();
     return () => {
       live.current = false;
     };
@@ -51,12 +73,13 @@ export function usePhotoIssues(pics) {
         if (!live.current) return;
         const found = await issuesOf(p).catch(() => []);
         // Kept while it was being measured: the answer is already in.
-        if (live.current) set((was) => ({ [p.id]: found, ...was }));
+        if (live.current)
+          set((was) => (was.has(p.id) ? was : new Map(was).set(p.id, found)));
       });
     }
   }, [pics]);
   const keep = (id) => {
-    set((was) => ({ ...was, [id]: [] }));
+    set((was) => new Map(was).set(id, []));
     merge(id, { kept: true }).catch(() => {});
   };
   return [issues, keep];

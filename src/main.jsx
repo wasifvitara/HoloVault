@@ -65,7 +65,15 @@ import {
 import { backupBusy, discardStaged } from "./backup";
 import { createPage, savePage, MAX_PAGES } from "./pages";
 import { usePhotoIssues } from "./checks";
-import { Flag, PhotoNotice, PagesInProgress, BinderPage, usePages } from "./ScanParts";
+import {
+  Flag,
+  PhotoNotice,
+  PagePhoto,
+  PagesInProgress,
+  BinderPage,
+  usePages,
+  useReplacing,
+} from "./ScanParts";
 import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
@@ -964,16 +972,34 @@ function Scan({ edit, go, say }) {
     [busy, spin] = state(false);
   const pages = usePages() || [];
   const full = mode !== "Single" && pages.length >= MAX_PAGES;
+  // A replacement photo on its way to the open page holds the page open too.
+  const taking = useReplacing(page),
+    held = busy || taking;
+  // Raised by every import and every change of mode or page, so a result is
+  // used only where it was asked for.
+  const request = React.useRef(0);
+  const move = (m, id) => {
+    request.current++;
+    set(m);
+    turn(id);
+  };
+  useEffect(() => () => void request.current++, []);
   async function load(files) {
     if (!files.length) return;
+    if (held) return say("Still working on the last photo. Try again in a moment.");
+    const mine = ++request.current;
     spin(true);
     try {
       if (mode === "Single") {
         const a = [];
         for (const f of files.slice(0, 6))
           for (const blob of await crops(f)) a.push({ id: uid(), blob });
-        edit(blank(), a);
-      } else turn(await createPage(files[0], mode === "2 × 2" ? 2 : 3));
+        if (request.current === mine) edit(blank(), a);
+      } else {
+        // Stored either way: if it is not opened here, it is in the list.
+        const id = await createPage(files[0], mode === "2 × 2" ? 2 : 3);
+        if (request.current === mine) turn(id);
+      }
     } catch (e) {
       say(
         e?.name === "PageLimitError"
@@ -991,15 +1017,19 @@ function Scan({ edit, go, say }) {
     try {
       // The list is newest first, so Pocket 1 gets the latest time.
       const now = Date.now();
-      const count = await savePage(id, (i) => ({
+      const { saved, why } = await savePage(id, (i) => ({
         ...blank(),
         name: "Pocket " + (i + 1),
         created: now - i,
         auth: "Needs review",
       }));
       // Still busy while the sheet closes, so the page is not shown as gone.
-      if (count) return go("Collection", "Review");
-      say("This page was already saved or discarded");
+      if (saved) return go("Collection", "Review");
+      say(
+        why === "empty"
+          ? "Nothing was saved: no pockets are selected"
+          : "This page was already saved or discarded",
+      );
     } catch {
       say("Could not save page");
     }
@@ -1007,15 +1037,17 @@ function Scan({ edit, go, say }) {
   }
   return (
     <>
-      <Tabs
-        options={["Single", "2 × 2", "3 × 3"]}
-        current={mode}
-        on={(m) => {
+      <fieldset
+        disabled={held}
+        style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}
+      >
+        <Tabs
+          options={["Single", "2 × 2", "3 × 3"]}
+          current={mode}
           // An open page is already stored: it goes back to the list.
-          if (m !== mode) turn(null);
-          set(m);
-        }}
-      />
+          on={(m) => m !== mode && move(m, null)}
+        />
+      </fieldset>
       {!page && <CaptureGuide mode={mode} busy={busy} />}
       <p>
         {mode === "Single"
@@ -1024,8 +1056,12 @@ function Scan({ edit, go, say }) {
       </p>
       {full && <p role="status">{FULL}</p>}
       <div className="links">
-        <Photo label="Camera" camera on={load} disabled={full} />
-        <Photo on={load} disabled={full} />
+        <Photo label="Camera" camera on={load} disabled={full || held} />
+        {mode === "Single" ? (
+          <Photo on={load} disabled={held} />
+        ) : (
+          <PagePhoto on={load} disabled={full || held} />
+        )}
       </div>
       {busy && <p>Processing…</p>}
       {page ? (
@@ -1034,10 +1070,8 @@ function Scan({ edit, go, say }) {
         <PagesInProgress
           pages={pages}
           say={say}
-          open={(p) => {
-            set(p.grid === 2 ? "2 × 2" : "3 × 3");
-            turn(p.id);
-          }}
+          disabled={busy}
+          open={(p) => move(p.grid === 2 ? "2 × 2" : "3 × 3", p.id)}
         />
       )}
       <button className="wide" onClick={() => edit(blank())}>
@@ -1385,10 +1419,11 @@ function Item({
         <p role="status">{LOCKED}. Everything else can still be edited.</p>
       )}
       <div className="strip">
-        {shots.map((p) => (
+        {shots.map((p, k) => (
           <button
             key={p.id}
             className="shot"
+            aria-label={(hold ? "Photo " : "Remove photo ") + (k + 1)}
             disabled={!!hold}
             onClick={() => {
               if (confirm("Remove this photo?"))
@@ -1402,18 +1437,18 @@ function Item({
                 <Layers />
               </span>
             )}
-            <Flag issues={issues[p.id]} />
+            <Flag issues={issues.get(p.id)} />
             {!hold && "Remove"}
           </button>
         ))}
       </div>
       {shots.map(
         (p, k) =>
-          issues[p.id]?.length > 0 && (
+          issues.get(p.id)?.length > 0 && (
             <PhotoNotice
               key={p.id}
               name={"Photo " + (k + 1)}
-              issues={issues[p.id]}
+              issues={issues.get(p.id)}
               on={(file) => retake(p.id, file)}
               keep={() => keep(p.id)}
             />

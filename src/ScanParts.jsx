@@ -1,6 +1,6 @@
 // The parts of Scan and the photo strip that deal with photo quality and with
 // binder pages in progress.
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   ArrowDown,
@@ -29,8 +29,10 @@ import {
   discardPage,
   editPage,
   getPage,
+  isReplacing,
   listPages,
   nudge,
+  onReplacing,
   partBlob,
   pocketArea,
   retakePocket,
@@ -86,6 +88,25 @@ function Shoot({ camera, label, name, on, disabled }) {
   );
 }
 
+// The same picker as Photo in main.jsx, for the one photo of a binder page.
+export function PagePhoto({ on, disabled }) {
+  return (
+    <label className="soft file" style={disabled ? { opacity: 0.55 } : undefined}>
+      <ImagePlus />
+      Choose photo
+      <input
+        type="file"
+        accept="image/*"
+        disabled={disabled}
+        onChange={(e) => {
+          on([...e.target.files]);
+          e.target.value = "";
+        }}
+      />
+    </label>
+  );
+}
+
 // What is wrong with one photo, and what can be done about that photo alone.
 export function PhotoNotice({ name, issues, on, keep, disabled }) {
   const lower = name.toLowerCase();
@@ -121,12 +142,16 @@ const started = (time) => {
 // undefined until loaded.
 export const usePages = () => useLiveQuery(listPages);
 
-export function PagesInProgress({ pages, open, say }) {
-  const [urls, setUrls] = useState({});
+// True while a replacement photo for a pocket of this page is being prepared.
+export const useReplacing = (id) =>
+  useSyncExternalStore(onReplacing, () => isReplacing(id));
+
+export function PagesInProgress({ pages, open, say, disabled }) {
+  const [urls, setUrls] = useState(() => new Map());
   useEffect(() => {
-    const made = Object.fromEntries(pages.map((p) => [p.id, URL.createObjectURL(p.thumb)]));
+    const made = new Map(pages.map((p) => [p.id, URL.createObjectURL(p.thumb)]));
     setUrls(made);
-    return () => Object.values(made).forEach((u) => URL.revokeObjectURL(u));
+    return () => made.forEach((u) => URL.revokeObjectURL(u));
   }, [pages.map((p) => p.id).join()]);
   if (!pages.length) return null;
   return (
@@ -135,9 +160,9 @@ export function PagesInProgress({ pages, open, say }) {
       <ul className="panel">
         {pages.map((p) => (
           <li key={p.id}>
-            <button className="row" onClick={() => open(p)}>
-              {urls[p.id] ? (
-                <img className="thumb" src={urls[p.id]} alt="" />
+            <button className="row" disabled={disabled} onClick={() => open(p)}>
+              {urls.has(p.id) ? (
+                <img className="thumb" src={urls.get(p.id)} alt="" />
               ) : (
                 <span className="thumb" />
               )}
@@ -149,6 +174,7 @@ export function PagesInProgress({ pages, open, say }) {
             </button>
             <button
               className="bin"
+              disabled={disabled}
               aria-label={"Discard " + pageName(p) + ", " + started(p.created).toLowerCase()}
               onClick={() => discard(p.id, say)}
             >
@@ -204,20 +230,28 @@ function usePockets(page) {
       const img = await photo.current;
       const next = [],
         fresh = [];
-      for (const [i, from] of wanted.entries()) {
-        const was = drawn.current[i];
-        if (was?.from === from) {
-          next.push(was);
-          continue;
+      let whole = false;
+      try {
+        for (const [i, from] of wanted.entries()) {
+          const was = drawn.current[i];
+          if (was?.from === from) {
+            next.push(was);
+            continue;
+          }
+          const blob = page.retakes[i]
+            ? await partBlob(page.id, page.retakes[i])
+            : await cutPocket(img, page, i, 600, 0.8);
+          if (stale()) return;
+          const view = { from, blob: page.retakes[i] && blob, url: URL.createObjectURL(blob) };
+          fresh.push(view);
+          next.push(view);
         }
-        const blob = page.retakes[i]
-          ? await partBlob(page.id, page.retakes[i])
-          : await cutPocket(img, page, i, 600, 0.8);
-        const view = { from, blob: page.retakes[i] && blob, url: URL.createObjectURL(blob) };
-        fresh.push(view);
-        next.push(view);
-        if (stale()) return fresh.forEach((v) => URL.revokeObjectURL(v.url));
+        whole = !stale();
+      } finally {
+        // Overtaken, closed or failed part way: none of these will be shown.
+        if (!whole) fresh.forEach((v) => URL.revokeObjectURL(v.url));
       }
+      if (!whole) return;
       const old = drawn.current.filter((v) => !next.includes(v));
       drawn.current = next;
       setViews(next);
@@ -267,8 +301,8 @@ export function BinderPage({ id, close, save, busy, say }) {
   const page = stored || last.current;
   const { views, issues, failed } = usePockets(page);
   const [tool, setTool] = useState(""),
-    [pocket, setPocket] = useState(0),
-    [taking, setTaking] = useState(false);
+    [pocket, setPocket] = useState(0);
+  const taking = useReplacing(id);
   useEffect(() => {
     if (stored === null && !busy) close();
   }, [stored, busy]);
@@ -276,13 +310,15 @@ export function BinderPage({ id, close, save, busy, say }) {
   const change = (work) =>
     work.catch(() => say("Could not keep this change. Check device space."));
   const retake = async (i, file) => {
-    setTaking(true);
     try {
-      await retakePocket(id, i, file);
+      if (!(await retakePocket(id, i, file)))
+        say(
+          "This page was already saved or discarded, so the new photo of pocket " +
+            (i + 1) +
+            " was not used",
+        );
     } catch {
       say("Unable to open image");
-    } finally {
-      setTaking(false);
     }
   };
   const chosen = selected(page),
@@ -446,7 +482,7 @@ export function BinderPage({ id, close, save, busy, say }) {
         </div>
       )}
       <div className="links">
-        <button type="button" disabled={busy} onClick={close}>
+        <button type="button" disabled={frozen} onClick={close}>
           Leave for later
         </button>
         <button type="button" disabled={frozen} onClick={() => discard(id, say)}>

@@ -69,6 +69,38 @@ try {
   // request at all from now on comes from these flows.
   const outside = [];
   await p.route("https://**", (r) => r.abort());
+  // gate(): image decoding waits for openGate(). A "broken" session key makes it
+  // fail from the first moment. `urls` holds the object URLs not released yet.
+  await p.addInitScript(() => {
+    const decode = window.createImageBitmap;
+    window.gate = () => {
+      const waiting = [];
+      window.createImageBitmap = async (...args) => {
+        await new Promise((ok) => waiting.push(ok));
+        return decode(...args);
+      };
+      window.openGate = () => {
+        window.createImageBitmap = decode;
+        waiting.forEach((ok) => ok());
+      };
+    };
+    if (sessionStorage.getItem("broken"))
+      window.createImageBitmap = async () => {
+        throw Error("simulated");
+      };
+    window.urls = new Set();
+    const make = URL.createObjectURL,
+      free = URL.revokeObjectURL;
+    URL.createObjectURL = (b) => {
+      const url = make.call(URL, b);
+      window.urls.add(url);
+      return url;
+    };
+    URL.revokeObjectURL = (url) => {
+      window.urls.delete(url);
+      free.call(URL, url);
+    };
+  });
   const root = server.resolvedUrls.local[0];
   await p.goto(root);
   await p.locator("nav").waitFor();
@@ -469,6 +501,210 @@ try {
   await gone();
   assert.equal((await items())[0].name, "Unmeasured");
   ok("a photo that cannot be measured has no badge and still saves");
+
+  // ---- Edges found in review ----
+  const tab = (name) => button(name);
+  const captures = p.locator(".sheet .links input[type=file]");
+  const capturesOff = async () =>
+    (await captures.evaluateAll((all) => all.map((el) => el.disabled))).join();
+  for (const d of await drafts())
+    await p.evaluate(
+      (id) =>
+        new Promise((done) => {
+          indexedDB.open("HoloVault").onsuccess = (e) => {
+            const tx = e.target.result.transaction("pages", "readwrite");
+            tx.objectStore("pages").delete(id);
+            tx.objectStore("pages").delete("part/" + id + "/photo");
+            tx.oncomplete = () => (e.target.result.close(), done());
+          };
+        }),
+      d.id,
+    );
+  await p.reload();
+
+  // Nothing else can be started while a photo is on its way.
+  await scan("2 × 2");
+  assert.deepEqual(
+    await captures.evaluateAll((all) => all.map((el) => el.multiple)),
+    [false, false],
+  );
+  await p.evaluate(() => window.gate());
+  await picker.setInputFiles(FOUR);
+  await p.getByText("Processing…").waitFor();
+  for (const name of ["Single", "2 × 2", "3 × 3"]) assert(await tab(name).isDisabled(), name);
+  assert.equal(await capturesOff(), "true,true");
+  await p.evaluate(() => window.openGate());
+  await button("Save 4 for review").waitFor();
+  assert.equal(await tab("2 × 2").getAttribute("aria-pressed"), "true");
+  assert(await tab("Single").isEnabled());
+  // Left for another sheet meanwhile: the page is in the list, and nothing opens.
+  await button("Leave for later").click();
+  await p.evaluate(() => window.gate());
+  await picker.setInputFiles(FOUR);
+  await p.getByText("Processing…").waitFor();
+  await back();
+  await scan("Single");
+  await p.evaluate(() => window.openGate());
+  await until(async () => (await drafts()).length === 2, "the second page stored");
+  await p.waitForTimeout(300);
+  assert.equal(await p.locator(".pockets").count(), 0);
+  assert.equal(await tab("Single").getAttribute("aria-pressed"), "true");
+  assert.equal(await captures.last().evaluate((el) => el.multiple), true);
+  ok("one import at a time, opened only where it was asked for; one photo per page");
+
+  // A replacement on its way holds its page, even in a sheet opened since.
+  await resume.first().click();
+  await p.locator(".pockets img").nth(3).waitFor();
+  await button("Replace a pocket").click();
+  await p.evaluate(() => window.gate());
+  await answer(() => button("Choose photo for pocket 1").click(), SHARP);
+  const heldBack = async () => {
+    for (const name of ["Save 4 for review", "Leave for later", "Discard page", "Single", "3 × 3"])
+      await until(() => button(name).isDisabled(), name + " unavailable");
+    assert.equal(await capturesOff(), "true,true");
+  };
+  await heldBack();
+  await back();
+  await scan();
+  await resume.first().click();
+  await heldBack();
+  await p.evaluate(() => window.openGate());
+  await button("Pocket 1, replaced").waitFor();
+  await until(() => button("Save 4 for review").isEnabled(), "Save available again");
+  // Discarded from the list before the photo is ready.
+  await button("Replace a pocket").click();
+  await p.getByLabel("Pocket to replace").selectOption({ label: "Pocket 2" });
+  await p.evaluate(() => window.gate());
+  await answer(() => button("Choose photo for pocket 2").click(), SHARP);
+  await heldBack();
+  await back();
+  await scan();
+  const before = (await drafts()).length;
+  p.once("dialog", (d) => d.accept());
+  await p.getByRole("button", { name: /^Discard 2 × 2 page/ }).first().click();
+  await until(async () => (await drafts()).length === before - 1, "discarded");
+  await p.evaluate(() => window.openGate());
+  await p.getByText("so the new photo of pocket 2 was not used").waitFor();
+  assert.equal((await rows("pages")).length, 2);
+  ok("a replacement in flight holds its page, and is never dropped silently");
+
+  // Every pocket deselected while the save is cutting them.
+  await resume.first().click();
+  await p.locator(".pockets img").nth(3).waitFor();
+  const [draft] = await drafts();
+  const had = (await items()).length;
+  await p.evaluate(() => window.gate());
+  await button("Save 4 for review").click();
+  await p.waitForTimeout(200);
+  await p.evaluate(
+    (id) =>
+      new Promise((done) => {
+        indexedDB.open("HoloVault").onsuccess = (e) => {
+          const tx = e.target.result.transaction("pages", "readwrite"),
+            store = tx.objectStore("pages");
+          store.get(id).onsuccess = (g) =>
+            store.put({ ...g.target.result, skip: [0, 1, 2, 3], stamp: "elsewhere" });
+          tx.oncomplete = () => (e.target.result.close(), done());
+        };
+      }),
+    draft.id,
+  );
+  await p.evaluate(() => window.openGate());
+  await p.getByText("Nothing was saved: no pockets are selected").waitFor();
+  assert.equal((await items()).length, had);
+  assert.equal((await rows("pages")).length, 2);
+  await back();
+  ok("a page with nothing selected is left alone");
+
+  // The fourth pocket cannot be drawn: the first three pictures are released.
+  await scan();
+  await resume.waitFor();
+  await p.waitForTimeout(200);
+  const open0 = await p.evaluate(() => window.urls.size);
+  await p.evaluate(() => {
+    const real = HTMLCanvasElement.prototype.toBlob;
+    let n = 0;
+    HTMLCanvasElement.prototype.toBlob = function (done, ...rest) {
+      if (++n < 4) return real.call(this, done, ...rest);
+      HTMLCanvasElement.prototype.toBlob = real;
+      done(null);
+    };
+  });
+  await resume.click();
+  await p.getByText("This page's photo cannot be read").waitFor();
+  assert.equal(await p.locator(".pockets img").count(), 0);
+  assert.equal(await p.evaluate(() => window.urls.size), open0 - 1, "only the list's picture went");
+  await button("Leave for later").click();
+  await resume.waitFor();
+  await until(async () => (await p.evaluate(() => window.urls.size)) === open0, "no more, no less");
+  await back();
+  ok("pictures already made are released when a later pocket fails");
+
+  // Ids from a restored file that are also names every object has, results for
+  // photos that are gone, and photos that cannot be changed.
+  const NAMES = ["constructor", "toString", "__proto__"];
+  await p.evaluate(
+    (ids) =>
+      new Promise((done) => {
+        const c = document.createElement("canvas");
+        c.width = 500;
+        c.height = 700;
+        c.toBlob((blob) => {
+          indexedDB.open("HoloVault").onsuccess = (e) => {
+            const tx = e.target.result.transaction(["items", "photos", "checks"], "readwrite");
+            const item = {
+              category: "Other", ref: "", detail: "", auth: "Unchecked",
+              condition: "Unknown", sales: [], notes: "",
+            };
+            const add = (table, row) => tx.objectStore(table).put(row);
+            add("items", { ...item, id: "odd", name: "Odd ids", photoIds: ids, created: Date.now() + 1e6 });
+            for (const id of ids) add("photos", { id, item: "odd", blob, bytes: blob.size, sha256: "" });
+            add("items", {
+              ...item, id: "old", name: "Old layout", created: Date.now() + 2e6,
+              photos: [c.toDataURL("image/jpeg"), c.toDataURL("image/jpeg")],
+            });
+            for (const id of ["q:gone", "t:gone", "x:gone", "t:constructor", "q:toString"])
+              add("checks", { id, v: 0, issues: [] });
+            tx.oncomplete = () => (e.target.result.close(), done());
+          };
+        }, "image/jpeg");
+      }),
+    NAMES,
+  );
+  await p.evaluate(() => sessionStorage.setItem("broken", "1"));
+  await p.reload();
+  await p.locator("nav").waitFor();
+  const ids = async () => (await rows("checks")).map((r) => r.id);
+  assert((await ids()).includes("q:gone"), "swept before photo checks were used");
+  const names = () =>
+    p.locator(".sheet .strip .shot").evaluateAll((all) => all.map((el) => el.ariaLabel));
+  const openNamed = async (name, n) => {
+    await button("Collection").click();
+    await p.locator(".grid").getByRole("button", { name }).click();
+    await strip.nth(n - 1).waitFor();
+  };
+  await openNamed("Old layout", 2);
+  await p.getByText("Photos cannot be changed for this item").waitFor();
+  assert.deepEqual(await names(), ["Photo 1", "Photo 2"]);
+  await back();
+  await p.evaluate(() => sessionStorage.removeItem("broken"));
+  await until(async () => !(await ids()).includes("q:gone"), "leftovers removed");
+  const left = await ids();
+  assert(!left.includes("t:gone"));
+  // Other rows, and those of photos still here, are not touched.
+  for (const id of ["x:gone", "t:constructor", "q:toString"]) assert(left.includes(id), id);
+  ok("results of photos that are gone are removed, once checks are used");
+  ok("a locked photo still has a name");
+
+  await p.reload();
+  await openNamed("Odd ids", 3);
+  await button("Keep photo 1").click();
+  await until(async () => (await p.locator(".photoNotice").count()) === 2, "one notice closed");
+  assert.deepEqual(await names(), ["Remove photo 1", "Remove photo 2", "Remove photo 3"]);
+  p.once("dialog", (d) => d.accept());
+  await button("Remove photo 2").click();
+  await until(async () => (await strip.count()) === 2, "that photo removed");
+  ok("photo ids that are object names work, and each button names its photo");
 
   assert.deepEqual(outside, []);
   ok("nothing was requested from the network");
