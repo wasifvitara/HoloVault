@@ -56,20 +56,22 @@ export async function crops(file, n = 1, gutter = 0) {
   return result;
 }
 
-// Sized for the two-column grid on a high-density phone.
-export async function thumbOf(blob) {
+// The whole picture as a new JPEG, its long edge at most `edge` pixels.
+export async function smaller(blob, edge, quality) {
   const img = await createImageBitmap(blob);
   try {
-    const k = Math.min(1, 640 / Math.max(img.width, img.height));
+    const k = Math.min(1, edge / Math.max(img.width, img.height));
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(img.width * k));
     canvas.height = Math.max(1, Math.round(img.height * k));
     canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-    return await encode(canvas, 0.78);
+    return await encode(canvas, quality);
   } finally {
     img.close();
   }
 }
+// Sized for the two-column grid on a high-density phone.
+export const thumbOf = (blob) => smaller(blob, 640, 0.78);
 
 export function dataBlob(url) {
   const raw = atob(url.slice(url.indexOf(",") + 1));

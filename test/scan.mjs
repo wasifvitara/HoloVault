@@ -700,7 +700,7 @@ try {
               ...item, id: "old", name: "Old layout", created: Date.now() + 2e6,
               photos: [c.toDataURL("image/jpeg"), c.toDataURL("image/jpeg")],
             });
-            for (const id of ["q:gone", "t:gone", "x:gone", "t:constructor", "q:toString"])
+            for (const id of ["q:gone", "t:gone", "c:gone", "x:gone", "t:constructor", "q:toString"])
               add("checks", { id, v: 0, issues: [] });
             tx.oncomplete = () => (e.target.result.close(), done());
           };
@@ -728,6 +728,7 @@ try {
   await until(async () => !(await ids()).includes("q:gone"), "leftovers removed");
   const left = await ids();
   assert(!left.includes("t:gone"));
+  assert(!left.includes("c:gone"));
   // Other rows, and those of photos still here, are not touched.
   for (const id of ["x:gone", "t:constructor", "q:toString"]) assert(left.includes(id), id);
   ok("results of photos that are gone are removed, once checks are used");

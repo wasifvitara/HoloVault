@@ -1,9 +1,9 @@
 {
   "name": "holovault",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "",
   "scripts": {
-    "test": "node test/codec.mjs && node test/synccrypto.mjs && node test/native.mjs && node test/quality.mjs && node test/identify.mjs && node test/detect.mjs && node test/backup.mjs && node test/storage.mjs && node test.mjs && node test/scan.mjs && node test/identify-ui.mjs && node test/live.mjs",
+    "test": "node test/codec.mjs && node test/synccrypto.mjs && node test/native.mjs && node test/claude.mjs && node test/quality.mjs && node test/identify.mjs && node test/detect.mjs && node test/backup.mjs && node test/storage.mjs && node test.mjs && node test/scan.mjs && node test/identify-ui.mjs && node test/claude-ui.mjs && node test/live.mjs",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
@@ -22,12 +22,15 @@
     "test:identify": "node test/identify.mjs",
     "test:scan": "node test/scan.mjs",
     "test:identify-ui": "node test/identify-ui.mjs",
+    "test:claude": "node test/claude.mjs",
+    "test:claude-ui": "node test/claude-ui.mjs",
     "test:detect": "node test/detect.mjs",
     "test:live": "node test/live.mjs"
   },
   "keywords": [],
   "type": "module",
   "dependencies": {
+    "@anthropic-ai/sdk": "1.25.0",
     "@fontsource-variable/manrope": "^6.0.0",
     "@tesseract.js-data/eng": "^1.0.0",
     "dexie": "^4.4.7",

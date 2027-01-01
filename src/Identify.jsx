@@ -12,6 +12,8 @@ import React, {
 import { Check, Globe, Layers, TriangleAlert, X } from "lucide-react";
 import { db, art, card, search, readCard } from "./data";
 import { BANDS, READING } from "./bands.js";
+import { AskClaude } from "./ClaudePanel";
+import { keyOf } from "./checks";
 import {
   finishes,
   finishIn,
@@ -28,6 +30,8 @@ import {
 } from "./identify.js";
 import "./identify.css";
 
+// What the phone has read before it has read anything.
+const NOTHING = parse({}, []);
 // Full cards looked up after one search: the suggestion and its alternatives.
 const LOOKUPS = 5;
 // Where each text of a reading came from, in the same order.
@@ -58,9 +62,6 @@ const loadIndex = () =>
 const running = new Map();
 // Readings of photos not saved yet, for as long as the photo is in memory.
 const held = new WeakMap();
-// A 0.2 photo shown from its inline original has no id of its own.
-const keyOf = (photo) =>
-  photo.id.startsWith("inline-") ? photo.blob : photo.id;
 // Kept only for a photo in the vault. Readings of deleted photos go at the same
 // time, so the text of a card does not outlive it for long.
 const keep = (photo, reading) =>
@@ -174,14 +175,21 @@ export function Picture({ c, online, alt = "" }) {
   );
 }
 
-export function Identify({ photo, name: typed, catalog, on }) {
+export function Identify({ photo, name: typed, notes, onNotes, catalog, on }) {
+  // "Pocket 3" is what the binder scan calls a card it knows nothing about.
+  const [own] = useState(() =>
+    /^(Pocket \d+)?$/.test(typed.trim()) ? "" : typed.trim().slice(0, NAME_MAX),
+  );
   const [reading, setReading] = useState(null),
-    [parsed, setParsed] = useState(null),
+    // What the phone made of the photo. null until it has finished or failed.
+    [phone, setParsed] = useState(null),
     [error, setError] = useState(""),
-    [name, setName_] = useState(""),
+    [name, setName_] = useState(own),
     // Whether each box holds the owner's own words or what was read.
-    [ownName, setOwnName] = useState(false),
+    [ownName, setOwnName] = useState(!!own),
     [ownNumber, setOwnNumber] = useState(false),
+    // What Claude read, if it was put in the boxes: { name, number, confidence }.
+    [told, setTold] = useState(null),
     [number, setNumber] = useState(""),
     [found, setFound] = useState([]),
     [note, setNote] = useState(""),
@@ -192,6 +200,9 @@ export function Identify({ photo, name: typed, catalog, on }) {
   const live = useRef(true),
     // Raised whenever the boxes change: an answer to earlier words is dropped.
     question = useRef(0),
+    storing = useRef(false),
+    // Boxes the owner or Claude has filled: the phone's reading leaves them be.
+    taken = useRef({ name: !!own, number: false }),
     hint = useId();
   const [connected, setConnected] = useState(navigator.onLine !== false);
   useEffect(() => {
@@ -220,11 +231,9 @@ export function Identify({ photo, name: typed, catalog, on }) {
   );
 
   useEffect(() => {
-    // "Pocket 3" is what the binder scan calls a card it knows nothing about.
-    const own = /^(Pocket \d+)?$/.test(typed.trim())
-      ? ""
-      : typed.trim().slice(0, NAME_MAX);
     const cards = loadIndex();
+    // Claude's reading may be there before the phone's, and is matched with these.
+    cards.then((more) => live.current && setListed(more));
     // Its set totals help judge what was read, so it comes first.
     cards
       .then(() => readingOf(photo, live))
@@ -233,33 +242,36 @@ export function Identify({ photo, name: typed, catalog, on }) {
           const more = await cards;
           if (!live.current) return;
           const p = parse(r, [...local, ...more]);
-          setListed(more);
           setReading(r);
           setParsed(p);
-          setName_(own || p.name);
-          setOwnName(!!own);
-          setNumber(p.numbers[0]?.text || "");
+          if (!taken.current.name) setName_(p.name);
+          if (!taken.current.number) setNumber(p.numbers[0]?.text || "");
         },
-        async (e) => {
-          const more = await cards;
+        (e) => {
           if (!live.current) return;
-          setListed(more);
           setError(
             (e?.slow
               ? "Reading took longer than a minute, so it was stopped."
               : "This photo could not be read.") +
               " Type the name and number instead.",
           );
-          setParsed(parse({}, []));
-          setName_(own);
-          setOwnName(!!own);
+          setParsed(NOTHING);
         },
       );
   }, []);
 
+  // The boxes are there as soon as either reading has something for them.
+  const byClaude = !!(told?.name || told?.number),
+    parsed = phone ?? (byClaude ? NOTHING : null);
   // As read until the owner touches the box, then exactly as typed.
   const n = ownNumber ? typedNumber(number) : (parsed?.numbers[0] ?? null);
-  const sure = ownName || (parsed?.from === "known" && !ownNumber);
+  // A box still holding Claude's words. They are matched as typed ones are, except
+  // that a name Claude was less sure of does not rule a card out.
+  const claudeName = ownName && !!told?.name && told.name === name,
+    claudeNumber = ownNumber && !!told?.number && told.number === number;
+  const sure = ownName
+    ? !claudeName || told.confidence === "high"
+    : parsed?.from === "known" && !ownNumber;
   const heard =
     !ownName && parsed?.from === "known" && !parsed.exact
       ? parsed.read.slice(0, 40)
@@ -275,14 +287,6 @@ export function Identify({ photo, name: typed, catalog, on }) {
   }, [name, sure, number, ownNumber, parsed, heard, refused, found, local]);
   const all = result.best ? [result.best, ...result.others] : [];
   const shown = all.find((x) => x.card.id === pick) || result.best;
-
-  if (!parsed)
-    return (
-      <div className="panel idPanel" role="status">
-        <b>Reading the card</b>
-        <p>This takes a few seconds and happens on this phone.</p>
-      </div>
-    );
 
   // Different words are a new question: earlier refusals no longer apply.
   const fresh = () => {
@@ -344,10 +348,32 @@ export function Identify({ photo, name: typed, catalog, on }) {
       if (current()) setAsking(false);
     }
   }
+  // Whether the boxes are still as they were when Claude was asked.
+  const begin = () => {
+    const mine = question.current;
+    return () => live.current && !storing.current && question.current === mine;
+  };
+  // Where Claude read nothing, the box stays as it is. So does a name the owner
+  // gave, unless they have just asked.
+  const takeReading = (r, asked) => {
+    fresh();
+    setTold(r);
+    if (r.name && (asked || !ownName)) {
+      setName_(r.name);
+      setOwnName(true);
+      taken.current.name = true;
+    }
+    if (r.number) {
+      setNumber(r.number);
+      setOwnNumber(true);
+      taken.current.number = true;
+    }
+  };
   // The boxes and the choice are held while this is stored.
   async function use() {
     if (filling) return;
     const mine = question.current;
+    storing.current = true;
     setFilling(true);
     try {
       await on(
@@ -358,9 +384,39 @@ export function Identify({ photo, name: typed, catalog, on }) {
     } catch {
       if (live.current) setNote("This printing could not be saved. Try again.");
     } finally {
+      storing.current = false;
       if (live.current) setFilling(false);
     }
   }
+  // Independent of the phone's own reading, which can take a while. Always the same
+  // place in the panel, so an answer on its way is not lost when that one arrives.
+  const claude = (
+    <AskClaude
+      key="claude"
+      photo={photo}
+      notes={notes}
+      onNotes={onNotes}
+      begin={begin}
+      onReading={takeReading}
+      used={
+        !!told && (!told.name || claudeName) && (!told.number || claudeNumber)
+      }
+      disabled={filling}
+    />
+  );
+  const waiting = (
+    <div role="status">
+      <b>Reading the card</b>
+      <p>This takes a few seconds and happens on this phone.</p>
+    </div>
+  );
+  if (!parsed)
+    return (
+      <section className="panel idPanel">
+        {claude}
+        {waiting}
+      </section>
+    );
   const numbers = parsed.numbers;
   // The other readings worth naming: not the same digits with a stray letter.
   const readings = numbers.filter(
@@ -383,11 +439,13 @@ export function Identify({ photo, name: typed, catalog, on }) {
 
   return (
     <section className="panel idPanel" aria-label="Card match">
-      {error && (
+      {error && !byClaude && (
         <p className="idWarn" role="alert">
           <TriangleAlert /> {error}
         </p>
       )}
+      {claude}
+      {!phone && waiting}
       <label>
         Name on the card
         <input
@@ -399,6 +457,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
           onChange={(e) => {
             setName_(e.target.value);
             setOwnName(true);
+            taken.current.name = true;
             fresh();
           }}
         />
@@ -414,19 +473,21 @@ export function Identify({ photo, name: typed, catalog, on }) {
           }
         />
       )}
-      {reading && (
+      {(reading || claudeName) && (
         <small>
-          {ownName
-            ? "Using the name you entered. "
-            : !parsed.name
-              ? "No name could be read. "
-              : parsed.exact
-                ? "Possibly “" + parsed.name + "”. "
-                : "Read as “" +
-                  parsed.read.slice(0, 40) +
-                  "”. The closest card name is " +
-                  parsed.name +
-                  ". "}
+          {claudeName
+            ? "Read by Claude. Check it against the card."
+            : ownName
+              ? "Using the name you entered. "
+              : !parsed.name
+                ? "No name could be read. "
+                : parsed.exact
+                  ? "Possibly “" + parsed.name + "”. "
+                  : "Read as “" +
+                    parsed.read.slice(0, 40) +
+                    "”. The closest card name is " +
+                    parsed.name +
+                    ". "}
           {!ownName &&
             parsed.nameIn === "whole" &&
             "This came from the text of the whole photo, not the top of the card. "}
@@ -447,6 +508,7 @@ export function Identify({ photo, name: typed, catalog, on }) {
           onChange={(e) => {
             setNumber(e.target.value);
             setOwnNumber(true);
+            taken.current.number = true;
             // The right number can settle a name that was only half legible.
             if (reading && !ownName) {
               const p = parse(reading, local, typedNumber(e.target.value));
@@ -485,7 +547,9 @@ export function Identify({ photo, name: typed, catalog, on }) {
           ? "That does not look like a card number. "
           : ownNumber
             ? n
-              ? "Using the number you typed. "
+              ? claudeNumber
+                ? "Read by Claude. Check it against the card. "
+                : "Using the number you typed. "
               : "Type the number. "
             : readings.length > 1
               ? "Read as " +

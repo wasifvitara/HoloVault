@@ -30,6 +30,30 @@
 // 0, 60, 300, or -1 for only on a fresh start. An invalid change is ignored
 // and still answered with the state in force.
 //
+// Claude, the optional paid card reader (src/claude.js). The key is never in the
+// page: the shell holds it, makes the one HTTPS request and keeps the total.
+//   -> claude:state:<rid>            <- claude:state:<rid>:<state>
+//   -> claude:key:<rid>              <- claude:key:<rid>:<state>
+//   -> claude:budget:<rid>:<n>       <- claude:budget:<rid>:<state>
+//   -> claude:send:<rid>:<json>      <- claude:send:<rid>:<json>
+// key opens the shell's own dialog and is answered once that has closed. So is a
+// budget above the present one, which the owner confirms there. A change that is
+// refused is answered with the state as it was. State is
+// {"key":true,"month":"2027-01","spent":0,"requests":0,"budget":5000000000},
+// money in whole nano-dollars (1e-9 US dollars).
+// The shell sends only the one request this app makes and refuses any other with
+// "failed". test/claude.mjs pins what it accepts.
+//   send     {"beta":false,"version":"...","betas":"","body":"<request body>"}
+//   answer   {"status":200,"requestId":"","retryAfter":"","body":"","state":{}}
+//            With any status but 200 the shell writes the body itself,
+//            {"type":"error","error":{"type":"...","message":"..."}}. message is
+//            Anthropic's own if that is safe to show (plain, at most 300
+//            characters, nothing like a key), else empty. retryAfter is empty, and
+//            so is requestId unless it looks like one.
+//            or, when no answer came from Anthropic, {"status":0,"error":...,
+//            "state":{}} with no-key, budget, offline, locked, busy, too-large
+//            or failed
+//
 // One-way messages with no answer:
 //   -> haptic                        a short confirmation the owner can feel
 import { BackupError } from "./hvb.js";
@@ -69,17 +93,26 @@ const randomHex = (bytes) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
 
-// Reads the security settings, or applies `change` ({ lock, screenshots })
-// first, and resolves with the state Android replies with.
-export function security(change, ms = 5000) {
+// Posts one message that carries a new <rid> and resolves with the JSON of the
+// reply that carries the same one. `to` and `from` are the words before the id.
+function request(to, from, rest, ms, signal) {
   return new Promise((resolve, reject) => {
     if (!port) return reject(new Error("Android bridge unavailable"));
+    if (signal?.aborted) return reject(signal.reason);
     const id = randomHex(8);
-    const head = "security:state:" + id + ":";
+    const head = from + ":" + id + ":";
+    const end = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      stop();
+    };
+    const cancel = () => {
+      end();
+      reject(signal.reason);
+    };
     const stop = subscribe((text) => {
       if (!text.startsWith(head)) return;
-      clearTimeout(timer);
-      stop();
+      end();
       try {
         resolve(JSON.parse(text.slice(head.length)));
       } catch (e) {
@@ -87,18 +120,29 @@ export function security(change, ms = 5000) {
       }
     });
     const timer = setTimeout(() => {
-      stop();
+      end();
       reject(new Error("Android did not respond"));
     }, ms);
-    post(
-      change
-        ? "security:set:" + id + ":" + JSON.stringify(change)
-        : "security:get:" + id,
-    );
+    signal?.addEventListener("abort", cancel);
+    post(to + ":" + id + (rest === undefined ? "" : ":" + rest));
   });
 }
 
-function base64(bytes) {
+// Reads the security settings, or applies `change` ({ lock, screenshots })
+// first, and resolves with the state Android replies with.
+export const security = (change, ms = 5000) =>
+  request(
+    change ? "security:set" : "security:get",
+    "security:state",
+    change && JSON.stringify(change),
+    ms,
+  );
+
+// verb: "state", "key", "budget" or "send", with what follows the id, if anything.
+export const claude = (verb, rest, { ms = 5000, signal } = {}) =>
+  request("claude:" + verb, "claude:" + verb, rest, ms, signal);
+
+export function base64(bytes) {
   let s = "";
   for (let o = 0; o < bytes.length; o += 32768)
     s += String.fromCharCode.apply(null, bytes.subarray(o, o + 32768));

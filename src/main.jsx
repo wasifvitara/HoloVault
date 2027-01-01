@@ -79,6 +79,7 @@ import { post } from "./native";
 import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
 import { Sync } from "./SyncPanel";
+import { Claude } from "./ClaudePanel";
 import { Identify, Finish, Picture, Remember } from "./Identify.jsx";
 import { setName } from "./identify.js";
 import "@fontsource-variable/manrope";
@@ -1511,6 +1512,8 @@ function Item({
           key={seek}
           photo={shots[0]}
           name={i.name}
+          notes={i.notes}
+          onNotes={(notes) => patch({ notes })}
           catalog={catalog}
           on={async (c, fetched, asked) => {
             const at = spot();
@@ -1801,6 +1804,7 @@ function Settings({ say, fx, swap }) {
       <Backup say={say} swap={swap} />
       <Sync say={say} />
       <Security say={say} />
+      <Claude say={say} />
       <h2>Motion</h2>
       <MotionSettings />
       <h2>Android notifications</h2>
@@ -1817,7 +1821,7 @@ function Settings({ say, fx, swap }) {
       <p>
         Prices and card art from TCGdex. Currency via Frankfurter · {fx.date}.
         Online checks send card IDs and search terms. eBay searches open
-        externally. No Claude key or paid service.
+        externally. Nothing here costs money unless you add a Claude key.
       </p>
     </>
   );

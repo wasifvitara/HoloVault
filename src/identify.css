@@ -120,3 +120,53 @@
 .idPanel .tabs {
   margin-bottom: 0;
 }
+.askClaude {
+  margin-bottom: 18px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--edge);
+}
+.askClaude > :first-child {
+  margin-top: 0;
+}
+.askClaude > small {
+  display: block;
+  margin-top: 8px;
+}
+.askClaude dl {
+  margin: 0;
+  font-size: 14px;
+}
+.askClaude dl > div {
+  display: flex;
+  gap: 12px;
+  padding: 4px 0;
+}
+.askClaude dt {
+  flex: none;
+  width: 88px;
+  color: var(--dim);
+}
+.askClaude dd {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.askClaude ul {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.askClaude li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+}
+.askClaude li + li {
+  border-top: 1px solid #ffffff0d;
+}
+.askClaude li button {
+  flex: none;
+  min-height: 48px;
+}

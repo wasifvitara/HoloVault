@@ -3,18 +3,25 @@
 // kept   the owner chose to keep the photo as it is. It stays when a newer
 //        method measures the photo again, and is stored even for a photo that
 //        is not saved yet, since saving does not change a photo's id.
+// and what Claude read from a photo, one answer for each model that was asked:
+//   { id: "c:" + photo id, v, answers: { [model]: reading } }
 import { useEffect, useRef, useState } from "react";
 import { db } from "./data";
 import { METHOD, idle, measureBlob } from "./quality";
 
 export const checkId = (photo) => "q:" + photo;
+// What tells one photo, { id, blob }, from another in memory. Its id, since opening
+// an item again gives the same photo a new Blob. A 0.2 photo shown from its inline
+// original has no id of its own, so there it is the Blob.
+export const keyOf = (photo) =>
+  photo.id.startsWith("inline-") ? photo.blob : photo.id;
 
 // Removes what was worked out from photos that no longer exist: these rows and
-// the readings ("t:" + photo id) that Identify.jsx keeps beside them. The rows
+// the readings ("t:" + photo id, "c:" + photo id) kept beside them. The rows
 // are listed first and removed when the page is idle, so a "Keep" made
 // meanwhile on a photo that is not saved yet is never taken for a leftover.
 export async function sweepChecks() {
-  const keys = await db.checks.where("id").startsWithAnyOf("q:", "t:").primaryKeys();
+  const keys = await db.checks.where("id").startsWithAnyOf("q:", "t:", "c:").primaryKeys();
   while (keys.length) {
     await idle();
     const some = keys.splice(0, 500);
@@ -35,6 +42,21 @@ const merge = (photo, fields) =>
     const row = { ...(await db.checks.get(id)), ...fields, id };
     await db.checks.put(row);
     return row;
+  });
+
+// An answer from Claude was paid for, so it is stored at once, even for a photo
+// that is not saved yet. If that photo is discarded, the next start's sweep takes
+// the answer too. `v` is the version of the instructions: others do not count.
+export async function paidAnswer(photo, model, v) {
+  const row = await db.checks.get("c:" + photo).catch(() => null);
+  return (row?.v === v && row.answers?.[model]) || null;
+}
+export const keepAnswer = (photo, model, v, reading) =>
+  db.transaction("rw", db.checks, async () => {
+    const id = "c:" + photo,
+      row = await db.checks.get(id);
+    const answers = { ...(row?.v === v && row.answers), [model]: reading };
+    await db.checks.put({ id, v, answers });
   });
 
 // The issues to show for one photo of an item, { id, blob, row? }: none if it

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 const page = new EventTarget();
 globalThis.window = page;
-const { nativeSink, hasNative, inApp, security } = await import("../src/native.js");
+const { nativeSink, hasNative, inApp, security, claude } = await import("../src/native.js");
 
 const NAME = "HoloVault-2026-01-02.hvault";
 const HASH = "ab".repeat(32);
@@ -31,7 +31,7 @@ let android = () => {};
 const asked = [];
 const port = {
   postMessage(text) {
-    if (text.startsWith("security:")) return void asked.push(text);
+    if (/^(security|claude):/.test(text)) return void asked.push(text);
     const m = /^export:([0-9a-f]{32}):([a-z]+)(?::(.*))?$/.exec(text);
     assert(m, "message without a session: " + text);
     const c = { sid: m[1], verb: m[2], rest: m[3] };
@@ -340,6 +340,38 @@ await test("a late security reply does not answer the next request", async () =>
   const last = security(undefined, 10);
   reply(old, STATE);
   assert.match((await failure(last)).message, /did not respond/);
+});
+
+await test("each Claude message carries its own id and takes only its own answer", async () => {
+  const state = { key: true, month: "2027-01", spent: 5, requests: 1, budget: 9 };
+  const answer = (verb, id, body) =>
+    port.onmessage({ data: "claude:" + verb + ":" + id + ":" + JSON.stringify(body) });
+  const shape = /^claude:([a-z]+):([0-9a-f]{16})(?::(.*))?$/;
+  const json = JSON.stringify({ body: "a:b\n" });
+  for (const [verb, rest] of [
+    ["state", undefined],
+    ["key", undefined],
+    ["budget", 5000000000],
+    ["send", json],
+  ]) {
+    asked.length = 0;
+    const got = claude(verb, rest, { ms: 40 });
+    const [, v, id, tail] = shape.exec(asked[0]);
+    assert.deepEqual([v, tail], [verb, rest === undefined ? undefined : String(rest)]);
+    answer(verb, "0".repeat(16), { wrong: true });
+    answer(verb === "state" ? "key" : "state", id, { wrong: true });
+    await tick();
+    answer(verb, id, state);
+    assert.deepEqual(await got, state);
+  }
+  assert.match((await failure(claude("state", undefined, { ms: 10 }))).message, /did not respond/);
+  const stop = new AbortController();
+  const waiting = claude("send", json, { signal: stop.signal });
+  stop.abort(new Error("enough"));
+  assert.equal((await failure(waiting)).message, "enough");
+  asked.length = 0;
+  assert.equal((await failure(claude("send", json, { signal: stop.signal }))).message, "enough");
+  assert.deepEqual(asked, [], "sent after it was given up on");
 });
 
 await test("no page code can reopen a camera without asking the shell", async () => {
