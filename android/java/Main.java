@@ -172,8 +172,9 @@ public class Main extends Activity {
   // around that, neither window has the focus.
   private long dialogAt;
   private static final long FOCUS_HANDOVER = 300;
-  // A loss of the focus is being timed.
+  // A loss of the focus is being timed, and when its time is up.
   private boolean losing;
+  private long lostBy;
   private final Runnable focusCheck = this::focusNow;
   private int gone;
   private long goneSince;
@@ -461,7 +462,12 @@ public class Main extends Activity {
   // the focus coming back, puts that off.
   private void focusChanged() {
     if (windowFocus || dialogFocus) {
-      focusNow();
+      // A loss whose time was up counts, though the main thread was too busy
+      // to get to it: the page is told to stop, then that it may start again.
+      if (losing && SystemClock.elapsedRealtime() >= lostBy) setFocus(false);
+      setFocus(true);
+      // An answer held through a gap that never counted as a loss.
+      if (answer != null) cameraAnswered(answer);
       return;
     }
     if (losing) return;
@@ -470,22 +476,35 @@ public class Main extends Activity {
       question != null ||
       SystemClock.uptimeMillis() - dialogAt < FOCUS_HANDOVER;
     if (!passing) {
-      focusNow();
+      setFocus(false);
       return;
     }
     losing = true;
+    lostBy = SystemClock.elapsedRealtime() + FOCUS_HANDOVER;
     main.postDelayed(focusCheck, FOCUS_HANDOVER);
   }
 
   private void focusNow() {
+    setFocus(windowFocus || dialogFocus);
+  }
+
+  private void setFocus(boolean now) {
     losing = false;
     main.removeCallbacks(focusCheck);
-    boolean now = windowFocus || dialogFocus;
     if (now == focused) return;
     boolean was = resumed && top && focused;
     focused = now;
     if (was && !now) pauseCamera();
     else if (!was && now && resumed && top) inUse();
+  }
+
+  // Whether the app has the focus at this moment, for anything that is allowed
+  // only while it is in use. A loss being timed counts from the moment its
+  // time is up, not from when the main thread gets to the check.
+  private boolean holding() {
+    return (
+      focused && !(losing && SystemClock.elapsedRealtime() >= lostBy)
+    );
   }
 
   // Resumed, on top and with the focus, whichever came last.
@@ -536,7 +555,7 @@ public class Main extends Activity {
 
   // Whether the page may have the camera at this moment.
   private boolean active() {
-    return resumed && top && focused && showing();
+    return resumed && top && holding() && showing();
   }
 
   private void askScanner(WebView v, PermissionRequest request) {
@@ -577,7 +596,7 @@ public class Main extends Activity {
 
   // decided is false if the question was interrupted, not answered.
   private void cameraAnswered(boolean decided) {
-    if (!resumed || !top || !focused) {
+    if (!resumed || !top || !(windowFocus || dialogFocus)) {
       answer = decided;
       return;
     }
@@ -782,7 +801,9 @@ public class Main extends Activity {
   // is kept for the next time it is opened. It waits for the disk: the process
   // may end on the next line.
   private void closing(int reason) {
-    if (started && resumed && top && !locked) toast(whyClosed(reason));
+    if (started && resumed && top && holding() && !locked) toast(
+      whyClosed(reason)
+    );
     else closings().edit().putInt("reason", reason).commit();
   }
 
@@ -1083,7 +1104,9 @@ public class Main extends Activity {
           String message,
           JsResult result
         ) {
-          if (!active()) {
+          // One dialog of this app's own at a time: they share one record of
+          // which of them has the focus.
+          if (!active() || entry != null || question != null) {
             result.cancel();
             return true;
           }
@@ -1095,6 +1118,7 @@ public class Main extends Activity {
             )
             .setOnCancelListener(d -> result.cancel())
             .setOnDismissListener(d -> {
+              if (question != d) return;
               question = null;
               dialogClosed();
             })
@@ -1622,7 +1646,12 @@ public class Main extends Activity {
   // Whether a dialog may open now for the page behind this port.
   private boolean mayEnter(WebMessagePort to) {
     return (
-      to != null && to == channel && connected && entry == null && active()
+      to != null &&
+      to == channel &&
+      connected &&
+      entry == null &&
+      question == null &&
+      active()
     );
   }
 
