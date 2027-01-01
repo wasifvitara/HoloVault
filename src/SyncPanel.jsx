@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { Cloud, CloudOff, Eye, EyeOff, RefreshCw } from "lucide-react";
+import { chosenPlace } from "./claudeserver.js";
 import { db } from "./data";
 
 const READY = typeof __CLOUD__ !== "undefined" && !!__CLOUD__;
@@ -99,7 +100,7 @@ const when = (t) =>
 
 const holdOn = (t) => "The cloud asked HoloVault to wait until " + when(t);
 
-function Field({ label, on, ...rest }) {
+export function Field({ label, on, ...rest }) {
   return (
     <label>
       {label}
@@ -114,7 +115,7 @@ function Field({ label, on, ...rest }) {
     </label>
   );
 }
-function Reveal({ seen, set, what }) {
+export function Reveal({ seen, set, what }) {
   return (
     <button type="button" aria-pressed={seen} onClick={() => set(!seen)}>
       {seen ? <EyeOff /> : <Eye />}
@@ -440,6 +441,8 @@ function Panel({ say }) {
           phone remembers about the cloud copy. Your collection stays on this
           phone and the cloud copy stays as it is. Changes not sent yet will not
           be sent.
+          {chosenPlace() === "server" &&
+            " Ask Claude uses the same sign-in, so it is signed out too."}
         </p>
         <p>
           If you join again later, this phone is compared with the cloud as a new

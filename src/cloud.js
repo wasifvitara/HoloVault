@@ -1,5 +1,5 @@
-// The only code that talks to the cloud host. Plain fetch, four storage verbs
-// and one function call: never upsert, signed URLs, resumable uploads or moves.
+// The only code that talks to the cloud host. Plain fetch, four storage verbs,
+// database functions and one Edge Function: never upsert, signed URLs, resumable uploads or moves.
 // Tokens, passwords, request bodies and the server's own words are never logged.
 import { db } from "./data";
 
@@ -25,15 +25,18 @@ const ENDED = new Set([
 
 // code: offline | signed-out | not-owner | rate-limited | asleep | payment |
 //       server | bad-request | credentials | other-account | aborted
-// `status` is the effective HTTP status; `detail` is the server's own code.
+// `status` is the effective HTTP status; `detail` is the server's own code, or
+// "late" when it was the time limit that ended the wait. `path` is the request that
+// failed, which need not be the one asked for: a renewal may come first.
 export class CloudError extends Error {
-  constructor(code, { status = 0, detail = "", wait = 0 } = {}) {
+  constructor(code, { status = 0, detail = "", wait = 0, path = "" } = {}) {
     super(code);
     this.name = "CloudError";
     this.code = code;
     this.status = status;
     this.detail = detail;
     this.wait = wait;
+    this.path = path;
   }
 }
 
@@ -78,7 +81,7 @@ export function retryAfter(text, now = Date.now()) {
       : 0;
   return Math.min(MAX_WAIT, Math.max(0, ms || 0));
 }
-function classify(status, body, headers) {
+function classify(status, body, headers, path) {
   // Auth puts its code in error_code, beside a numeric code.
   const detail = String(body?.error_code || body?.code || body?.error || "").slice(0, 64);
   const wait = retryAfter(headers.get("retry-after"));
@@ -97,7 +100,7 @@ function classify(status, body, headers) {
               : status >= 500 || status === 408 || status === 425
                 ? "server"
                 : "bad-request";
-  return new CloudError(code, { status, detail, wait });
+  return new CloudError(code, { status, detail, wait, path });
 }
 
 // signal: once aborted, nothing further is sent, not even a retry.
@@ -125,7 +128,8 @@ async function send(path, { method = "POST", token, json, bytes, ms = 20000, sig
     });
     data = new Uint8Array(await res.arrayBuffer());
   } catch {
-    throw new CloudError(signal?.aborted ? "aborted" : "offline");
+    if (signal?.aborted) throw new CloudError("aborted");
+    throw new CloudError("offline", { path, detail: ctl.signal.aborted ? "late" : "" });
   } finally {
     clearTimeout(late);
     signal?.removeEventListener("abort", stop);
@@ -138,7 +142,7 @@ async function send(path, { method = "POST", token, json, bytes, ms = 20000, sig
   } catch {}
   // Storage, and nothing else, may answer 400 with the real status in the body.
   const inner = path.startsWith("/storage/") && res.status === 400 && Number(body?.statusCode);
-  throw classify(inner || res.status, body, res.headers);
+  throw classify(inner || res.status, body, res.headers, path);
 }
 function parse(data) {
   if (!data.length) return null;
@@ -241,7 +245,7 @@ const refresh = () =>
       if (!(REFUSED.includes(e.status) && ENDED.has(e.detail))) {
         // Not a verdict on this session, so not reported as one.
         if (["bad-request", "signed-out", "not-owner"].includes(e.code))
-          throw new CloudError("server", { status: e.status, wait: e.wait });
+          throw new CloudError("server", { status: e.status, wait: e.wait, path: e.path });
         throw e;
       }
       refusal = e;
@@ -302,6 +306,12 @@ async function authed(path, { fresh, ...options }, again) {
 // ---- Calls ----------------------------------------------------------------
 export const rpc = async (name, args = {}, signal) =>
   parse(await authed("/rest/v1/rpc/" + name, { json: args, signal }, [401]));
+
+// One photo to the owner's own function, which asks Claude (src/claudeserver.js). It
+// can take minutes, and it can cost money: the only repeat is the one in `authed`,
+// after a 401, which the server answers before it does anything.
+export const askClaude = async (body) =>
+  parse(await authed("/functions/v1/ask-claude", { json: body, ms: 240000 }, [401]));
 
 const store = (path, options) => authed("/storage/v1/object" + path, options, [401, 403]);
 const at = (path) => "/vault/" + path.split("/").map(encodeURIComponent).join("/");

@@ -177,6 +177,112 @@ const SAY = {
   down: () => "Claude is not available at the moment. Try again later.",
   rejected: () => "Anthropic could not accept this request.",
 };
+// The same when the key is on the owner's server (claudeserver.js). A photo then has
+// two steps to go, so each says how far it got and whether it may have cost anything.
+const STOPPED =
+    ", so the photo was not sent to Anthropic and nothing was charged.",
+  UNREAD = " The photo was sent but not read, and should not be charged.",
+  PAID = " The photo was sent and is charged.";
+const SERVER = {
+  // It never left this phone.
+  offline: () => "You are offline, so nothing was sent.",
+  unreached: () =>
+    "Your server could not be reached, so nothing was sent. Try again later.",
+  // The server, or Supabase in front of it, stopped it.
+  "signed-out": () =>
+    "You are no longer signed in to your server" +
+    STOPPED +
+    " Sign in again in Settings.",
+  "not-owner": () =>
+    "The account you signed in with is not the owner of your server" +
+    STOPPED +
+    " Sign out in Settings, then sign in with the owner’s account.",
+  budget: (e) =>
+    "Not enough of this month’s Claude budget" +
+    (Number.isSafeInteger(e.budget) ? " of " + dollars(e.budget) : "") +
+    " is left for this model" +
+    STOPPED +
+    " A cheaper model or a higher budget in Settings may let it through.",
+  busy: () =>
+    "Your server is still reading another photo" +
+    STOPPED +
+    " Try again when it has finished.",
+  slow_down: () =>
+    "Your server was asked to read too many photos in a short time" +
+    STOPPED +
+    " Wait a few minutes and try again.",
+  unavailable: () =>
+    "Your server has no Anthropic key yet" +
+    STOPPED +
+    " Add the key to your Supabase project.",
+  missing: () =>
+    "Your server is not set up to read photos yet" +
+    STOPPED +
+    " That part has to be added to your Supabase project.",
+  version: () =>
+    "This app and your server are on different versions" +
+    STOPPED +
+    " Update the older of the two.",
+  asleep: () =>
+    "Your Supabase project is paused" +
+    STOPPED +
+    " Wake it in the Supabase dashboard, then try again.",
+  "rate-limited": () =>
+    "Supabase is limiting requests to your server" +
+    STOPPED +
+    " Wait a few minutes and try again.",
+  payment: () =>
+    "Your Supabase project has reached a limit of its plan" +
+    STOPPED +
+    " Check it in the Supabase dashboard.",
+  "too-large": () => "This photo is too large for your server" + STOPPED,
+  "bad-request": () => "Your server could not accept this photo" + STOPPED,
+  // Nobody can say how far it got.
+  failed: () =>
+    "No complete answer came back. If the photo reached Anthropic, it may still be charged.",
+  late: () => "No answer came back in time. The photo may still be charged.",
+  trouble: () =>
+    "Your server had a problem. If the photo reached Anthropic, it may still be charged.",
+  odd: () =>
+    "Your server’s answer was not one this app understands, so it was not used. The photo may still be charged.",
+  // An answer that cannot be used.
+  refusal: () =>
+    "Claude declined to read this photo." +
+    PAID +
+    " Try another photo, or another model in Settings.",
+  cut: () => "Claude’s answer was cut short, so it was not used." + PAID,
+  schema: () =>
+    "Claude’s answer was not in the form this app needs, so it was not used." +
+    PAID,
+  stopped: () =>
+    "Claude stopped before it had finished, so the answer was not used." + PAID,
+  // Anthropic's refusals.
+  key: () =>
+    "Anthropic did not accept the key on your server." +
+    UNREAD +
+    " Replace the key in your Supabase project.",
+  billing: () =>
+    "Anthropic reports a billing problem." +
+    UNREAD +
+    " Check the credit on your Anthropic account.",
+  access: () =>
+    "The key on your server is not allowed to use this." +
+    UNREAD +
+    " Check it with Anthropic.",
+  model: () =>
+    "This Claude model is not available to the key on your server." +
+    UNREAD +
+    " Choose another in Settings.",
+  limit: () =>
+    "Anthropic has reached a limit for the key on your server." +
+    UNREAD +
+    " Wait a minute, or check the spending limit on your Anthropic account.",
+  size: () => "This photo is too large for Anthropic." + UNREAD,
+  rejected: () => "Anthropic could not accept this request." + UNREAD,
+  down: () =>
+    "Claude is not available at the moment. The photo was sent but not read, and may still be charged. Try again later.",
+};
+for (const code of Object.keys(SERVER)) SAY["server:" + code] = SERVER[code];
 // said: Anthropic's own words about a request it turned down, if the shell passed
 // any on. A spending limit and an empty credit balance both come as a plain 400, and
 // only these words tell them apart.
@@ -193,7 +299,7 @@ export class ClaudeError extends Error {
 }
 // A plain sentence or two for the owner. Text, never markup.
 export const explain = (e) =>
-  (SAY[e instanceof ClaudeError ? e.code : ""] || SAY.failed)() +
+  (SAY[e instanceof ClaudeError ? e.code : ""] || SAY.failed)(e) +
   (e?.said ? " Anthropic said: “" + e.said + "”" : "");
 
 // ---- The way out ---------------------------------------------------------------

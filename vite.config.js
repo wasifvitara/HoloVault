@@ -4,12 +4,13 @@ import { cloudSettings } from "./cloud-settings.mjs";
 import pkg from "./package.json" with { type: "json" };
 
 // The optional cloud copy: { url, key } from .local/cloud.json (never tracked),
-// else HOLO_CLOUD_URL and HOLO_CLOUD_KEY. HOLO_CLOUD=off builds without it.
+// else HOLO_CLOUD_URL and HOLO_CLOUD_KEY. HOLO_CLOUD=off builds without it, and
+// HOLO_CLOUD=env passes over the file, for a test build that must not name it.
 function cloudConfig() {
   if (process.env.HOLO_CLOUD === "off") return null;
   const file = new URL("./.local/cloud.json", import.meta.url);
   return cloudSettings(
-    existsSync(file)
+    existsSync(file) && process.env.HOLO_CLOUD !== "env"
       ? JSON.parse(readFileSync(file, "utf8"))
       : { url: process.env.HOLO_CLOUD_URL, key: process.env.HOLO_CLOUD_KEY },
   );

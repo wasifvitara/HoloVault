@@ -80,6 +80,7 @@ import { Backup } from "./BackupPanel";
 import { Security } from "./SecurityPanel";
 import { Sync } from "./SyncPanel";
 import { Claude } from "./ClaudePanel";
+import { configured } from "./claudeserver.js";
 import { Identify, Finish, Picture, Remember } from "./Identify.jsx";
 import { setName } from "./identify.js";
 import "@fontsource-variable/manrope";
@@ -1821,7 +1822,8 @@ function Settings({ say, fx, swap }) {
       <p>
         Prices and card art from TCGdex. Currency via Frankfurter · {fx.date}.
         Online checks send card IDs and search terms. eBay searches open
-        externally. Nothing here costs money unless you add a Claude key.
+        externally. Nothing here costs money unless you{" "}
+        {configured ? "send photos to Claude" : "add a Claude key"}.
       </p>
     </>
   );

@@ -92,12 +92,13 @@ const counts = (items, rows, photos) => ({ items, rows, photos, live: photos, ob
 // ---- Phones ----------------------------------------------------------------------
 process.env.HOLO_CLOUD_URL = API;
 process.env.HOLO_CLOUD_KEY = PUB;
-delete process.env.HOLO_CLOUD;
+// Passes over .local/cloud.json, which names a real project.
+process.env.HOLO_CLOUD = "env";
 const server = await createServer({
   server: { host: "127.0.0.1", port: PORT, strictPort: true },
   logLevel: "error",
 });
-// .local/cloud.json would win over the environment, and names a real project.
+// The build must be the local stack's and nothing else.
 assert.equal(JSON.parse(server.config.define.__CLOUD__)?.url, API, "refusing to run: this checkout is configured for another cloud");
 await server.listen();
 const browser = await chromium.launch({
