@@ -47,8 +47,9 @@ const merge = (photo, fields) =>
 // An answer from Claude was paid for, so it is stored at once, even for a photo
 // that is not saved yet. If that photo is discarded, the next start's sweep takes
 // the answer too. `v` is the version of the instructions: others do not count.
+// Null if there is none. Rejects if that cannot be found out, which is not the same.
 export async function paidAnswer(photo, model, v) {
-  const row = await db.checks.get("c:" + photo).catch(() => null);
+  const row = await db.checks.get("c:" + photo);
   return (row?.v === v && row.answers?.[model]) || null;
 }
 export const keepAnswer = (photo, model, v, reading) =>

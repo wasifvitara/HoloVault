@@ -61,9 +61,10 @@ export function Claude({ say }) {
     choosePlace(at);
     setPlace(at);
   };
-  // Nothing chosen: a key from before there was a choice is one.
+  // Nothing chosen: a key from before there was a choice is one. With the server
+  // chosen, one may still be here, and the shell would still use it.
   useEffect(() => {
-    if (native && !place) loadState().catch(() => {});
+    if (native && place !== "phone") loadState().catch(() => {});
   }, [native, place]);
   useEffect(() => {
     if (!place && hasKey) choose("phone");
@@ -112,7 +113,12 @@ export function Claude({ say }) {
         </>
       )}
       {place === "phone" && <OnPhone say={say} />}
-      {place === "server" && <OnServer say={say} hasKey={hasKey} />}
+      {place === "server" && (
+        <>
+          {hasKey && <LeftBehind say={say} />}
+          <OnServer say={say} />
+        </>
+      )}
     </>
   );
 }
@@ -120,7 +126,7 @@ const PLACES = [
   [
     "server",
     "On your server",
-    "This phone holds no key. A photo passes through your own Supabase project on its way to Anthropic, and is not kept there.",
+    "Ask Claude uses the key kept on your server. A photo passes through your own Supabase project on its way to Anthropic, and is not kept there.",
   ],
   [
     "phone",
@@ -128,6 +134,55 @@ const PLACES = [
     "The key is sealed on this phone, and a photo goes straight to Anthropic.",
   ],
 ];
+
+// A key that is still on the phone though the server's is used. Only the shell's own
+// dialog can remove it.
+function LeftBehind({ say }) {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  async function remove() {
+    setBusy(true);
+    setError("");
+    try {
+      if (!(await editKey()).key) say("Claude key removed");
+    } catch {
+      if (live.current)
+        setError(
+          "Android did not confirm the change. Reopen Settings to check.",
+        );
+    } finally {
+      if (live.current) setBusy(false);
+    }
+  }
+  return (
+    <>
+      <p>
+        An Anthropic key is still kept on this phone as well. It is not used
+        while “On your server” is chosen.
+      </p>
+      {error && (
+        <p className="down" role="alert">
+          {error}
+        </p>
+      )}
+      <button
+        type="button"
+        className="soft wide"
+        disabled={busy}
+        onClick={remove}
+      >
+        Remove the key from this phone
+      </button>
+    </>
+  );
+}
 
 function Models() {
   const [model, setModel] = useState(chosenModel);
@@ -321,6 +376,7 @@ function OnPhone({ say }) {
 
 // What went wrong with the account or the budget, where no photo is concerned.
 const TROUBLE = {
+  unloaded: "This part of the app could not be loaded. Try again.",
   offline: "Your server could not be reached. Check your connection.",
   credentials: "That email and password were not accepted.",
   "not-owner":
@@ -340,7 +396,7 @@ const trouble = (e) =>
   TROUBLE[e?.code] || "Your server had a problem. Try again later.";
 
 // Stays in place when a session ends, so what was typed is still there afterwards.
-function OnServer({ say, hasKey }) {
+function OnServer({ say }) {
   const account = useAccount(),
     state = useTotals(),
     [error, setError] = useState(""),
@@ -460,16 +516,11 @@ function OnServer({ say, hasKey }) {
           <b>Signed in to your server</b>
           <small>{account.email}</small>
           <small>
-            The key is on your server and is never sent to this phone.
+            Ask Claude uses the key kept on your server. If none is set there
+            yet, the first photo you send will say so.
           </small>
         </span>
       </div>
-      {hasKey && (
-        <small>
-          A key is also still kept on this phone. To remove it, choose “On this
-          phone” above.
-        </small>
-      )}
       {leaving ? (
         <>
           <p>
@@ -569,12 +620,17 @@ function forget(key, model) {
 const underWay = (photo, model) => running.get(keyOf(photo))?.[model];
 const stored = (photo) => typeof keyOf(photo) === "string";
 async function known(photo, model) {
-  return (
-    held(photo)[model] ||
-    (stored(photo) && (await paidAnswer(photo.id, model, ASKED))) ||
-    null
-  );
+  const had = held(photo)[model];
+  if (had || !stored(photo)) return had || null;
+  try {
+    return await paidAnswer(photo.id, model, ASKED);
+  } catch (e) {
+    throw new ClaudeError("unchecked", e);
+  }
 }
+// What was wrong then and plainly is not any more, once there is someone to ask and
+// the kept answers have been looked through.
+const OVER = ["no-key", "server:signed-out", "unchecked"];
 // server: ask through the owner's server rather than the shell. A request or an
 // answer serves both, since the question is the same.
 function send(photo, model, server) {
@@ -697,13 +753,19 @@ export function AskClaude({
       return;
     }
     const still = begin();
-    known(photo, model.id).then((r) => {
-      if (r) show(r, still, false);
-      if (!live.current) return;
-      if (!r && was && !["no-key", "server:signed-out"].includes(was.code))
-        setError(was.text);
-      setChecked(true);
-    });
+    known(photo, model.id).then(
+      (r) => {
+        if (r) show(r, still, false);
+        if (!live.current) return;
+        if (!r && was && !OVER.includes(was.code)) setError(was.text);
+        setChecked(true);
+      },
+      (e) => {
+        if (!live.current) return;
+        setError(explain(e));
+        setChecked(true);
+      },
+    );
   }, [key]);
   // The shell can find there is no usable key only when a photo is to be sent. What
   // it said then stays on screen, though there is nothing left to tap.

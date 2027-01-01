@@ -154,6 +154,9 @@ const SAY = {
     "The connection to Claude failed. If the photo got there, it may still be charged.",
   // Nothing came back.
   late: () => "No answer came back in time. The photo may still be charged.",
+  // The answer may be on this phone, and already paid for.
+  unchecked: () =>
+    "HoloVault could not check whether this photo has been read before, so nothing was sent. Close the app, open it and try again.",
   photo: () => "This photo could not be prepared, so nothing was sent.",
   unloaded: () =>
     "This part of the app could not be loaded, so nothing was sent.",
@@ -182,7 +185,8 @@ const SAY = {
 const STOPPED =
     ", so the photo was not sent to Anthropic and nothing was charged.",
   UNREAD = " The photo was sent but not read, and should not be charged.",
-  PAID = " The photo was sent and is charged.";
+  PAID = " The photo was sent and is charged.",
+  AGAIN = " Sending it again can be charged again.";
 const SERVER = {
   // It never left this phone.
   offline: () => "You are offline, so nothing was sent.",
@@ -223,6 +227,10 @@ const SERVER = {
     "This app and your server are on different versions" +
     STOPPED +
     " Update the older of the two.",
+  stuck: () =>
+    "Your Supabase project’s own sign-in or database did not answer" +
+    STOPPED +
+    " You are still signed in. Try again in a few minutes.",
   asleep: () =>
     "Your Supabase project is paused" +
     STOPPED +
@@ -239,12 +247,16 @@ const SERVER = {
   "bad-request": () => "Your server could not accept this photo" + STOPPED,
   // Nobody can say how far it got.
   failed: () =>
-    "No complete answer came back. If the photo reached Anthropic, it may still be charged.",
-  late: () => "No answer came back in time. The photo may still be charged.",
+    "No complete answer came back. If the photo reached Anthropic, it may still be charged." +
+    AGAIN,
+  late: () =>
+    "No answer came back in time. The photo may still be charged." + AGAIN,
   trouble: () =>
-    "Your server had a problem. If the photo reached Anthropic, it may still be charged.",
+    "Your server had a problem. If the photo reached Anthropic, it may still be charged." +
+    AGAIN,
   odd: () =>
-    "Your server’s answer was not one this app understands, so it was not used. The photo may still be charged.",
+    "Your server’s answer was not one this app understands, so it was not used. The photo may still be charged." +
+    AGAIN,
   // An answer that cannot be used.
   refusal: () =>
     "Claude declined to read this photo." +

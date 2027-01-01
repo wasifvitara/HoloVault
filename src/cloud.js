@@ -27,7 +27,8 @@ const ENDED = new Set([
 //       server | bad-request | credentials | other-account | aborted
 // `status` is the effective HTTP status; `detail` is the server's own code, or
 // "late" when it was the time limit that ended the wait. `path` is the request that
-// failed, which need not be the one asked for: a renewal may come first.
+// failed, which need not be the one asked for: a renewal may come first. On a 401,
+// `token` is the access token that was refused.
 export class CloudError extends Error {
   constructor(code, { status = 0, detail = "", wait = 0, path = "" } = {}) {
     super(code);
@@ -142,7 +143,10 @@ async function send(path, { method = "POST", token, json, bytes, ms = 20000, sig
   } catch {}
   // Storage, and nothing else, may answer 400 with the real status in the body.
   const inner = path.startsWith("/storage/") && res.status === 400 && Number(body?.statusCode);
-  throw classify(inner || res.status, body, res.headers, path);
+  const e = classify(inner || res.status, body, res.headers, path);
+  // Not enumerable, so that it stays out of anything that prints or copies the error.
+  if (e.status === 401 && token) Object.defineProperty(e, "token", { value: token });
+  throw e;
 }
 function parse(data) {
   if (!data.length) return null;

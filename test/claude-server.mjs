@@ -28,6 +28,7 @@ const access = new Map(),
 let serial = 0,
   refreshAnswer = null, // replaces the answer to a renewal
   stateAnswer = null, // replaces the answer about the month
+  stateQueue = [], // the same, for one request each
   reply = null, // the function's answer: { status, body, headers, drop }, or a function
   gate = null,
   epoch = null,
@@ -67,7 +68,7 @@ function answer(path, body, user) {
   const usage = { items: 0, item_rows: 0, photos: 0, photo_rows: 0, photo_bytes: 0, photo_budget: 9e8, max_items: 5000, max_rows: 9000 };
   switch (name) {
     case "claude_state":
-      return stateAnswer || { body: month };
+      return stateQueue.shift() || stateAnswer || { body: month };
     case "claude_set_budget":
       if (stateAnswer) return stateAnswer;
       if (body.p_budget >= 0 && body.p_budget <= 5e10) month = { ...month, budget: body.p_budget };
@@ -113,6 +114,7 @@ const cloud = createServer(async (req, res) => {
   hit.body = raw ? JSON.parse(raw) : null;
   const user = access.get((req.headers.authorization || "").replace("Bearer ", ""));
   const out = answer(req.url, hit.body, user);
+  await out.wait;
   if (req.url.startsWith("/functions/")) await gate;
   if (out.hang) return;
   if (out.drop) return req.socket.destroy();
@@ -159,9 +161,11 @@ p.setDefaultTimeout(8000);
 const errors = [],
   elsewhere = [];
 let sdkLoads = 0;
+const cloudCode = [];
 p.on("pageerror", (e) => errors.push(String(e)));
 p.on("request", (r) => {
   if (/\/claudesdk-[^/]*\.js$/.test(r.url())) sdkLoads++;
+  if (/\/(cloud|sync|synccrypto)-[^/]*\.js$/.test(r.url())) cloudCode.push(r.url().split("/").at(-1));
 });
 await ctx.route(
   (url) => ![root, cloudUrl].includes(url.origin) && /^https?:$/.test(url.protocol),
@@ -370,6 +374,13 @@ try {
     ["On your server", "On this phone"],
   );
   assert.equal(await places.locator("[aria-pressed=true]").count(), 0);
+  await text("Set up cloud sync").waitFor();
+  await close();
+  await reload();
+  await p.waitForTimeout(1000);
+  assert.deepEqual([cloudCode, hits], [[], []]);
+  done("with nothing chosen and sync never on, no cloud code is loaded and no request made");
+  await settings();
   assert.equal(await button("Enter key").count(), 0);
   assert.equal(await signInButton.count(), 0);
   await place(/^On your server/).click();
@@ -389,7 +400,7 @@ try {
   assert.equal(await place(/^On your server/).getAttribute("aria-pressed"), "true");
   await p.waitForTimeout(500);
   await close();
-  assert.deepEqual(hits, []);
+  assert.deepEqual([cloudCode, hits], [[], []]);
   done("nothing reaches the cloud host before signing in, whatever is opened");
 
   // ---- Signing in ----
@@ -405,6 +416,10 @@ try {
   hits.length = heard.length = 0;
   await signIn();
   await signedIn.waitFor();
+  // So the names looked for above are the right ones.
+  assert.deepEqual(cloudCode.map((f) => f.split("-")[0]), ["cloud"]);
+  await p.getByText(/^Ask Claude uses the key kept on your server\. If none is set there yet, the first photo you send will say so\.$/).waitFor();
+  assert.equal(await p.getByText(/holds no key|key is on your server|still kept on this phone/).count(), 0);
   await p.getByText(/January 2027: 0 requests, US\$0.00 of US\$5.00 counted. This is your server’s own count/).waitFor();
   await p.getByText(OWNER.email, { exact: true }).waitFor();
   assert.equal(await field("Password").count(), 0);
@@ -482,7 +497,8 @@ try {
   await close();
   await inSettings(() => p.getByText(/January 2027: 1 request, US\$0.01 of US\$2.50/).waitFor());
   assert.equal(asked().length, 1);
-  assert.deepEqual(heard, []);
+  // Settings asks what the phone still holds. Nothing else is said to the shell.
+  assert.deepEqual(heard.filter((v) => v !== "state"), []);
   assert.equal(sdkLoads, 0);
   done("a photo goes through the function, in exactly the agreed form, and the shell hears nothing");
 
@@ -493,6 +509,7 @@ try {
   const http = (status, body, headers) => ({ status, body, headers });
   const STOPPED = /so the photo was not sent to Anthropic and nothing was charged\./,
     MAYBE = /may still be charged/,
+    AGAIN = /Sending it again can be charged again\.$/,
     PAID = /The photo was sent and is charged\./,
     UNREAD = /The photo was sent but not read, and should not be charged\./;
   const cases = [
@@ -504,6 +521,9 @@ try {
     [http(429, {}, { "retry-after": "60" }), /Supabase is limiting requests/, STOPPED],
     [http(540, {}), /project is paused.*Wake it in the Supabase dashboard/, STOPPED],
     [http(402, {}), /limit of its plan/, STOPPED],
+    [http(503, { error: "server" }), /own sign-in or database did not answer.*You are still signed in/, STOPPED],
+    [http(503, { code: "BOOT_ERROR" }), /Your server had a problem/, MAYBE],
+    [http(500, { error: "server" }), /Your server had a problem/, MAYBE],
     [http(500, {}), /Your server had a problem/, MAYBE],
     [http(546, {}), /Your server had a problem/, MAYBE],
     [says("budget"), /budget of US\$2\.50 is left/, STOPPED],
@@ -533,12 +553,19 @@ try {
     [{ drop: true }, /No complete answer/, MAYBE],
   ];
   for (const [out, ...wants] of cases) {
-    const n = asked().length;
+    const n = asked().length,
+      counted = to("claude_state").length;
     reply = out;
     await sendIt.click();
     await warned.filter({ hasText: wants[0] }).waitFor();
     const words = (await warned.innerText()).trim();
     for (const want of wants) assert.match(words, want);
+    // No totals came with it, and money may have been set aside: they are asked for.
+    if (wants.includes(MAYBE) && !/not available at the moment/.test(words)) {
+      assert.match(words, AGAIN);
+      if (typeof out !== "function")
+        await until("the totals are asked for", () => to("claude_state").length > counted);
+    }
     assert.doesNotMatch(words, /undefined|null|NaN|\[object/);
     assert.equal(await warned.locator("b").count(), 0);
     assert.equal(asked().length, n + 1, "sent again: " + words);
@@ -626,8 +653,35 @@ try {
   await signInButton.click();
   await signedIn.waitFor();
   assert.equal(await budget.inputValue(), "7.25");
-  await close();
   done("a session that ends asks for a new sign-in, says why and keeps what was typed");
+
+  // ---- A refusal that comes late ----
+  // The renewed request is held, and meanwhile the owner signs out and perhaps in
+  // again. What is then said of the old session is not about the new one.
+  for (const back of [false, true]) {
+    let release;
+    const wait = new Promise((go) => (release = go));
+    await close();
+    const asks = to("claude_state").length;
+    stateQueue.push({ status: 401, body: {} }, { status: 401, body: {}, wait });
+    await settings();
+    await until("the second request is held", () => to("claude_state").length === asks + 2);
+    await signOut();
+    if (back) {
+      await signIn();
+      await signedIn.waitFor();
+    }
+    release();
+    await p.waitForTimeout(400);
+    assert.equal(await signedOutNote.count(), 0);
+    assert.equal(await signedIn.count(), back ? 1 : 0);
+    if (!back) {
+      await signIn();
+      await signedIn.waitFor();
+    }
+  }
+  await close();
+  done("a late refusal of an old session is not held against a new one");
 
   // ---- The function is not there yet ----
   stateAnswer = { status: 404, body: { code: "PGRST202" } };
@@ -638,7 +692,8 @@ try {
   done("a server without the new part is said to be that");
 
   // ---- Across a change of mode ----
-  assert.deepEqual(heard, []);
+  // Settings asks what the phone still holds. Nothing else is said to the shell.
+  assert.deepEqual(heard.filter((v) => v !== "state"), []);
   let open;
   gate = new Promise((go) => (open = go));
   reply = ok();
@@ -676,7 +731,7 @@ try {
   await inSettings(async () => {
     await place(/^On your server/).click();
     await signedIn.waitFor();
-    await p.getByText(/A key is also still kept on this phone/).waitFor();
+    await p.getByText(/An Anthropic key is still kept on this phone as well/).waitFor();
   });
   await openItem("Fourth");
   await reading.waitFor();
@@ -695,6 +750,55 @@ try {
   assert.deepEqual(hits.slice(before).filter((h) => !h.path.endsWith("/claude_state")), []);
   assert.deepEqual(heard, []);
   done("a request or an answer from one place counts in the other, and no photo goes twice");
+
+  // ---- A key left on the phone ----
+  await inSettings(async () => {
+    await signedIn.waitFor();
+    const left = button("Remove the key from this phone");
+    await left.waitFor();
+    await left.scrollIntoViewIfNeeded();
+    await shot("left-behind");
+    assert(!heard.includes("key"));
+    await left.click();
+    await left.waitFor({ state: "detached" });
+    await text("Claude key removed").waitFor();
+  });
+  assert.equal(shell.key, false);
+  assert.deepEqual([...new Set(heard)].sort(), ["key", "state"]);
+  done("a key left on the phone is said after a restart, and removed by the shell's dialog");
+
+  // ---- The kept answers cannot be looked through ----
+  const unchecked = warned.filter({ hasText: /^ *HoloVault could not check whether this photo has been read before, so nothing was sent\./ });
+  for (const at of ["server", "phone"]) {
+    shell = { ...shell, key: at === "phone" };
+    await p.evaluate((at) => localStorage.setItem("claudePlace", at), at);
+    await reload();
+    await p.evaluate(() => {
+      const get = IDBObjectStore.prototype.get;
+      window.mend = () => (IDBObjectStore.prototype.get = get);
+      IDBObjectStore.prototype.get = function (key) {
+        if (this.name === "checks" && String(key).startsWith("c:"))
+          throw new DOMException("broken", "UnknownError");
+        return get.call(this, key);
+      };
+    });
+    const sent = [asked().length, heard.filter((v) => v === "send").length];
+    await openItem("Third");
+    await unchecked.waitFor();
+    await sendIt.click();
+    await unchecked.waitFor();
+    await p.waitForTimeout(200);
+    assert.deepEqual([asked().length, heard.filter((v) => v === "send").length], sent);
+    await close();
+    await p.evaluate(() => window.mend());
+    await openItem("Third");
+    await read.waitFor();
+    assert.equal(await warned.count(), 0);
+    await close();
+  }
+  await p.evaluate(() => localStorage.setItem("claudePlace", "server"));
+  shell = { ...shell, key: false };
+  done("when the kept answers cannot be read, nothing is sent from either place");
 
   // ---- Typed while the server was reading ----
   await capture("#445566", "Fifth");
