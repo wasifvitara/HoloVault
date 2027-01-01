@@ -801,9 +801,9 @@ public class Main extends Activity {
   // is kept for the next time it is opened. It waits for the disk: the process
   // may end on the next line.
   private void closing(int reason) {
-    if (started && resumed && top && holding() && !locked) toast(
-      whyClosed(reason)
-    );
+    if (
+      started && resumed && top && (windowFocus || dialogFocus) && !locked
+    ) toast(whyClosed(reason));
     else closings().edit().putInt("reason", reason).commit();
   }
 
@@ -1045,6 +1045,9 @@ public class Main extends Activity {
             new WebMessage("vault", new WebMessagePort[] { ports[1] }),
             Uri.parse(ROOT)
           );
+          // The app was in use before this page existed, so nothing else
+          // would tell it: it would go on as if the owner were away.
+          resumeCamera();
         }
       }
     );
@@ -1175,7 +1178,9 @@ public class Main extends Activity {
             }
           } catch (Exception ex) {
             toast("Unable to open camera or picker");
-            answerPicker();
+            // Also forgets a permission question that was never put.
+            if (photo) dropAsk();
+            else answerPicker();
           }
           return true;
         }
