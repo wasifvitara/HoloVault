@@ -10,14 +10,19 @@ import {
 } from "./data";
 import { sha256hex } from "./hvb.js";
 
-const encode = (canvas, quality) =>
-  new Promise((ok, no) =>
-    canvas.toBlob(
-      (b) => (b ? ok(b) : no(Error("Could not encode photo"))),
-      "image/jpeg",
-      quality,
-    ),
-  );
+// Not canvas.toBlob: Chrome runs that encoder in the page's idle time, and in Android's
+// WebView the idle time may not come. Measured on Android 17 (WebView 149): never on a
+// still screen, and not on a busy one either even with frames asked for, so every photo
+// waited out the encoder's own four-second limit and a binder page took over a minute
+// to save. toDataURL encodes at once, to the very same bytes (20 to 50 ms a photo).
+// The pause lets the screen be drawn between two photos.
+async function encode(canvas, quality) {
+  await new Promise((ok) => setTimeout(ok));
+  const url = canvas.toDataURL("image/jpeg", quality);
+  if (!url.startsWith("data:image/jpeg;base64,"))
+    throw Error("Could not encode photo");
+  return dataBlob(url);
+}
 const bytesOf = async (blob) => new Uint8Array(await blob.arrayBuffer());
 
 // Re-encoding through a canvas also strips camera metadata.

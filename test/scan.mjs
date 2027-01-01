@@ -658,12 +658,13 @@ try {
   await p.waitForTimeout(200);
   const open0 = await p.evaluate(() => window.urls.size);
   await p.evaluate(() => {
-    const real = HTMLCanvasElement.prototype.toBlob;
+    const real = HTMLCanvasElement.prototype.toDataURL;
     let n = 0;
-    HTMLCanvasElement.prototype.toBlob = function (done, ...rest) {
-      if (++n < 4) return real.call(this, done, ...rest);
-      HTMLCanvasElement.prototype.toBlob = real;
-      done(null);
+    HTMLCanvasElement.prototype.toDataURL = function (...rest) {
+      if (++n < 4) return real.apply(this, rest);
+      HTMLCanvasElement.prototype.toDataURL = real;
+      // What a canvas that cannot be encoded gives.
+      return "data:,";
     };
   });
   await resume.click();

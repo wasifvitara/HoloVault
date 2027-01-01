@@ -510,6 +510,17 @@ async function ocr(work, wanted = () => true, reuse = () => false) {
     } else thread?.terminate();
   }
 }
+// A band of a card as the PNG the reader is given. Not the canvas itself: tesseract.js
+// turns one into bytes with canvas.toBlob, which Chrome runs in the page's idle time,
+// and in Android's WebView that may not come (see encode in media.js): four seconds a
+// band, so half a minute a card. toDataURL encodes at once, to the same bytes.
+function bandBytes(canvas) {
+  const url = canvas.toDataURL("image/png"),
+    raw = atob(url.slice(url.indexOf(",") + 1)),
+    bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return new Blob([bytes], { type: "image/png" });
+}
 // One photo is decoded and read at a time, whoever asks: the next waits its turn.
 let line = Promise.resolve();
 export const inTurn = (run) => {
@@ -574,7 +585,7 @@ async function readNow(
           canvas.height,
         );
         await worker.setParameters({ tessedit_pageseg_mode: mode });
-        out[of].push((await worker.recognize(canvas)).data.text);
+        out[of].push((await worker.recognize(bandBytes(canvas))).data.text);
       }
       if (!enough(out)) {
         check();

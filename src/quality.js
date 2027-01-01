@@ -299,12 +299,14 @@ export function measureImage(img, area, stored = STORED) {
 
 // Resolves when the page has nothing better to do. One photo or pocket is
 // measured per turn, so a tap never waits for more than one.
+// In Android's WebView idle time only follows a frame, so one is asked for: on a
+// still screen this would otherwise always run out its second.
 export const idle = () =>
-  new Promise((ok) =>
-    window.requestIdleCallback
-      ? requestIdleCallback(() => ok(), { timeout: 1000 })
-      : setTimeout(ok, 30),
-  );
+  new Promise((ok) => {
+    if (!window.requestIdleCallback) return void setTimeout(ok, 30);
+    requestIdleCallback(() => ok(), { timeout: 1000 });
+    requestAnimationFrame(() => {});
+  });
 
 // null for a photo that cannot be measured: it simply gets no badge.
 export async function measureBlob(blob) {

@@ -70,11 +70,14 @@ const inPage = () => {
   const later = window.setTimeout;
   window.setTimeout = (fn, ms, ...rest) =>
     later(fn, ms === 30000 ? 300 : window.slow && (ms === 120 || ms === 155) ? 2500 : ms, ...rest);
-  // With window.held set to [], pictures made for sending wait in it.
-  const toBlob = HTMLCanvasElement.prototype.toBlob;
-  HTMLCanvasElement.prototype.toBlob = function (...args) {
-    if (window.held) window.held.push(() => toBlob.apply(this, args));
-    else toBlob.apply(this, args);
+  // With window.held set to [], pictures made for sending wait in it: each is held
+  // where its photo is decoded, since the encoding that follows is immediate.
+  const decode = window.createImageBitmap;
+  window.createImageBitmap = function (...args) {
+    if (!window.held) return decode.apply(this, args);
+    return new Promise((ok, no) =>
+      window.held.push(() => decode.apply(this, args).then(ok, no)),
+    );
   };
   // onPhoto: called as the next photo is asked for from the database.
   const get = IDBObjectStore.prototype.get;
