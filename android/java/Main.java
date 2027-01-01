@@ -172,6 +172,8 @@ public class Main extends Activity {
   // around that, neither window has the focus.
   private long dialogAt;
   private static final long FOCUS_HANDOVER = 300;
+  // A loss of the focus is being timed.
+  private boolean losing;
   private final Runnable focusCheck = this::focusNow;
   private int gone;
   private long goneSince;
@@ -454,18 +456,30 @@ public class Main extends Activity {
 
   // Gaining the focus counts at once. So does losing it, except while it is
   // passing between the activity and a dialog of this app's own, when for a
-  // moment neither has it: then the loss counts only if it lasts.
+  // moment neither has it: then the loss counts if it lasts, timed from the
+  // first moment neither had it. Nothing that happens meanwhile, short of
+  // the focus coming back, puts that off.
   private void focusChanged() {
-    main.removeCallbacks(focusCheck);
+    if (windowFocus || dialogFocus) {
+      focusNow();
+      return;
+    }
+    if (losing) return;
     boolean passing =
       entry != null ||
       question != null ||
       SystemClock.uptimeMillis() - dialogAt < FOCUS_HANDOVER;
-    if (windowFocus || dialogFocus || !passing) focusNow();
-    else main.postDelayed(focusCheck, FOCUS_HANDOVER);
+    if (!passing) {
+      focusNow();
+      return;
+    }
+    losing = true;
+    main.postDelayed(focusCheck, FOCUS_HANDOVER);
   }
 
   private void focusNow() {
+    losing = false;
+    main.removeCallbacks(focusCheck);
     boolean now = windowFocus || dialogFocus;
     if (now == focused) return;
     boolean was = resumed && top && focused;
@@ -2757,6 +2771,7 @@ public class Main extends Activity {
     if (question != null) question.cancel();
     main.removeCallbacks(cameraCheck);
     main.removeCallbacks(loadCheck);
+    main.removeCallbacks(focusCheck);
     unwatchCamera();
     if (cameraOn()) {
       // The process outlives the activity, so the camera could too. A newer
