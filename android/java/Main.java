@@ -13,20 +13,41 @@ import android.os.*;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.system.ErrnoException;
 import android.system.OsConstants;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.util.Base64;
 import android.view.*;
+import android.view.inputmethod.EditorInfo;
 import android.webkit.*;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 import java.io.*;
 import java.math.BigInteger;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.Key;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.time.YearMonth;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLException;
 import org.json.*;
 
 public class Main extends Activity {
@@ -123,6 +144,9 @@ public class Main extends Activity {
   private boolean shooting;
   private long shotAt = -SCRATCH_MS;
   private AlertDialog question;
+  // Where the owner enters the Anthropic key. Apart from question, which a
+  // script dialog can replace while this is open.
+  private AlertDialog entry;
   // Whether the activity is on screen, and how often the page has had to be
   // started again lately.
   private boolean started;
@@ -197,6 +221,36 @@ public class Main extends Activity {
   private static int instances;
   private final int instance = ++instances;
   private long hapticAt = -HAPTIC_GAP;
+
+  // "Ask Claude". The address is fixed here: the page can only ask for the
+  // beta form of it.
+  private static final String CLAUDE = "https://api.anthropic.com/v1/messages";
+  private static final String CLAUDE_ALIAS = "claude";
+  // An admin key can change the owner's whole Anthropic account, so it is
+  // refused when entered and never read back.
+  private static final String CLAUDE_ADMIN = "sk-ant-admin";
+  private static final String CLAUDE_KEY =
+    "(?!" + CLAUDE_ADMIN + ")sk-ant-[A-Za-z0-9_-]{20,250}";
+  // In bytes: the body of a request, and as much of an answer as is read.
+  private static final int MAX_ASK = 8 << 20;
+  private static final int MAX_ANSWER = 1 << 20;
+  private static final int ASK_CONNECT = 15000;
+  private static final int ASK_READ = 90000;
+  // For the whole exchange. Android sets no limit on sending, and the read
+  // limit starts again with every byte that arrives.
+  private static final long ASK_LIMIT = 120000;
+  // Money is in nano-dollars.
+  private static final long BUDGET_DEFAULT = 5000000000L;
+  private static final long BUDGET_MAX = 50000000000L;
+  private static final long SPENT_MAX = 1000000000000000L;
+  private static final long TOKENS_MAX = 1000000000L;
+  // Apart from io, so a request and an export never wait for each other. It
+  // and the two below outlive the activity, as a request in progress does.
+  private static final ExecutorService claudeWork =
+    Executors.newCachedThreadPool();
+  private static final AtomicBoolean asking = new AtomicBoolean();
+  // Guards the stored key and the running total.
+  private static final Object claudeStore = new Object();
 
   void toast(String s) {
     Toast.makeText(this, s, Toast.LENGTH_LONG).show();
@@ -423,6 +477,7 @@ public class Main extends Activity {
   private void releaseCamera() {
     dropAsk();
     if (question != null) question.cancel();
+    if (entry != null) entry.cancel();
     stopCamera();
   }
 
@@ -1005,6 +1060,7 @@ public class Main extends Activity {
   // The page this belonged to has gone, or another has just loaded.
   private void closeChannel() {
     dropAsk();
+    if (entry != null) entry.cancel();
     WebMessagePort old = channel;
     channel = null;
     if (old != null) try {
@@ -1020,6 +1076,10 @@ public class Main extends Activity {
       }
       if (msg.startsWith("security:")) {
         handleSecurity(msg);
+        return;
+      }
+      if (msg.startsWith("claude:")) {
+        handleClaude(msg);
         return;
       }
       if (msg.equals("enable")) {
@@ -1164,6 +1224,515 @@ public class Main extends Activity {
     int secure = WindowManager.LayoutParams.FLAG_SECURE;
     if (allow) getWindow().clearFlags(secure);
     else getWindow().addFlags(secure);
+  }
+
+  // "Ask Claude": an optional request to Anthropic under the owner's own key.
+  // The page supplies the body, the version and the betas. It never learns the
+  // key, only whether there is one, and it has no say in where a request goes.
+  // Nothing here may put the key, a request or an answer into a log, a toast
+  // or an error.
+  //   claude:state:<id>             <- claude:state:<id>:<state>
+  //   claude:key:<id>               <- claude:key:<id>:<state>
+  //   claude:budget:<id>:<amount>   <- claude:budget:<id>:<state>
+  //   claude:send:<id>:<json>       <- claude:send:<id>:<answer or refusal>
+  private void handleClaude(String msg) {
+    int at = msg.indexOf(':', 7);
+    if (at < 0 || msg.length() < at + 17) return;
+    String kind = msg.substring(7, at);
+    String id = msg.substring(at + 1, at + 17);
+    if (!id.matches("[0-9a-f]{16}")) return;
+    boolean more = msg.length() > at + 17;
+    if (more && msg.charAt(at + 17) != ':') return;
+    if (more != (kind.equals("budget") || kind.equals("send"))) return;
+    String rest = more ? msg.substring(at + 18) : "";
+    String head = "claude:" + kind + ":" + id + ":";
+    WebMessagePort to = channel;
+    if (kind.equals("state")) tellState(to, head);
+    else if (kind.equals("key")) claudeWork.execute(() -> {
+      boolean has = openKey() != null;
+      runOnUiThread(() -> enterKey(to, head, has));
+    });
+    else if (kind.equals("budget")) {
+      // Out of sight nobody can have asked for a change. The answer says so.
+      if (showing() && rest.matches("[0-9]{1,11}")) {
+        long budget = Long.parseLong(rest);
+        if (budget <= BUDGET_MAX) claude()
+          .edit()
+          .putLong("budget", budget)
+          .apply();
+      }
+      tellState(to, head);
+    } else if (kind.equals("send")) {
+      // The eighth is room for the escapes around the body.
+      String refusal = !active()
+        ? "locked"
+        : rest.length() > MAX_ASK + MAX_ASK / 8
+          ? "too-large"
+          : null;
+      boolean reachable = online;
+      claudeWork.execute(() ->
+        tell(
+          to,
+          head + (refusal == null ? ask(rest, reachable) : refused(refusal))
+        )
+      );
+    }
+  }
+
+  // Dropped if the page that asked is no longer the one listening.
+  private void tell(WebMessagePort to, String text) {
+    runOnUiThread(() -> {
+      if (to == null || to != channel || isFinishing() || isDestroyed()) return;
+      to.postMessage(new WebMessage(text));
+    });
+  }
+
+  private void tellState(WebMessagePort to, String head) {
+    claudeWork.execute(() -> tell(to, head + claudeState()));
+  }
+
+  private SharedPreferences claude() {
+    return getSharedPreferences("claude", MODE_PRIVATE);
+  }
+
+  // Waits for the keystore, so not on the UI thread.
+  private JSONObject claudeState() {
+    boolean has = openKey() != null;
+    synchronized (claudeStore) {
+      SharedPreferences p = claude();
+      String month = YearMonth.now().toString();
+      boolean current = month.equals(p.getString("month", null));
+      try {
+        return new JSONObject()
+          .put("key", has)
+          .put("month", month)
+          .put("spent", current ? p.getLong("spent", 0) : 0)
+          .put("requests", current ? p.getLong("requests", 0) : 0)
+          .put("budget", p.getLong("budget", BUDGET_DEFAULT));
+      } catch (JSONException e) {
+        // Only for a number that is not finite.
+        throw new IllegalStateException();
+      }
+    }
+  }
+
+  private String refused(String reason) {
+    return (
+      "{\"status\":0,\"error\":\"" +
+      reason +
+      "\",\"state\":" +
+      claudeState() +
+      "}"
+    );
+  }
+
+  // The dialog is Android's own, so the page never holds what is typed. It is
+  // cancelled with question, and whenever the page it answers goes.
+  private void enterKey(WebMessagePort to, String head, boolean has) {
+    if (to == null || to != channel || entry != null || !active()) {
+      tellState(to, head);
+      return;
+    }
+    EditText field = new EditText(this);
+    field.setInputType(
+      InputType.TYPE_CLASS_TEXT |
+        InputType.TYPE_TEXT_VARIATION_PASSWORD |
+        InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    );
+    field.setImeOptions(
+      EditorInfo.IME_ACTION_DONE |
+        EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING |
+        EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    );
+    field.setImportantForAutofill(
+      View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+    );
+    field.setImportantForContentCapture(
+      View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+    );
+    field.setSaveEnabled(false);
+    field.setHint("Starts with sk-ant-");
+    // Longer than any key accepted, so a cut one is never taken for whole.
+    field.setFilters(
+      new InputFilter[] { new InputFilter.LengthFilter(400) }
+    );
+    FrameLayout box = new FrameLayout(this);
+    int side = Math.round(20 * getResources().getDisplayMetrics().density);
+    box.setPadding(side, 0, side, 0);
+    box.addView(field);
+    String[] entered = { null };
+    boolean[] removed = { false };
+    AlertDialog.Builder builder = new AlertDialog.Builder(this)
+      .setTitle("Anthropic API key")
+      .setMessage(
+        has
+          ? "A key is saved on this phone. Enter another to replace it, or remove it."
+          : "Use a key made only for HoloVault. It is kept encrypted on this phone and sent only to Anthropic."
+      )
+      .setView(box)
+      .setPositiveButton("Save", null)
+      .setNegativeButton(android.R.string.cancel, null)
+      .setOnDismissListener(d -> {
+        if (entry == d) entry = null;
+        field.setText("");
+        claudeWork.execute(() -> {
+          boolean done = removed[0]
+            ? removeKey()
+            : entered[0] == null || saveKey(entered[0]);
+          entered[0] = null;
+          tell(to, head + claudeState());
+          if (!done) runOnUiThread(() -> {
+            if (!isDestroyed()) toast("This phone could not store the change");
+          });
+        });
+      });
+    if (has) builder.setNeutralButton("Remove", (d, w) -> removed[0] = true);
+    AlertDialog dialog = builder.create();
+    dialog.setCanceledOnTouchOutside(false);
+    Window window = dialog.getWindow();
+    window.setSoftInputMode(
+      WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+    );
+    if (!security().getBoolean("screenshots", false)) window.addFlags(
+      WindowManager.LayoutParams.FLAG_SECURE
+    );
+    // Replaces the button's own action, which would close the dialog even on
+    // something that is not a key.
+    Runnable save = () -> {
+      String key = field.getText().toString().trim();
+      if (!key.matches(CLAUDE_KEY)) {
+        field.setError(
+          key.startsWith(CLAUDE_ADMIN)
+            ? "That is an admin key, which can change your whole Anthropic account. Make an ordinary API key for HoloVault."
+            : "That is not an Anthropic API key. Paste the whole key, starting with sk-ant-."
+        );
+        return;
+      }
+      entered[0] = key;
+      dialog.dismiss();
+    };
+    field.setOnEditorActionListener((v, action, event) -> {
+      if (action != EditorInfo.IME_ACTION_DONE) return false;
+      save.run();
+      return true;
+    });
+    entry = dialog;
+    dialog.show();
+    dialog
+      .getButton(DialogInterface.BUTTON_POSITIVE)
+      .setOnClickListener(v -> save.run());
+    field.requestFocus();
+  }
+
+  // The key that seals the owner's key. It is made in the Android keystore and
+  // never leaves it. Null if there is none and none is to be made.
+  private static SecretKey sealing(boolean make)
+    throws GeneralSecurityException, IOException {
+    KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+    store.load(null);
+    Key key = store.getKey(CLAUDE_ALIAS, null);
+    if (key instanceof SecretKey) return (SecretKey) key;
+    if (!make) return null;
+    KeyGenerator maker = KeyGenerator.getInstance(
+      KeyProperties.KEY_ALGORITHM_AES,
+      "AndroidKeyStore"
+    );
+    maker.init(
+      new KeyGenParameterSpec.Builder(
+        CLAUDE_ALIAS,
+        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+      )
+        .setKeySize(256)
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .build()
+    );
+    return maker.generateKey();
+  }
+
+  private static boolean dropSealing() {
+    try {
+      KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+      store.load(null);
+      store.deleteEntry(CLAUDE_ALIAS);
+      return true;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  private static String seal(String key)
+    throws GeneralSecurityException, IOException {
+    Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+    c.init(Cipher.ENCRYPT_MODE, sealing(true));
+    byte[] sealed = c.doFinal(key.getBytes(StandardCharsets.US_ASCII));
+    // The keystore picks a fresh IV each time.
+    return (
+      Base64.encodeToString(c.getIV(), Base64.NO_WRAP) +
+      ":" +
+      Base64.encodeToString(sealed, Base64.NO_WRAP)
+    );
+  }
+
+  private boolean saveKey(String key) {
+    synchronized (claudeStore) {
+      String sealed;
+      try {
+        sealed = seal(key);
+      } catch (Exception first) {
+        // Left unusable by a restore or a system fault, so start afresh.
+        dropSealing();
+        try {
+          sealed = seal(key);
+        } catch (Exception e) {
+          return false;
+        }
+      }
+      return claude().edit().putString("key", sealed).commit();
+    }
+  }
+
+  private boolean removeKey() {
+    synchronized (claudeStore) {
+      boolean gone = claude().edit().remove("key").commit();
+      // Either alone makes the key unreadable.
+      return dropSealing() || gone;
+    }
+  }
+
+  // Null if there is no key or it cannot be opened, which are the same to the
+  // owner. What cannot be opened is kept: the fault may pass.
+  private String openKey() {
+    synchronized (claudeStore) {
+      try {
+        String[] parts = claude().getString("key", "").split(":");
+        if (parts.length != 2) return null;
+        SecretKey sealing = sealing(false);
+        if (sealing == null) return null;
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(
+          Cipher.DECRYPT_MODE,
+          sealing,
+          new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP))
+        );
+        String key = new String(
+          c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)),
+          StandardCharsets.US_ASCII
+        );
+        return key.matches(CLAUDE_KEY) ? key : null;
+      } catch (Exception e) {
+        return null;
+      }
+    }
+  }
+
+  // One request at a time, in the whole process. Once sent it is seen through
+  // even if the page or the activity goes: it is paid for, so it has to be
+  // counted. Only its answer is dropped.
+  private String ask(String json, boolean reachable) {
+    if (!asking.compareAndSet(false, true)) return refused("busy");
+    try {
+      return request(json, reachable);
+    } catch (Throwable e) {
+      // Nothing of it is reported: a message could quote a header.
+      return refused("failed");
+    } finally {
+      asking.set(false);
+    }
+  }
+
+  private String request(String json, boolean reachable) throws Exception {
+    JSONTokener in = new JSONTokener(json);
+    Object o = in.nextValue();
+    if (!(o instanceof JSONObject) || in.nextClean() != 0) return refused(
+      "failed"
+    );
+    Object beta = ((JSONObject) o).opt("beta");
+    Object version = ((JSONObject) o).opt("version");
+    Object betas = ((JSONObject) o).opt("betas");
+    Object body = ((JSONObject) o).opt("body");
+    String name = "[a-z0-9][a-z0-9._-]{0,63}";
+    if (
+      !(beta instanceof Boolean) ||
+      !(version instanceof String) ||
+      !(betas instanceof String) ||
+      !(body instanceof String) ||
+      !((String) version).matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") ||
+      !((String) betas).matches("(" + name + "(, ?" + name + "){0,7})?") ||
+      ((String) body).isEmpty()
+    ) return refused("failed");
+    byte[] data = ((String) body).getBytes(StandardCharsets.UTF_8);
+    if (data.length > MAX_ASK) return refused("too-large");
+    String key = openKey();
+    if (key == null) return refused("no-key");
+    if (!affordable()) return refused("budget");
+    if (!reachable) return refused("offline");
+    return exchange((Boolean) beta, (String) version, (String) betas, data, key);
+  }
+
+  private String exchange(
+    boolean beta,
+    String version,
+    String betas,
+    byte[] data,
+    String key
+  ) throws Exception {
+    HttpsURLConnection c = (HttpsURLConnection) URI.create(
+      beta ? CLAUDE + "?beta=true" : CLAUDE
+    )
+      .toURL()
+      .openConnection();
+    // Closing a connection can touch the network, so not on the UI thread.
+    Runnable late = () -> claudeWork.execute(c::disconnect);
+    main.postDelayed(late, ASK_LIMIT);
+    try {
+      c.setInstanceFollowRedirects(false);
+      c.setUseCaches(false);
+      c.setConnectTimeout(ASK_CONNECT);
+      c.setReadTimeout(ASK_READ);
+      c.setRequestMethod("POST");
+      c.setDoOutput(true);
+      // Also stops Android sending the body again by itself when a connection
+      // drops, which could be paid for twice.
+      c.setFixedLengthStreamingMode(data.length);
+      c.setRequestProperty("Connection", "close");
+      c.setRequestProperty("Content-Type", "application/json");
+      c.setRequestProperty("Accept", "application/json");
+      // The default names the phone's model and build.
+      c.setRequestProperty("User-Agent", "HoloVault");
+      c.setRequestProperty("anthropic-version", version);
+      if (!betas.isEmpty()) c.setRequestProperty("anthropic-beta", betas);
+      c.setRequestProperty("x-api-key", key);
+      try {
+        c.connect();
+      } catch (SSLException e) {
+        return refused("failed");
+      } catch (IOException e) {
+        // The body has not been sent.
+        return refused("offline");
+      }
+      try (OutputStream out = c.getOutputStream()) {
+        out.write(data);
+      }
+      int status = c.getResponseCode();
+      if (status < 100) return refused("failed");
+      ByteArrayOutputStream got = new ByteArrayOutputStream();
+      boolean whole = false;
+      try (
+        InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream()
+      ) {
+        byte[] buffer = new byte[16384];
+        int n = 0;
+        while (
+          in != null && got.size() <= MAX_ANSWER && (n = in.read(buffer)) != -1
+        ) got.write(buffer, 0, n);
+        whole = got.size() <= MAX_ANSWER;
+      } catch (IOException e) {}
+      String text = new String(got.toByteArray(), StandardCharsets.UTF_8);
+      // Before anything can fail: even a broken answer was paid for.
+      if (status == 200) count(cost(text));
+      if (!whole) return refused("failed");
+      return new JSONObject()
+        .put("status", status)
+        .put("requestId", header(c, "request-id"))
+        .put("retryAfter", header(c, "retry-after"))
+        // Nothing should repeat the key. This holds even if something did.
+        .put("body", text.replace(key, ""))
+        .put("state", claudeState())
+        .toString();
+    } finally {
+      main.removeCallbacks(late);
+      c.disconnect();
+    }
+  }
+
+  // Empty unless it is as short and plain as these two always are.
+  private static String header(HttpsURLConnection c, String name) {
+    String v = c.getHeaderField(name);
+    return v != null &&
+      !v.contains("sk-ant-") &&
+      v.matches("[A-Za-z0-9_:, .+-]{1,80}")
+      ? v
+      : "";
+  }
+
+  private boolean affordable() {
+    synchronized (claudeStore) {
+      SharedPreferences p = claude();
+      boolean current = YearMonth.now()
+        .toString()
+        .equals(p.getString("month", null));
+      return (
+        (current ? p.getLong("spent", 0) : 0) <
+        p.getLong("budget", BUDGET_DEFAULT)
+      );
+    }
+  }
+
+  // Waits for the disk: the process may end at any time.
+  private void count(long cost) {
+    synchronized (claudeStore) {
+      SharedPreferences p = claude();
+      String month = YearMonth.now().toString();
+      boolean current = month.equals(p.getString("month", null));
+      p
+        .edit()
+        .putString("month", month)
+        .putLong(
+          "spent",
+          Math.min(SPENT_MAX, (current ? p.getLong("spent", 0) : 0) + cost)
+        )
+        .putLong("requests", (current ? p.getLong("requests", 0) : 0) + 1)
+        .commit();
+    }
+  }
+
+  // In nano-dollars, at Anthropic's prices of 1 January 2027. An unknown model
+  // is charged at more than any of these.
+  private static long cost(String text) {
+    String model = "";
+    long in = 0,
+      out = 0;
+    try {
+      JSONObject o = new JSONObject(text);
+      model = o.optString("model");
+      JSONObject usage = o.optJSONObject("usage");
+      if (usage != null) {
+        in =
+          tokens(usage.optLong("input_tokens")) +
+          tokens(usage.optLong("cache_creation_input_tokens")) +
+          tokens(usage.optLong("cache_read_input_tokens"));
+        out = tokens(usage.optLong("output_tokens"));
+      }
+    } catch (JSONException | StackOverflowError e) {
+      // Cut short or not JSON, so take what can still be made out.
+      Matcher m = Pattern.compile(
+        "\"model\"\\s*:\\s*\"([A-Za-z0-9._-]{1,100})\""
+      ).matcher(text);
+      if (m.find()) model = m.group(1);
+      in =
+        largest(text, "input_tokens") +
+        largest(text, "cache_creation_input_tokens") +
+        largest(text, "cache_read_input_tokens");
+      out = largest(text, "output_tokens");
+    }
+    if (model.startsWith("claude-opus-")) return in * 4000 + out * 20000;
+    if (model.startsWith("claude-sonnet-")) return in * 2000 + out * 10000;
+    if (model.startsWith("claude-haiku-")) return in * 100 + out * 500;
+    return in * 8000 + out * 40000;
+  }
+
+  private static long largest(String text, String name) {
+    Matcher m = Pattern.compile(
+      "\"" + name + "\"\\s*:\\s*([0-9]{1,12})"
+    ).matcher(text);
+    long most = 0;
+    while (m.find()) most = Math.max(most, Long.parseLong(m.group(1)));
+    return tokens(most);
+  }
+
+  private static long tokens(long n) {
+    return Math.max(0, Math.min(TOKENS_MAX, n));
   }
 
   // Protocol: see src/native.js.
