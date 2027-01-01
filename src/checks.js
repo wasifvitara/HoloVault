@@ -56,20 +56,23 @@ export async function paidAnswers(photo, v) {
   return { answers, failed };
 }
 // Stores what came of sending a photo to a model, in place of what was there for it:
-// { reading }, { code }, or neither when nothing was sent after all.
+// { reading }, { code }, or neither when nothing was sent after all. Resolves with the
+// failure that was there for that model before, if any.
 export const keepOutcome = (photo, model, v, { reading, code }) =>
   db.transaction("rw", db.checks, async () => {
     const { answers, failed } = await paidAnswers(photo, v);
-    const { [model]: _, ...others } = failed;
+    const { [model]: before, ...others } = failed;
     if (code) others[model] = code;
     const known = reading || Object.keys({ ...answers, ...others }).length;
-    if (!known) return db.checks.delete("c:" + photo);
-    await db.checks.put({
-      id: "c:" + photo,
-      v,
-      answers: reading ? { ...answers, [model]: reading } : answers,
-      ...(Object.keys(others).length && { failed: others }),
-    });
+    if (!known) await db.checks.delete("c:" + photo);
+    else
+      await db.checks.put({
+        id: "c:" + photo,
+        v,
+        answers: reading ? { ...answers, [model]: reading } : answers,
+        ...(Object.keys(others).length && { failed: others }),
+      });
+    return before;
   });
 
 // The issues to show for one photo of an item, { id, blob, row? }: none if it

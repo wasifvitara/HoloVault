@@ -79,6 +79,13 @@ const inPage = () => {
       window.held.push(() => decode.apply(this, args).then(ok, no)),
     );
   };
+  // With window.noNotes set, what came of sending a photo cannot be stored.
+  const store = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (...args) {
+    if (window.noNotes && this.name === "checks" && String(args[0]?.id).startsWith("c:"))
+      throw new DOMException("No room", "QuotaExceededError");
+    return store.apply(this, args);
+  };
   // onPhoto: called as the next photo is asked for from the database.
   const get = IDBObjectStore.prototype.get;
   IDBObjectStore.prototype.get = function (...args) {
@@ -775,6 +782,31 @@ try {
   // Nothing was sent, so nothing is held against it.
   await button("Send 2 photos to Claude").waitFor();
   assert.equal((await answers()).filter((a) => a.failed).length, 0);
+  // Its card opened while the photo is being prepared: that ends the batch, and looking
+  // at a card is not asking for its photo. It does not leave, and the button is there.
+  await p.evaluate(() => (window.held = []));
+  await button("Send 2 photos to Claude").click();
+  await until("it is being prepared", () => p.evaluate(() => window.held.length === 1));
+  await cardOf("w0").getByRole("button", { name: /^Open / }).click();
+  await panel.waitFor();
+  await p.evaluate(() => window.held.splice(0).forEach((go) => go(), (window.held = null)));
+  await button("Send this photo to Claude").waitFor();
+  await p.waitForTimeout(400);
+  assert.equal(photos.length, 0, "a photo left for a card that was only opened");
+  assert.equal(await p.getByRole("region", { name: "What Claude read" }).count(), 0);
+  assert.equal((await answers()).filter((a) => a.failed).length, 0);
+  await p.getByLabel("Close", { exact: true }).click();
+  await sheet.waitFor();
+  await button("Send 2 photos to Claude").waitFor();
+  // The note that a photo is leaving cannot be stored: then it does not leave, since
+  // nothing would say afterwards that it may have been charged.
+  await p.evaluate(() => (window.noNotes = true));
+  await button("Send 2 photos to Claude").click();
+  await said.filter({ hasText: /could not note that this photo was being sent/ }).waitFor();
+  await askBox.getByText("Stopped after 0 of 2 photos").waitFor();
+  assert.equal(photos.length, 0);
+  await p.evaluate(() => (window.noNotes = false));
+  await button("Send 2 photos to Claude").waitFor();
   // Closed while one is on its way: seen through, and the next one does not follow,
   // however long the sheet takes to go.
   gate = new Promise((go) => (open = go));

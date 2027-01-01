@@ -515,17 +515,33 @@ async function ocr(work, wanted = () => true, reuse = () => false) {
 // and in Android's WebView that may not come (see encode in media.js): four seconds a
 // band, so half a minute a card. toDataURL encodes at once, to the same bytes.
 function bandBytes(canvas) {
-  const url = canvas.toDataURL("image/png"),
-    raw = atob(url.slice(url.indexOf(",") + 1)),
+  const url = canvas.toDataURL("image/png");
+  // What a canvas too large to draw gives.
+  if (!url.startsWith("data:image/png;base64,") || url.length < 40)
+    throw Error("Could not draw this part of the photo");
+  const raw = atob(url.slice(url.indexOf(",") + 1)),
     bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
   return new Blob([bytes], { type: "image/png" });
 }
-// One photo is decoded and read at a time, whoever asks: the next waits its turn.
+// One photo is decoded and read at a time, whoever asks: the next waits its turn, but
+// not for ever. A reading ends itself within LIMIT. One that never settles at all, such
+// as a decode that hangs, gives up its place a little after that.
 let line = Promise.resolve();
 export const inTurn = (run) => {
   const mine = line.then(run);
-  line = mine.catch(() => {});
+  line = line.then(
+    () =>
+      new Promise((next) => {
+        const late = setTimeout(next, LIMIT + 30000);
+        mine
+          .catch(() => {})
+          .then(() => {
+            clearTimeout(late);
+            next();
+          });
+      }),
+  );
   return mine;
 };
 export const readPhoto = (photo) =>

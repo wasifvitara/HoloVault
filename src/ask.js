@@ -108,7 +108,10 @@ export function send(photo, model, server, wanted = () => true) {
       () => false,
     );
   const run = async () => {
-    let marked = false;
+    let marked = false,
+      // What an earlier try left in the photo's row for this model: that it may have
+      // been charged. A try that never leaves, or is refused for nothing, keeps it.
+      before;
     try {
       const had = await known(photo, model);
       if (had) return had;
@@ -118,8 +121,24 @@ export function send(photo, model, server, wanted = () => true) {
       } catch (e) {
         throw new ClaudeError("photo", e);
       }
-      // Should the app be gone before the answer comes, this is what is left of it.
-      if (still()) marked = await keep({ code: "interrupted" });
+      // Nobody who asked for it wants it any more, so it goes no further. Checked
+      // again at the moment it would leave.
+      if (!still()) throw new ClaudeError("unwanted");
+      // Should the app be gone before the answer comes, this is what is left of it. A
+      // stored photo does not leave without it: nothing would say it may have been
+      // charged.
+      if (stored(photo)) {
+        try {
+          before = await keepOutcome(photo.id, model, ASKED, {
+            code: "interrupted",
+          });
+        } catch (e) {
+          throw new ClaudeError("unmarked", e);
+        }
+        marked = true;
+        if (before && !failureOf(photo, model)?.spent)
+          fail(key, model, new ClaudeError(before));
+      }
       const reading = await (server ? askServer : ask)(model, jpeg, {
         wanted: still,
       });
@@ -133,7 +152,7 @@ export function send(photo, model, server, wanted = () => true) {
       // One that never left changes nothing about what was there before.
       if (e.code !== "unwanted") fail(key, model, e);
       const spent = failureOf(photo, model)?.spent;
-      if (marked || spent) await keep({ code: spent?.code });
+      if (marked || spent) await keep({ code: spent?.code ?? before });
       throw e;
     } finally {
       // Only now that the answer is held and stored.

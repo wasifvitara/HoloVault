@@ -652,15 +652,23 @@ export function AskClaude({
     setReading(r);
     if (still()) onReading(r, asked);
   };
-  // asked: the owner has just tapped, rather than come back to a request.
+  // asked: the owner has just tapped, rather than come back to a request. Coming back
+  // is watching it: only a tap makes this panel one more that wants the photo sent, so
+  // a request that whoever started it has given up does not leave because it was
+  // looked at.
   async function go(asked) {
+    const coming = asked
+      ? send(photo, model.id, server)
+      : underWay(photo, model.id);
+    if (!coming) return;
     const still = begin();
     setAsking(true);
     setError("");
     try {
-      show(await send(photo, model.id, server), still, asked);
+      show(await coming, still, asked);
     } catch (e) {
-      if (live.current) setError(explain(e));
+      // Given up before it left: nothing happened, and the button is there again.
+      if (live.current && e?.code !== "unwanted") setError(explain(e));
     } finally {
       if (live.current) setAsking(false);
     }

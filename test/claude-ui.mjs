@@ -725,20 +725,38 @@ try {
   await close();
   ok("a refusal for want of a key is still said");
 
-  // ---- Paid for, and it cannot be stored ----
+  // ---- It cannot be noted that the photo is leaving, so it does not leave ----
   await capture("#556677");
   await identify();
   await p.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
     window.mend = () => (IDBObjectStore.prototype.put = put);
+    // full: nothing about a request can be stored. Otherwise the first note, that a
+    // photo is leaving, can be, and what comes of it cannot.
+    window.full = true;
+    let notes = 0;
     IDBObjectStore.prototype.put = function (row, ...rest) {
-      if (this.name === "checks" && String(row?.id).startsWith("c:"))
+      if (
+        this.name === "checks" &&
+        String(row?.id).startsWith("c:") &&
+        (window.full || notes++ > 0)
+      )
         throw new DOMException("full", "QuotaExceededError");
       return put.call(this, row, ...rest);
     };
   });
   answer = reply(reading());
   const paid = photos.length;
+  await sendIt.click();
+  await warned
+    .filter({ hasText: "HoloVault could not note that this photo was being sent, so nothing was sent. Check device space." })
+    .waitFor();
+  assert.equal(photos.length, paid);
+  assert.equal(await read.count(), 0);
+  ok("a photo whose leaving cannot be noted is not sent");
+
+  // ---- Paid for, and it cannot be stored ----
+  await p.evaluate(() => (window.full = false));
   await sendIt.click();
   await read.getByText(/could not be kept on this phone\. Once HoloVault has closed, asking again for this photo would be charged again/).waitFor();
   assert.equal(await read.getByText(/is kept on this phone/).count(), 0);

@@ -19,7 +19,7 @@ import { sha256hex } from "./hvb.js";
 async function encode(canvas, quality) {
   await new Promise((ok) => setTimeout(ok));
   const url = canvas.toDataURL("image/jpeg", quality);
-  if (!url.startsWith("data:image/jpeg;base64,"))
+  if (!url.startsWith("data:image/jpeg;base64,") || url.length < 40)
     throw Error("Could not encode photo");
   return dataBlob(url);
 }

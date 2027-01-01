@@ -173,6 +173,9 @@ const SAY = {
     "HoloVault closed while Claude was reading this photo. It may still be charged, and sending it again can be charged again.",
   // Given up before it left. Not shown: whoever gave it up knows.
   unwanted: () => "This was stopped, so nothing was sent.",
+  // The note that is kept before a photo leaves could not be stored.
+  unmarked: () =>
+    "HoloVault could not note that this photo was being sent, so nothing was sent. Check device space.",
   // The answer may be on this phone, and already paid for.
   unchecked: () =>
     "HoloVault could not check whether this photo has been read before, so nothing was sent. Close the app, open it and try again.",
