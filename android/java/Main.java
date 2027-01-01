@@ -156,10 +156,16 @@ public class Main extends Activity {
   private boolean started;
   // Cleared behind a system dialog, though the activity is still on screen.
   private boolean resumed;
-  // The app in use, as Android sees it. Recents and split screen take this
-  // away and leave the activity resumed. Only Android's own callback changes
-  // it: a pause just to deliver a result keeps it and reports nothing.
+  // The app in use, as Android sees it. Up to Android 16, Recents and split
+  // screen take this away and leave the activity resumed. Only Android's own
+  // callback changes it: a pause just to deliver a result keeps it and reports
+  // nothing.
   private boolean top;
+  // The activity's window has the input focus. From Android 17 this is the only
+  // word of the Recents view, which no longer takes the top position. Only
+  // Android's own callback changes it, and losing it to one of this app's own
+  // dialogs does not count.
+  private boolean focused;
   private int gone;
   private long goneSince;
   private static final int GONE_LIMIT = 3;
@@ -381,30 +387,45 @@ public class Main extends Activity {
     resumed = true;
     checkOnline();
     // Before unlocking, which tells the page itself.
-    if (top) inUse();
+    if (top && focused) inUse();
     if (locked && prompt == null) unlock();
   }
 
   protected void onPause() {
-    boolean was = resumed && top;
+    boolean was = resumed && top && focused;
     resumed = false;
     dropEntry();
     if (was) pauseCamera();
     super.onPause();
   }
 
-  // Recents shows the app's live picture without pausing it: this is the only
-  // word of it. Normally comes just after onResume and just before onPause.
+  // Recents shows the app's live picture without pausing it. Up to Android 16
+  // this is the only word of it. Normally comes just after onResume and just
+  // before onPause.
   public void onTopResumedActivityChanged(boolean now) {
     super.onTopResumedActivityChanged(now);
-    boolean was = resumed && top;
+    boolean was = resumed && top && focused;
     top = now;
     if (!now) dropEntry();
     if (was && !now) pauseCamera();
-    else if (!was && now && resumed) inUse();
+    else if (!was && now && resumed && focused) inUse();
   }
 
-  // Resumed and on top, whichever came last.
+  // From Android 17, Recents leaves the activity resumed and on top and only
+  // takes the window's focus. So does anything else drawn over the app that the
+  // owner is now looking at: the notification shade, the other half of a split
+  // screen. A dialog of this app's own takes the focus too, and is not leaving,
+  // so that loss is not recorded.
+  public void onWindowFocusChanged(boolean has) {
+    super.onWindowFocusChanged(has);
+    if (!has && (entry != null || question != null)) return;
+    boolean was = resumed && top && focused;
+    focused = has;
+    if (was && !has) pauseCamera();
+    else if (!was && has && resumed && top) inUse();
+  }
+
+  // Resumed, on top and with the focus, whichever came last.
   private void inUse() {
     resumeCamera();
     explainClosing();
@@ -452,7 +473,7 @@ public class Main extends Activity {
 
   // Whether the page may have the camera at this moment.
   private boolean active() {
-    return resumed && top && showing();
+    return resumed && top && focused && showing();
   }
 
   private void askScanner(WebView v, PermissionRequest request) {
@@ -493,7 +514,7 @@ public class Main extends Activity {
 
   // decided is false if the question was interrupted, not answered.
   private void cameraAnswered(boolean decided) {
-    if (!resumed || !top) {
+    if (!resumed || !top || !focused) {
       answer = decided;
       return;
     }
