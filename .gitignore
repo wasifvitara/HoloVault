@@ -15,3 +15,12 @@ Collectr-PRD.html
 public/cards/
 public/ocr/
 personal/
+# Key and credential files never belong here, whatever they are called.
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+secrets*.json
+credentials*.json
