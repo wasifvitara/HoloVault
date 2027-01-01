@@ -41,45 +41,13 @@ export function chosenModel() {
 export const chooseModel = (id) => localStorage.setItem(KEY, id);
 
 // ---- What is asked ---------------------------------------------------------
-// Raise ASKED with any change to SYSTEM, PROMPT, SCHEMA or EDGE: answers to an
-// earlier version are not used again.
-export const ASKED = 1;
+// The instructions, the prompt and the answer's shape are shared with the owner's
+// server, which asks the same thing when the key is kept there.
+import { ASKED, PROMPT, SCHEMA, SYSTEM } from "../supabase/functions/_shared/card.js";
+export { ASKED, PROMPT, SCHEMA, SYSTEM };
+// The photo as it is sent. Raise ASKED in the shared file with any change here.
 export const EDGE = 1400,
   QUALITY = 0.85;
-export const SYSTEM =
-  "You read photographs of Pokémon trading cards for a collector's catalogue. " +
-  "Report what is printed on the card. The collector number is small print near " +
-  "the bottom edge, such as 238/191, 4/102 or SWSH020. When something is hard to " +
-  "read, give your best reading and lower the confidence; leave a field empty only " +
-  "if nothing is there. In wear, list at most six things visible in this photo that " +
-  'look like wear, each with where it is, such as "whitening along the top edge of ' +
-  'the back", and leave the list empty if none is visible; do not grade the card or ' +
-  "judge whether it is genuine.";
-export const PROMPT = "Read this card.";
-const text = { type: "string" };
-export const SCHEMA = {
-  type: "object",
-  properties: {
-    name: text,
-    number: { ...text, description: "The part before any slash" },
-    printed_total: {
-      ...text,
-      description: "The part after the slash, or empty",
-    },
-    set_name: { ...text, description: "Or empty" },
-    confidence: { type: "string", enum: ["high", "medium", "low"] },
-    wear: { type: "array", items: text, maxItems: 6 },
-  },
-  required: [
-    "name",
-    "number",
-    "printed_total",
-    "set_name",
-    "confidence",
-    "wear",
-  ],
-  additionalProperties: false,
-};
 
 // The app never shows a grade or a verdict, even if an answer has one.
 const VERDICT =

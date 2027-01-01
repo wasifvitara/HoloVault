@@ -10,6 +10,7 @@ import {
   SCHEMA,
   SYSTEM,
 } from "./claude.js";
+import { MAX_TOKENS } from "../supabase/functions/_shared/card.js";
 
 const client = (timeout) =>
   new Anthropic({
@@ -68,7 +69,7 @@ export async function read(model, data, timeout) {
     model,
     // Thinking counts too. Ample for an answer of about 50 tokens, and the shell
     // sets money aside in proportion to it.
-    max_tokens: 2048,
+    max_tokens: MAX_TOKENS,
     system: SYSTEM,
     messages: [
       {
