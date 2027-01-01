@@ -42,6 +42,13 @@ epoch this phone is bound to (section 2), exactly as the server returned it.
 No signed-in session, the owner's included, can read or write the tables directly. The functions are
 the only way in for the app.
 
+**A signed-out session ends at once.** An access token stays valid until it expires, up to an hour after
+its session was signed out, so every function the app may call, and Storage, also looks whether the
+session still exists. The functions then answer HTTP 401 with `PT401`, and Storage 403 `AccessDenied`. Both
+mean the same to a client as an expired token: refresh once, then sign in again. Two things are outside
+this: a request that had already passed the check when the session ended is finished, and the hosted
+download cache can replay an object that the same token has fetched before (section 7).
+
 The **secret (service role) key** is an administrator's key, not a session. It can read every vault
 table, set the owner, and read and delete stored objects. What it reads is still ciphertext, but it
 must never leave the developer's machine: not in the app, not in a commit, not in a chat.
@@ -380,7 +387,7 @@ Body: `{"code","message","details","hint"}`. Branch on the HTTP status and `code
 | 401 | `PGRST303` | Token expired. Refresh once, then retry. |
 | 401 | `PGRST301` | Token invalid. Sign in again. |
 | 401 | `42501` | No user token was sent. |
-| 401 | `PT401` | The session was signed out (`claude_state` and `claude_set_budget` only). Refresh once, then sign in again. |
+| 401 | `PT401` | The session has ended, though its token has not expired. Refresh once, then sign in again. |
 | 403 | `42501` | Signed in, but not the registered owner, or not a client function. Stop syncing. |
 | 404 | `PGRST202` | No function takes these parameter names. A parameter is missing or misspelt. |
 
@@ -397,7 +404,7 @@ Otherwise, and for every other service, use the HTTP status. Do not depend on `e
 
 | Status | `code` | Meaning |
 | --- | --- | --- |
-| 403 | `AccessDenied` | Not allowed. Also returned for an **expired or invalid token**, so refresh once before treating it as final. |
+| 403 | `AccessDenied` | Not allowed. Also returned for an **expired or invalid token**, and for one whose session has ended, so refresh once before treating it as final. |
 | 404 | `NoSuchKey` | No such object, or not visible to this account. |
 | 409 | `KeyAlreadyExists` | An object is already there. |
 | 413 | `EntityTooLarge` | Over 3 MiB. |
@@ -479,7 +486,7 @@ change them.
 | 200 | `{"status":"refusal" or "cut" or "schema" or "stopped","state"}` | Claude answered, but declined, was cut short, did not keep to the schema, or stopped for another reason. Counted at its cost. |
 | 200 | `{"status":"anthropic","code","type","message","state"}` | Anthropic answered with an error: its HTTP status, its type, and its message if nothing in that could be part of a key. |
 | 200 | `{"status":"failed","state"}` | No complete answer from Anthropic within 60 seconds. What was set aside stays counted. |
-| 200 | `{"status":"budget" or "busy" or "slow_down","state"}` | Nothing was sent: too little of the budget is left for this model, another request is under way, or there were 30 in the last 5 minutes. |
+| 200 | `{"status":"budget" or "busy" or "slow_down","state"}` | Nothing was sent: too little of the budget is left for this model, another request is under way, or there were 60 in the last 5 minutes. |
 | 200 | `{"status":"unavailable"}` | No usable Anthropic key is set on the server. Nothing was sent. |
 
 Any other 5xx comes from the platform itself, for instance when a worker is stopped. Money may have been
@@ -526,9 +533,7 @@ Anthropic's Console as well: that one holds even if something here is wrong.
 
 ### Functions for the app
 
-Like the vault's: owner only, 42501 for anyone else. Unlike the vault's, they also need the session to
-exist still. An access token stays good for up to an hour after its session was signed out, and the vault
-functions accept it for that long; these answer HTTP 401 with `PT401`. Refresh once, then sign in again.
+Like the vault's: owner only, 42501 for anyone else, and only in a session that still exists (section 1).
 
 - `claude_state()` returns `state`.
 - `claude_set_budget(p_budget bigint)` returns `state`. The budget is 5 dollars until it is set, and can be

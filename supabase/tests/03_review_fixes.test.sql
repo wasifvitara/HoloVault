@@ -7,6 +7,8 @@ select plan(58);
 \set A '00000000-0000-4000-a000-00000000000a'
 \set B '00000000-0000-4000-a000-00000000000b'
 insert into auth.users (id, email) values (:'A', 'owner@test.invalid'), (:'B', 'stranger@test.invalid');
+-- One session each, with its account's id.
+insert into auth.sessions (id, user_id) values (:'A', :'A'), (:'B', :'B');
 
 -- ---------------------------------------------------------------------------
 -- Structure: a reader gets its epoch and its data from one statement
@@ -62,7 +64,7 @@ select lives_ok(format('select private.lock_owner(%L)', :'A'), 'the present owne
 -- ---------------------------------------------------------------------------
 -- pending_photos
 -- ---------------------------------------------------------------------------
-select set_config('request.jwt.claims', json_build_object('sub', :'A', 'role', 'authenticated')::text, true);
+select set_config('request.jwt.claims', json_build_object('sub', :'A', 'role', 'authenticated', 'session_id', :'A')::text, true);
 set local role authenticated;
 select public.vault_init('{"name":"PBKDF2-SHA256","salt":"c2FsdA==","iterations":600000}', 'kc') ->> 'epoch' as e \gset
 \set none '{"status":"ok","rows":[],"more":false}'
@@ -141,9 +143,9 @@ select is(public.push_photo('p3', null, null, true, :'e2') ->> 'status', 'ok', '
 select throws_ok(format('select pg_temp.put(%L)', :'A' || '/' || :'e' || '/p5'), '42501', null, 'a pending photo cannot go under the old epoch');
 select is(public.vault_reset(:'e2'), '{"status":"ok"}'::jsonb, 'vault_reset ignores an old epoch');
 select is((select count(*)::int from storage.objects where bucket_id = 'vault'), 1, 'the owner can still see the leftover');
-select set_config('request.jwt.claims', json_build_object('sub', :'B', 'role', 'authenticated')::text, true);
+select set_config('request.jwt.claims', json_build_object('sub', :'B', 'role', 'authenticated', 'session_id', :'B')::text, true);
 select is(pg_temp.del(:'A' || '/' || :'e' || '/p3'), 0, 'a stranger cannot delete it');
-select set_config('request.jwt.claims', json_build_object('sub', :'A', 'role', 'authenticated')::text, true);
+select set_config('request.jwt.claims', json_build_object('sub', :'A', 'role', 'authenticated', 'session_id', :'A')::text, true);
 select is(pg_temp.del(:'A' || '/' || :'e' || '/p3'), 1, 'the owner can');
 
 select * from finish();

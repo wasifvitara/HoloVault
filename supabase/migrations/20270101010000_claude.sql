@@ -188,7 +188,7 @@ begin
     return jsonb_build_object('status', 'busy', 'state', v_state);
   end if;
   if (select count(*) from private.claude_requests r
-      where r.owner = p_uid and r.started_at > v_now - interval '5 minutes') >= 30 then
+      where r.owner = p_uid and r.started_at > v_now - interval '5 minutes') >= 60 then
     return jsonb_build_object('status', 'slow_down', 'state', v_state);
   end if;
   if (v_state ->> 'spent')::bigint + p_most > (v_state ->> 'budget')::bigint then

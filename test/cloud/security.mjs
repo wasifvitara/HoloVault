@@ -933,10 +933,11 @@ async function main() {
     return body + "." + createHmac("sha256", secret).update(body).digest("base64url");
   };
   const now = Math.floor(Date.now() / 1000);
-  const ownerClaims = { role: "authenticated", sub: A.id, aud: "authenticated" };
+  const claimsOf = (token) => JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+  const ownerClaims = { role: "authenticated", sub: A.id, aud: "authenticated", session_id: claimsOf(sa.token).session_id };
   await check("garbage and tampered tokens get 401", async () => {
     const [h, p, s] = sa.token.split(".");
-    const claims = JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
+    const claims = claimsOf(sa.token);
     const forged = [
       "not.a.jwt",
       [h, p, s.slice(0, -6) + (s.endsWith("AAAAAA") ? "BBBBBB" : "AAAAAA")].join("."),
@@ -950,6 +951,59 @@ async function main() {
   const canMint = JWT_SECRET && (await rpc("vault_open", {}, { bearer: minted(now, now + 300) })).ok;
   if (!canMint) skip("expired token gets 401", "no shared JWT secret for this target, so an expired token cannot be minted");
   else await check("expired token gets 401", () => deadToken(minted(now - 7200, now - 3600), "expired token"));
+
+  // An access token outlives its session by up to an hour. Signed out as the app does it.
+  await check("a token kept after signing out is refused by every function and by Storage; a refreshed session is not", async () => {
+    const before = (await pullAll()).length;
+    const was = await usage();
+    const first = await signIn(A);
+    const again = await req("/auth/v1/token?grant_type=refresh_token", { method: "POST", body: { refresh_token: first.refresh } });
+    assert.ok(again.ok && again.json?.access_token, "refresh: HTTP " + again.status);
+    secrets.add(again.json.access_token);
+    secrets.add(again.json.refresh_token);
+    const kept = { bearer: again.json.access_token };
+    // Alive, and refreshed: everything works. Read-only, so that the vault stays as it is.
+    for (const who of [{ bearer: first.token }, kept]) {
+      assert.equal((await rpc("vault_open", {}, who)).json?.epoch, E, "before signing out");
+      assert.equal((await rpc("pull_items", { p_after: 0, p_limit: 500, p_epoch: E }, who)).json?.rows.length, Math.min(before, 500));
+      assert.ok((await download(who, pathA("pa"))).ok, "download before signing out");
+      assert.ok((await list(who, folderA())).json.length > 0, "list before signing out");
+    }
+    await register("ps", bytes1.length, sha1);
+    const out = await req("/auth/v1/logout?scope=local", { method: "POST", ...kept });
+    assert.ok(out.ok, "sign-out: " + brief(out));
+    for (const who of [{ bearer: first.token }, kept]) {
+      // The token itself is good: it gets as far as being refused a table, and a bad one gets 401.
+      const table = await req("/rest/v1/vault_items?select=id", who);
+      assert.deepEqual([table.status, table.json.code], [403, "42501"], "the kept token is out of date: " + brief(table));
+      const got = {};
+      for (const [fn, args] of Object.entries({ ...clientCalls(E), claude_state: {}, claude_set_budget: { p_budget: 0 } })) {
+        const r = await rpc(fn, args, who);
+        got[fn] = `${r.status} ${r.json?.code}`;
+      }
+      const storage = {
+        upload: await upload(who, pathA("ps"), bytes1),
+        download: await download(who, pathA("pa")),
+        list: await list(who, folderA()),
+        "list of the top folder": await list(who, A.id),
+        info: await req("/storage/v1/object/info/authenticated/vault/" + pathA("pa"), who),
+        "signed download": await req("/storage/v1/object/sign/vault/" + pathA("pa"), { method: "POST", ...who, body: { expiresIn: 60 } }),
+        "signed upload": await req("/storage/v1/object/upload/sign/vault/" + pathA("ps"), { method: "POST", ...who, body: {} }),
+        move: await req("/storage/v1/object/move", { method: "POST", ...who, body: { bucketId: "vault", sourceKey: pathA("pa"), destinationKey: pathA("ps") } }),
+        copy: await req("/storage/v1/object/copy", { method: "POST", ...who, body: { bucketId: "vault", sourceKey: pathA("pa"), destinationKey: pathA("ps") } }),
+        "delete of one": await removeObject(who, pathA("pa")),
+        "delete of several": await req("/storage/v1/object/vault", { method: "DELETE", ...who, body: { prefixes: [pathA("pa")] } }),
+      };
+      for (const [what, r] of Object.entries(storage)) got[what] = r.ok ? "let in" : String(r.code);
+      const want = {};
+      for (const k of Object.keys(got)) want[k] = k in storage ? "403" : "401 PT401";
+      assert.deepEqual(got, want);
+    }
+    assert.ok((await download(asA, pathA("pa"))).ok, "another session of the owner's goes on, and the object is there");
+    assert.equal((await pullAll()).length, before, "nothing was written");
+    assert.equal((await buryPhoto("ps")).status, "ok", "nothing was uploaded");
+    assert.deepEqual({ ...(await usage()), photo_rows: 0 }, { ...was, photo_rows: 0 });
+  });
 
   // --- owner rotation --------------------------------------------------------------------
   await check("owner rotation: the previous owner's valid token is refused everywhere, the new owner inherits nothing", async () => {

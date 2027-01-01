@@ -1,4 +1,4 @@
--- The third migration: the budget for Ask Claude, one request at a time, thirty in five minutes,
+-- The third migration: the budget for Ask Claude, one request at a time, sixty in five minutes,
 -- and what is counted. Everything runs in one transaction and rolls back.
 begin;
 create extension if not exists pgtap with schema extensions;
@@ -215,16 +215,16 @@ select is(
 );
 
 -- ---------------------------------------------------------------------------
--- Thirty in five minutes
+-- Sixty in five minutes
 -- ---------------------------------------------------------------------------
 delete from private.claude_requests;
 insert into private.claude_requests (owner, month, model, set_aside, cost, started_at, finished_at)
 select :'A', pg_temp.this_month(), :'opus', 1, 0, clock_timestamp() - interval '4 minutes 50 seconds', clock_timestamp()
-from generate_series(1, 29);
-select is(pg_temp.reserve(1) ->> 'status', 'ok', 'the thirtieth in five minutes is let in');
+from generate_series(1, 59);
+select is(pg_temp.reserve(1) ->> 'status', 'ok', 'the sixtieth in five minutes is let in');
 update private.claude_requests set finished_at = clock_timestamp() where finished_at is null;
 select is(pg_temp.reserve(1) ->> 'status', 'slow_down', 'the next is not');
-select is((select count(*)::int from private.claude_requests), 30, '... and is not recorded');
+select is((select count(*)::int from private.claude_requests), 60, '... and is not recorded');
 update private.claude_requests set started_at = clock_timestamp() - interval '5 minutes 1 second'
 where id = (select min(id) from private.claude_requests);
 select is(pg_temp.reserve(1) ->> 'status', 'ok', 'once the first is five minutes old, one more is');

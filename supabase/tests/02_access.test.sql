@@ -9,8 +9,11 @@ select plan(367);
 \set kdf '{"name":"PBKDF2-SHA256","salt":"c2FsdA==","iterations":600000}'
 insert into auth.users (id, email) values (:'A', 'owner@test.invalid'), (:'B', 'stranger@test.invalid');
 
+-- One session each. A session has its account's id here, which keeps the claims short.
+insert into auth.sessions (id, user_id) values (:'A', :'A'), (:'B', :'B');
 create function pg_temp.act_as(p_uid text) returns text language sql as $$
-  select set_config('request.jwt.claims', json_build_object('sub', p_uid, 'role', 'authenticated')::text, true);
+  select set_config('request.jwt.claims',
+    json_build_object('sub', p_uid, 'role', 'authenticated', 'session_id', p_uid)::text, true);
 $$;
 create function pg_temp.env(p_text text) returns jsonb language sql as $$
   select jsonb_build_object('v', 1, 'n', 'nonce', 'c', p_text);

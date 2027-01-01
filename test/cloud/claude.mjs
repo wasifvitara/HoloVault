@@ -555,12 +555,10 @@ async function main() {
       const out = await req("/auth/v1/logout?scope=local", { method: "POST", ...next });
       assert.ok(out.ok, "sign-out: " + brief(out));
       for (const kept of [first, next]) {
-        // The token itself is still in date and still let in where nothing looks for the session.
-        assert.equal(
-          (await rpc("vault_open", {}, kept)).status,
-          200,
-          "the kept token is otherwise good",
-        );
+        // The token itself is still good: it gets as far as being refused a table, where one that
+        // is not gets 401.
+        const table = await req("/rest/v1/vault_items?select=id", kept);
+        assert.deepEqual([table.status, table.json.code], [403, "42501"], brief(table));
         for (const [fn, args] of calls) {
           const no = await rpc(fn, args, kept);
           assert.deepEqual([no.status, no.json.code], [401, "PT401"], fn + ": " + brief(no));
@@ -861,14 +859,14 @@ async function main() {
     assert.deepEqual(all.map((r) => r.json.status).sort(), [...Array(11).fill("busy"), "ok"]);
     assert.equal(rows().length, 1);
   });
-  await check("the thirty-first request in five minutes is refused", async () => {
+  await check("the sixty-first request in five minutes is refused", async () => {
     clear();
     sql(`insert into private.claude_requests (owner, month, model, set_aside, cost, started_at, finished_at)
-      select '${A.id}', '${MONTH()}', '${OPUS}', 1, 0, clock_timestamp(), clock_timestamp() from generate_series(1, 29)`);
+      select '${A.id}', '${MONTH()}', '${OPUS}', 1, 0, clock_timestamp(), clock_timestamp() from generate_series(1, 59)`);
     answerWith = sends(200, fixture(OPUS));
     const both = (await Promise.all([ask(asA), ask(asA)])).map((r) => r.json.status).sort();
     assert.ok(both.includes("ok") && !both.every((s) => s === "ok"), both.join());
-    assert.deepEqual((await ask(asA)).json, { status: "slow_down", state: state(COST[OPUS], 30) });
+    assert.deepEqual((await ask(asA)).json, { status: "slow_down", state: state(COST[OPUS], 60) });
     assert.equal(arrived.length, 1);
   });
 
