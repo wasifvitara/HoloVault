@@ -2,14 +2,21 @@
 -- and what is counted. Everything runs in one transaction and rolls back.
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(84);
+select plan(97);
 
 \set A '00000000-0000-4000-a000-00000000000a'
 \set B '00000000-0000-4000-a000-00000000000b'
 \set opus 'claude-opus-5-6'
 insert into auth.users (id, email) values (:'A', 'owner@test.invalid'), (:'B', 'stranger@test.invalid');
-create function pg_temp.act_as(p_uid text) returns text language sql as $$
-  select set_config('request.jwt.claims', json_build_object('sub', p_uid, 'role', 'authenticated')::text, true);
+\set SA '00000000-0000-4000-b000-00000000000a'
+\set SB '00000000-0000-4000-b000-00000000000b'
+insert into auth.sessions (id, user_id) values (:'SA', :'A'), (:'SB', :'B');
+-- With the account's own session, unless another claim is given. Null leaves the claim out.
+create function pg_temp.act_as(p_uid text, p_session text default 'own') returns text language sql as $$
+  select set_config('request.jwt.claims', json_strip_nulls(json_build_object(
+    'sub', p_uid, 'role', 'authenticated', 'session_id',
+    case when p_session = 'own' then replace(p_uid, '-a000-', '-b000-') else p_session end
+  ))::text, true);
 $$;
 create function pg_temp.this_month() returns text language sql as $$
   select to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM');
@@ -77,7 +84,8 @@ from (values
   ('writing requests', 'delete from private.claude_requests'),
   ('writing settings', 'update private.claude_settings set budget = 1'),
   ('claude_totals', 'select private.claude_totals(''' || :'A' || ''', ''2027-01'')'),
-  ('claude_month', 'select private.claude_month(now())')
+  ('claude_month', 'select private.claude_month(now())'),
+  ('require_session', 'select private.require_session(''' || :'A' || ''')')
 ) v (label, sql);
 select is(public.claude_state(), pg_temp.state(0, 0), 'the owner reads a fresh state: five dollars, nothing spent');
 reset role;
@@ -99,6 +107,41 @@ select is(public.claude_reserve(null, :'opus', 5), '{"status":"not_owner"}'::jso
 reset role;
 select is(pg_temp.holds_lock(), false, '... and a stranger never takes a lock');
 select is((select count(*)::int from private.claude_requests), 0, '... and no row was written');
+
+-- ---------------------------------------------------------------------------
+-- Only a session that still exists
+-- ---------------------------------------------------------------------------
+create function pg_temp.refuses(p_why text) returns setof text language sql as $$
+  select throws_ok(sql, 'PT401', 'the session has ended', sql || ': refused with ' || p_why)
+  from (values ('select public.claude_state()'), ('select public.claude_set_budget(50000000000)')) v (sql);
+$$;
+select pg_temp.act_as(:'A', null);
+set local role authenticated;
+select pg_temp.refuses('no session named');
+reset role;
+select pg_temp.act_as(:'A', 'x');
+set local role authenticated;
+select pg_temp.refuses('a name that is not one');
+reset role;
+select pg_temp.act_as(:'A', :'SB');
+set local role authenticated;
+select pg_temp.refuses('another account''s session');
+reset role;
+select pg_temp.act_as(:'A');
+update auth.sessions set not_after = now() - interval '1 second' where id = :'SA';
+set local role authenticated;
+select pg_temp.refuses('a session past its end');
+reset role;
+update auth.sessions set not_after = now() + interval '1 hour' where id = :'SA';
+set local role authenticated;
+select is(public.claude_state(), pg_temp.state(0, 0), 'a session before its end is good');
+reset role;
+delete from auth.sessions where id = :'SA';
+set local role authenticated;
+select pg_temp.refuses('a session that was signed out');
+reset role;
+select is((select count(*)::int from private.claude_settings), 0, 'and no budget was written');
+insert into auth.sessions (id, user_id) values (:'SA', :'A');
 
 -- ---------------------------------------------------------------------------
 -- The budget

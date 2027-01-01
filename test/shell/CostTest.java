@@ -73,8 +73,12 @@ class CostTest {
     );
   }
 
+  // All of an answer but its model and its usage.
+  private static final String MESSAGE =
+    "{\"type\":\"message\",\"content\":[],\"stop_reason\":\"end_turn\",";
+
   private static String usage(String model, String usage) {
-    return "{\"model\":\"" + model + "\",\"usage\":{" + usage + "}}";
+    return MESSAGE + "\"model\":\"" + model + "\",\"usage\":{" + usage + "}}";
   }
 
   private static final String GLOBAL = "\"inference_geo\":\"global\",";
@@ -151,8 +155,10 @@ class CostTest {
     );
     costs(
       "an answer's text cannot pose as its usage",
-      "{\"content\":[{\"text\":\"{\\\"output_tokens\\\":999999}\"}]," +
-        usage(opus, GLOBAL + TOKENS).substring(1),
+      usage(opus, GLOBAL + TOKENS).replace(
+        "[]",
+        "[{\"text\":\"{\\\"output_tokens\\\":999999}\"}]"
+      ),
       opus,
       6000000
     );
@@ -162,11 +168,25 @@ class CostTest {
       haiku,
       24000000
     );
-    for (String model : new String[] { "x", Shell.SONNET }) costs(
+    for (String model : new String[] { "x", Shell.SONNET }) Check.that(
       "a model not asked, never under what was set aside: " + model,
-      usage(model, GLOBAL + "\"input_tokens\":0,\"output_tokens\":0"),
+      Shell.cost(
+        usage(model, GLOBAL + "\"input_tokens\":1,\"output_tokens\":0"),
+        opus,
+        50000
+      ),
+      50000L
+    );
+    costs(
+      "one token in all is enough, and it may be from the cache",
+      usage(
+        opus,
+        GLOBAL +
+          "\"input_tokens\":0,\"cache_read_input_tokens\":1," +
+          "\"output_tokens\":0"
+      ),
       opus,
-      MOST
+      4000
     );
   }
 
@@ -198,8 +218,33 @@ class CostTest {
       "data: " + whole,
       whole + "x",
       whole.substring(0, whole.length() - 1),
-      "{\"model\":\"claude-opus-5-6\"}",
-      "{\"usage\":{" + GLOBAL + TOKENS + "}}",
+      MESSAGE + "\"model\":\"claude-opus-5-6\"}",
+      MESSAGE + "\"usage\":{" + GLOBAL + TOKENS + "}}",
+      // Successes that are not a complete answer of Claude's.
+      "{\"model\":\"claude-opus-5-6\"," +
+        "\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}",
+      whole.replace("\"type\":\"message\",", ""),
+      whole.replace("\"message\"", "\"error\""),
+      whole.replace("\"message\"", "null"),
+      whole.replace("\"content\":[],", ""),
+      whole.replace("[]", "null"),
+      whole.replace("[]", "{}"),
+      whole.replace("[]", "\"[]\""),
+      whole.replace("\"stop_reason\":\"end_turn\",", ""),
+      whole.replace("\"end_turn\"", "null"),
+      whole.replace("\"end_turn\"", "\"\""),
+      whole.replace("\"end_turn\"", "5"),
+      // Only what is written as a whole number.
+      usage(Shell.OPUS, "\"input_tokens\":5.0,\"output_tokens\":1"),
+      usage(Shell.OPUS, "\"input_tokens\":1e3,\"output_tokens\":1"),
+      // A photo cannot come to no tokens at all.
+      usage(Shell.OPUS, GLOBAL + "\"input_tokens\":0,\"output_tokens\":0"),
+      usage(Shell.OPUS, GLOBAL + "\"input_tokens\":0,\"output_tokens\":5"),
+      usage(
+        Shell.OPUS,
+        "\"input_tokens\":0,\"cache_read_input_tokens\":0," +
+          "\"cache_creation_input_tokens\":0,\"output_tokens\":5"
+      ),
       usage(Shell.OPUS, "\"input_tokens\":5"),
       usage(Shell.OPUS, "\"output_tokens\":5"),
       usage(Shell.OPUS, "\"input_tokens\":-5,\"output_tokens\":1"),

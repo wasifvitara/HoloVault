@@ -36,7 +36,7 @@ alter table private.claude_requests enable row level security;
 alter table private.claude_requests force row level security;
 revoke all on table private.claude_settings, private.claude_requests
   from public, anon, authenticated, service_role;
-revoke all on all sequences in schema private from public, anon, authenticated, service_role;
+revoke all on sequence private.claude_requests_id_seq from public, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- private helpers
@@ -72,8 +72,34 @@ as $$
   where r.owner = p_uid and r.month = p_month;
 $$;
 
-revoke all on function private.claude_month(timestamptz), private.claude_totals(uuid, text)
-  from public, anon, authenticated, service_role;
+-- An access token stays good until it expires, an hour at most, even after its session was
+-- signed out: nothing on the way here looks. These two functions decide about money, so they do.
+-- Auth deletes the row when the session ends. PostgREST answers PT401 as HTTP 401, which the app
+-- takes as it does an expired token.
+create function private.require_session(p_uid uuid)
+returns void
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+  if not exists (
+    select 1 from auth.sessions s
+    where s.user_id = p_uid
+      and s.id::text = auth.jwt() ->> 'session_id'
+      and (s.not_after is null or s.not_after > now())
+  ) then
+    raise exception 'the session has ended' using errcode = 'PT401';
+  end if;
+end;
+$$;
+
+revoke all on function
+  private.claude_month(timestamptz),
+  private.claude_totals(uuid, text),
+  private.require_session(uuid)
+from public, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- client functions
@@ -88,6 +114,7 @@ as $$
 declare
   v_uid uuid := private.require_owner();
 begin
+  perform private.require_session(v_uid);
   return private.claude_totals(v_uid, private.claude_month(now()));
 end;
 $$;
@@ -102,6 +129,8 @@ declare
   v_uid uuid := private.require_owner();
 begin
   perform private.lock_owner(v_uid);
+  -- After the wait for the lock, in which the session could have ended.
+  perform private.require_session(v_uid);
   if p_budget between 0 and 50000000000 then
     insert into private.claude_settings as s (owner, budget)
     values (v_uid, p_budget)

@@ -46,6 +46,12 @@ The **secret (service role) key** is an administrator's key, not a session. It c
 table, set the owner, and read and delete stored objects. What it reads is still ciphertext, but it
 must never leave the developer's machine: not in the app, not in a commit, not in a chat.
 
+There is one exception, and it is the platform's. Supabase gives every Edge Function of a project that
+project's secret key, whether the function wants it or not. Here that is `ask-claude` (section 8), the only
+code besides the developer's own that holds it. It uses the key for the project's own Auth and two
+database functions, and never sends it to the phone or to Anthropic. It also means that whoever can
+deploy a function to this project can do all that the key can, so guard that access as the key itself.
+
 ## 2. Terms
 
 **Epoch.** A UUID naming this incarnation of the cloud vault. Get it from `vault_open` or
@@ -374,6 +380,7 @@ Body: `{"code","message","details","hint"}`. Branch on the HTTP status and `code
 | 401 | `PGRST303` | Token expired. Refresh once, then retry. |
 | 401 | `PGRST301` | Token invalid. Sign in again. |
 | 401 | `42501` | No user token was sent. |
+| 401 | `PT401` | The session was signed out (`claude_state` and `claude_set_budget` only). Refresh once, then sign in again. |
 | 403 | `42501` | Signed in, but not the registered owner, or not a client function. Stop syncing. |
 | 404 | `PGRST202` | No function takes these parameter names. A parameter is missing or misspelt. |
 
@@ -454,7 +461,7 @@ has exactly three names:
 { "model": "claude-opus-5-6", "image": "<base64 of one JPEG>", "asked": 1 }
 ```
 
-`model` is one of the three in `functions/_shared/card.js`. `image` is at most 5,000,000 characters.
+`model` is one of the three in `functions/_shared/card.js`. `image` is 256 to 5,000,000 characters.
 `asked` is the version of the instructions the app was built with (`ASKED` in the same file). The
 instructions, the answer's schema, the limits and the prices are the server's own, and a request cannot
 change them.
@@ -463,7 +470,7 @@ change them.
 | --- | --- | --- |
 | 401 | `{"error":"unauthorized"}` | No valid session. Refresh once, then sign in again. |
 | 403 | `{"error":"not_owner"}` | Signed in, but not the registered owner. |
-| 400 | `{"error":"bad_request"}` | Not the three names, a wrong type, another model, not base64, or not a JPEG. |
+| 400 | `{"error":"bad_request"}` | Not the three names, a wrong type, another model, not base64, or not a whole JPEG by its first and last bytes and its length. |
 | 405 | `{"error":"method"}` | Not a `POST`. |
 | 409 | `{"error":"version","asked"}` | The app's instructions are not the server's. `asked` is the server's. |
 | 413 | `{"error":"too_large"}` | The image is over the limit. |
@@ -499,19 +506,29 @@ same when the key is on the phone.
 
 1. Before anything is sent, `claude_reserve` records the most the request can cost. If that is more than
    is left of the month's budget, nothing is sent.
-2. A complete answer that says what it used replaces that with the real cost. If another model answered
-   than was asked, it is never counted below what was set aside.
+2. A complete answer that says what it used replaces that with the real cost. Complete means a message with
+   its content and the reason it stopped, and it must have used at least one input token. If another
+   model answered than was asked, it is never counted below what was set aside.
 3. An error releases it only if its status and its type both say that Anthropic turned the request away
    (`REJECTED` and `REJECTIONS` in `functions/ask-claude/rules.js`).
 4. Anything else keeps it: a timeout, a dropped connection, an unreadable answer, a stopped function.
 
-So the total can be higher than Anthropic's bill, and not lower. If the phone goes away in the middle, the
-function carries on and settles. Set a monthly limit in Anthropic's Console as well: that one holds
-even if something here is wrong.
+So the total can be higher than Anthropic's bill, and not lower, as long as two things hold that this
+assumes and does not prove:
+
+- Anthropic charges nothing for a request it rejects with a 4xx. Rule 3 releases the money on that ground.
+- No other model answers than the one asked, since the request names no fallback. What is set aside is at
+  the asked model's price. If a dearer one did answer and its answer could not be settled, the total would
+  be too low.
+
+If the phone goes away in the middle, the function carries on and settles. Set a monthly limit in
+Anthropic's Console as well: that one holds even if something here is wrong.
 
 ### Functions for the app
 
-Like the vault's: owner only, 42501 for anyone else.
+Like the vault's: owner only, 42501 for anyone else. Unlike the vault's, they also need the session to
+exist still. An access token stays good for up to an hour after its session was signed out, and the vault
+functions accept it for that long; these answer HTTP 401 with `PT401`. Refresh once, then sign in again.
 
 - `claude_state()` returns `state`.
 - `claude_set_budget(p_budget bigint)` returns `state`. The budget is 5 dollars until it is set, and can be
@@ -535,6 +552,12 @@ A request that is never ended, because the function was stopped, holds up the ne
 `private.claude_requests` has one row a request: the account, the month, the model, the amount set aside,
 the cost, and when it began and ended. `private.claude_settings` has the budget. Never the photo, the
 answer, a hash of either, or an address. Rows older than last month go when a new one is written.
+
+The photo reaches the function, and Claude's answer leaves it, in readable form: unlike the vault, none of
+this is encrypted for the phone alone. That is so for every request that gets as far as the function,
+also when the budget or a missing key then stops it and nothing goes to Anthropic. The platform keeps
+request logs of its own, with times, statuses and sizes. What is in those, and for how long, is outside
+what the function controls.
 
 The function writes nothing to its log. Keep it so: no `console` in `functions/`, and the SDK's own logging stays off.
 

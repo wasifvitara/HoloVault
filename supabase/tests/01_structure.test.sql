@@ -1,7 +1,7 @@
 -- Structure: what exists, who may touch it. Nothing here writes vault rows.
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(93);
+select plan(94);
 
 create temp table vault_tables (s name, t name) on commit drop;
 insert into vault_tables values

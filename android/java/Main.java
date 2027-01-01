@@ -2138,6 +2138,7 @@ public class Main extends Activity {
       JSONTokener json = new JSONTokener(text);
       Object o = json.nextValue();
       if (!(o instanceof JSONObject) || json.nextClean() != 0) return -1;
+      if (!message((JSONObject) o)) return -1;
       Object model = ((JSONObject) o).opt("model");
       JSONObject usage = ((JSONObject) o).optJSONObject("usage");
       if (!(model instanceof String) || usage == null) return -1;
@@ -2146,6 +2147,8 @@ public class Main extends Activity {
       long written = tokens(usage, "cache_creation_input_tokens", false);
       long out = tokens(usage, "output_tokens", true);
       if (in < 0 || read < 0 || written < 0 || out < 0) return -1;
+      // A photo and its instructions cannot come to nothing.
+      if (in + read + written < 1) return -1;
       long cost = priced((String) model, in + read, written, out);
       if (!"global".equals(usage.opt("inference_geo"))) cost = inUnitedStates(
         cost
@@ -2154,6 +2157,18 @@ public class Main extends Activity {
     } catch (JSONException | StackOverflowError e) {
       return -1;
     }
+  }
+
+  // An answer of Claude's, as opposed to anything else that came with a success:
+  // a complete one says why it stopped.
+  private static boolean message(JSONObject o) {
+    Object stop = o.opt("stop_reason");
+    return (
+      "message".equals(o.opt("type")) &&
+      o.opt("content") instanceof JSONArray &&
+      stop instanceof String &&
+      !((String) stop).isEmpty()
+    );
   }
 
   // -1 for anything but a believable whole number.

@@ -16,6 +16,7 @@ import {
   keyFrom,
   MAX_ANSWER,
   MAX_IMAGE,
+  MIN_IMAGE,
   most,
   ORIGIN,
   outcome,
@@ -70,7 +71,10 @@ test("the limits and lists are the shell's", () => {
 });
 
 // ---- The request ---------------------------------------------------------------------
-const good = { model: OPUS, image: "/9j/AAAA", asked: card.ASKED };
+// A JPEG's first three bytes and its last two, at the least length that is taken.
+const jpeg = (length, end = "/9k=") => "/9j/" + "A".repeat(length - 4 - end.length) + end;
+const IMAGE = jpeg(MIN_IMAGE);
+const good = { model: OPUS, image: IMAGE, asked: card.ASKED };
 test("the three names and nothing else", () => {
   for (const model of card.MODEL_IDS)
     assert.deepEqual(checked(JSON.stringify({ ...good, model })), { model, image: good.image });
@@ -87,7 +91,7 @@ test("the three names and nothing else", () => {
     "a name every object has": JSON.stringify({ ...good, model: "constructor" }),
     "a model that is a list": JSON.stringify({ ...good, model: [OPUS] }),
     "an image that is not text": JSON.stringify({ ...good, image: 5 }),
-    "an image that is a list": JSON.stringify({ ...good, image: ["/9j/"] }),
+    "an image that is a list": JSON.stringify({ ...good, image: [IMAGE] }),
     "no image": JSON.stringify({ ...good, image: "" }),
     "a version as text": JSON.stringify({ ...good, asked: "1" }),
     "a version of 1.5": JSON.stringify({ ...good, asked: 1.5 }),
@@ -100,20 +104,46 @@ test("the three names and nothing else", () => {
   }
   for (const image of [
     "/9j",
-    "/9j/A",
-    "/9j/A===",
-    "/9j/AA=A",
-    "/9j/AAA\n",
-    "/9j/AA A",
-    "/9j/AAA-",
-    "/9j/AAA_",
-    "data:image/jpeg;base64,/9j/",
+    IMAGE + "A",
+    "/9j/",
+    jpeg(MIN_IMAGE - 4),
+    jpeg(MIN_IMAGE, ""),
+    jpeg(MIN_IMAGE, "/9g="),
+    jpeg(MIN_IMAGE, "2f8="),
+    "AAAA" + IMAGE,
+    IMAGE + "AAAA",
+    jpeg(MIN_IMAGE, "A==="),
+    jpeg(MIN_IMAGE, "AA=A/9k="),
+    jpeg(MIN_IMAGE, "AAA\n/9k="),
+    jpeg(MIN_IMAGE, "/9k\n"),
+    jpeg(MIN_IMAGE, "AA A/9k="),
+    jpeg(MIN_IMAGE, "AAA-/9k="),
+    jpeg(MIN_IMAGE, "AAA_/9k="),
+    "data:image/jpeg;base64," + IMAGE,
+    "data" + IMAGE,
     "iVBORw0KGgo=",
-    "/9j/AAA\u00e9",
+    jpeg(MIN_IMAGE, "AAA\u00e9/9k="),
     "====",
   ])
     shapes["the image " + JSON.stringify(image)] = JSON.stringify({ ...good, image });
   for (const [name, text] of Object.entries(shapes)) assert.deepEqual(checked(text), bad, name);
+});
+test("the end of a JPEG, however it falls in the last four characters", () => {
+  // The length decides the padding: none, one or two.
+  for (const extra of [0, 1, 2]) {
+    const bytes = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff]),
+      Buffer.alloc(300 + extra, 7),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    const image = bytes.toString("base64");
+    assert.equal(checked(JSON.stringify({ ...good, image })).image, image, "extra " + extra);
+    for (const cut of [1, 2, 3]) {
+      const short = bytes.subarray(0, -cut).toString("base64");
+      const { error } = checked(JSON.stringify({ ...good, image: short }));
+      assert.equal(error, "bad_request", `extra ${extra}, cut ${cut}`);
+    }
+  }
 });
 test("another version is told the server's", () => {
   assert.deepEqual(checked(JSON.stringify({ ...good, asked: card.ASKED + 1 })), {
@@ -123,7 +153,7 @@ test("another version is told the server's", () => {
   });
 });
 test("an image at the limit, and one over", () => {
-  const image = "/9j/" + "A".repeat(MAX_IMAGE - 4);
+  const image = jpeg(MAX_IMAGE);
   assert.equal(checked(JSON.stringify({ ...good, image })).image, image);
   for (const more of ["A", "AAAA"])
     assert.deepEqual(checked(JSON.stringify({ ...good, image: image + more })), {
@@ -196,7 +226,9 @@ test("a token a byte, the image, the allowance and the answer", () => {
 
 // ---- What an answer cost --------------------------------------------------------------------
 const MOST = 77;
-const usage = (model, text) => `{"model":"${model}","usage":{${text}}}`;
+// All of an answer but its model and its usage.
+const MESSAGE = '{"type":"message","content":[],"stop_reason":"end_turn",';
+const usage = (model, text) => `${MESSAGE}"model":"${model}","usage":{${text}}}`;
 const GLOBAL = '"inference_geo":"global",',
   TOKENS = '"input_tokens":1000,"output_tokens":100';
 const costs = (name, answer, asked, want) =>
@@ -245,7 +277,7 @@ costs(
 );
 costs(
   "an answer's text cannot pose as its usage",
-  '{"content":[{"text":"{\\"output_tokens\\":999999}"}],' + usage(OPUS, GLOBAL + TOKENS).slice(1),
+  usage(OPUS, GLOBAL + TOKENS).replace("[]", '[{"text":"{\\"output_tokens\\":999999}"}]'),
   OPUS,
   6000000,
 );
@@ -256,12 +288,16 @@ costs(
   24000000,
 );
 for (const model of ["x", SONNET, "constructor"])
-  costs(
-    "a model not asked, never under what was set aside: " + model,
-    usage(model, GLOBAL + '"input_tokens":0,"output_tokens":0'),
-    OPUS,
-    MOST,
-  );
+  test("cost: a model not asked, never under what was set aside: " + model, () => {
+    const answer = usage(model, GLOBAL + '"input_tokens":1,"output_tokens":0');
+    assert.equal(cost(answer, OPUS, 50000), 50000);
+  });
+costs(
+  "one token in all is enough, and it may be from the cache",
+  usage(OPUS, GLOBAL + '"input_tokens":0,"cache_read_input_tokens":1,"output_tokens":0'),
+  OPUS,
+  4000,
+);
 for (const where of [
   "",
   '"inference_geo":null,',
@@ -280,8 +316,21 @@ for (const answer of [
   "data: " + whole,
   whole + "x",
   whole.slice(0, -1),
-  '{"model":"claude-opus-5-6"}',
-  `{"usage":{${GLOBAL + TOKENS}}}`,
+  MESSAGE + '"model":"claude-opus-5-6"}',
+  MESSAGE + `"usage":{${GLOBAL + TOKENS}}}`,
+  // Successes that are not a complete answer of Claude's.
+  '{"model":"claude-opus-5-6","usage":{"input_tokens":0,"output_tokens":0}}',
+  whole.replace('"type":"message",', ""),
+  whole.replace('"message"', '"error"'),
+  whole.replace('"message"', "null"),
+  whole.replace('"content":[],', ""),
+  whole.replace("[]", "null"),
+  whole.replace("[]", "{}"),
+  whole.replace("[]", '"[]"'),
+  whole.replace('"stop_reason":"end_turn",', ""),
+  whole.replace('"end_turn"', "null"),
+  whole.replace('"end_turn"', '""'),
+  whole.replace('"end_turn"', "5"),
   usage(OPUS, '"input_tokens":5'),
   usage(OPUS, '"output_tokens":5'),
   usage(OPUS, '"input_tokens":-5,"output_tokens":1'),
@@ -290,10 +339,17 @@ for (const answer of [
   usage(OPUS, '"input_tokens":1000000001,"output_tokens":1'),
   usage(OPUS, TOKENS + ',"cache_read_input_tokens":1.5'),
   usage(OPUS, TOKENS + ',"cache_creation_input_tokens":-1'),
-  // Not in the shell's test. Its reader takes only what is written as a whole number.
+  // Only what is written as a whole number.
   usage(OPUS, '"input_tokens":5.0,"output_tokens":1'),
   usage(OPUS, '"input_tokens":1e3,"output_tokens":1'),
-  '{"model":"claude-opus-5-6","usage":[]}',
+  // A photo cannot come to no tokens at all.
+  usage(OPUS, GLOBAL + '"input_tokens":0,"output_tokens":0'),
+  usage(OPUS, GLOBAL + '"input_tokens":0,"output_tokens":5'),
+  usage(
+    OPUS,
+    '"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":5',
+  ),
+  MESSAGE + '"model":"claude-opus-5-6","usage":[]}',
 ])
   costs("not clear in " + answer, answer, OPUS, null);
 
@@ -386,14 +442,11 @@ test("answers of Claude's that cannot be used are counted at their cost", () => 
     [{ stop_reason: "schema_enforcement_failed" }, "schema"],
     [{ stop_reason: "pause_turn" }, "stopped"],
     [{ stop_reason: "constructor" }, "stopped"],
-    [{ stop_reason: null }, "stopped"],
     [{ content: [] }, "schema"],
     [{ content: [null] }, "schema"],
     [{ content: text('{"name":"Me') }, "schema"],
     [{ content: text("[1]") }, "schema"],
     [{ content: text('"x"') }, "schema"],
-    [{ content: "x" }, "schema"],
-    [{ type: "other" }, "schema"],
   ])
     assert.deepEqual(
       says(200, message(over)),
@@ -411,6 +464,10 @@ test("an answer without a readable cost is passed on, and keeps what was set asi
   assert.equal(o.cost, KEPT);
   assert.deepEqual(o.say, { status: "ok", model: OPUS, output: { name: "Mew" } });
 });
+test("a message that says it used nothing keeps what was set aside", () => {
+  const o = says(200, message({ usage: { input_tokens: 0, output_tokens: 0 } }));
+  assert.deepEqual([o.cost, o.say.status], [KEPT, "ok"]);
+});
 test("another model that answers is named, and never counted under what was set aside", () => {
   const o = outcome({ status: 200, text: message({ model: "claude-new" }) }, OPUS, 50000000);
   assert.deepEqual([o.cost, o.say.model], [50000000, "claude-new"]);
@@ -418,7 +475,18 @@ test("another model that answers is named, and never counted under what was set 
 test("no complete answer, or a success that is not an answer", () => {
   const failed = { cost: KEPT, say: { status: "failed" } };
   assert.deepEqual(outcome(null, OPUS, MOST), failed);
-  for (const text of ["", "<html>", "[]", message({}).slice(0, -1), error("invalid_request_error")])
+  for (const text of [
+    "",
+    "<html>",
+    "[]",
+    message({}).slice(0, -1),
+    error("invalid_request_error"),
+    message({ type: "other" }),
+    message({ content: "x" }),
+    message({ stop_reason: null }),
+    message({ stop_reason: undefined }),
+    '{"model":"claude-opus-5-6","usage":{"input_tokens":0,"output_tokens":0}}',
+  ])
     assert.deepEqual(says(200, text), failed, text);
 });
 

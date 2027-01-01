@@ -125,6 +125,19 @@ class ReleaseTest {
       Exchange.error("invalid_request_error"),
       kept
     );
+    Exchange.answered(
+      "usage of nothing, on something that is not a message",
+      200,
+      "{\"model\":\"claude-opus-5-6\"," +
+        "\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}",
+      kept
+    );
+    Exchange.answered(
+      "a message that says it used nothing",
+      200,
+      Exchange.answer(Shell.OPUS, 0, 0),
+      kept
+    );
     // Another model: the higher of its cost and what was set aside.
     Exchange.answered(
       "another model, small",

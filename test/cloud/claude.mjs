@@ -154,7 +154,7 @@ async function signIn({ email, password }) {
   assert.ok(r.ok && r.json?.access_token, "sign-in failed: HTTP " + r.status);
   secrets.add(r.json.access_token);
   secrets.add(r.json.refresh_token);
-  return { bearer: r.json.access_token };
+  return { bearer: r.json.access_token, refresh: r.json.refresh_token };
 }
 async function setOwner(uid) {
   const r = await rpc("admin_set_owner", { p_uid: uid }, admin);
@@ -526,11 +526,61 @@ async function main() {
     },
   );
 
+  await check(
+    "a token kept after signing out moves no money; a refreshed session does",
+    async () => {
+      clear();
+      const calls = [
+        ["claude_state", {}],
+        ["claude_set_budget", { p_budget: 50000000000 }],
+      ];
+      const first = await signIn(A);
+      for (const [fn] of calls)
+        assert.deepEqual(
+          (await rpc(fn, { ...(fn !== "claude_state" && { p_budget: DEFAULT }) }, first)).json,
+          state(0, 0),
+        );
+      const r = await req("/auth/v1/token?grant_type=refresh_token", {
+        method: "POST",
+        body: { refresh_token: first.refresh },
+      });
+      assert.ok(r.ok, "refresh: HTTP " + r.status);
+      const next = { bearer: r.json.access_token };
+      secrets.add(next.bearer);
+      secrets.add(r.json.refresh_token);
+      assert.deepEqual((await rpc("claude_state", {}, next)).json, state(0, 0), "refreshed");
+      assert.equal((await ask(next)).json?.status, "ok", "refreshed");
+      clear();
+      // As the app signs out.
+      const out = await req("/auth/v1/logout?scope=local", { method: "POST", ...next });
+      assert.ok(out.ok, "sign-out: " + brief(out));
+      for (const kept of [first, next]) {
+        // The token itself is still in date and still let in where nothing looks for the session.
+        assert.equal(
+          (await rpc("vault_open", {}, kept)).status,
+          200,
+          "the kept token is otherwise good",
+        );
+        for (const [fn, args] of calls) {
+          const no = await rpc(fn, args, kept);
+          assert.deepEqual([no.status, no.json.code], [401, "PT401"], fn + ": " + brief(no));
+        }
+        assert.equal((await ask(kept)).status, 401);
+      }
+      untouched("a signed-out session");
+      assert.deepEqual(
+        (await rpc("claude_state", {}, asA)).json,
+        state(0, 0),
+        "another session goes on, and the budget is as it was",
+      );
+    },
+  );
+
   // --- what may be asked ----------------------------------------------------------------------
   await check("the request is exactly the three names, one JPEG and this version", async () => {
     clear();
     const good = { model: OPUS, image: JPEG, asked: ASKED };
-    const full = "/9j/" + "A".repeat(MAX_IMAGE - 4);
+    const full = "/9j/" + "A".repeat(MAX_IMAGE - 8) + "/9k=";
     for (const [why, raw, status, body] of [
       ["nothing", "", 400, "bad_request"],
       ["not JSON", "{", 400, "bad_request"],
@@ -540,6 +590,8 @@ async function main() {
       ["another model", JSON.stringify({ ...good, model: "claude-fable-5-2" }), 400, "bad_request"],
       ["not base64", JSON.stringify({ ...good, image: "/9j/ is not base64" }), 400, "bad_request"],
       ["a PNG", JSON.stringify({ ...good, image: "iVBORw0KGgoAAAANSUhEUgAA" }), 400, "bad_request"],
+      ["a JPEG's start alone", JSON.stringify({ ...good, image: "/9j/" }), 400, "bad_request"],
+      ["one cut short", JSON.stringify({ ...good, image: JPEG.slice(0, -8) }), 400, "bad_request"],
       ["another version", JSON.stringify({ ...good, asked: ASKED + 1 }), 409, "version"],
       ["four characters over", JSON.stringify({ ...good, image: full + "AAAA" }), 413, "too_large"],
       [
@@ -623,6 +675,7 @@ async function main() {
       for (const [name, over] of [
         ["no usage", { usage: null }],
         ["a count as text", { usage: { ...usage, input_tokens: "5" } }],
+        ["nothing used", { usage: { ...usage, input_tokens: 0, output_tokens: 0 } }],
       ])
         await exchange(
           name,
@@ -729,6 +782,18 @@ async function main() {
       null,
     );
     await exchange("too long", sends(200, text + " ".repeat(1 << 20)), failed, null);
+    await exchange(
+      "usage of nothing, on something that is not a message",
+      sends(200, `{"model":"${OPUS}","usage":{"input_tokens":0,"output_tokens":0}}`),
+      failed,
+      null,
+    );
+    await exchange(
+      "no reason for stopping",
+      sends(200, changed({ stop_reason: null })),
+      failed,
+      null,
+    );
     await exchange("a page marked as a success", sends(200, "<html>"), failed, null);
   });
   await check("the phone goes away: the answer is still counted at its cost", async () => {
@@ -967,7 +1032,8 @@ async function main() {
       // In the image as text, and so that its own base64 letters can be looked for too.
       const image = Buffer.concat([
         Buffer.from([0xff, 0xd8, 0xff]),
-        Buffer.from(marker.repeat(3)),
+        Buffer.from(marker.repeat(12)),
+        Buffer.from([0xff, 0xd9]),
       ]).toString("base64");
       const traces = [marker, image.slice(4, 40), KEY, KEY.slice(7, 40), asA.bearer.slice(-40)];
       const echo = JSON.stringify({

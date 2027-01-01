@@ -20,6 +20,8 @@ import {
 export const ORIGIN = "https://appassets.androidplatform.net";
 export const ANTHROPIC = "https://api.anthropic.com";
 export const MAX_IMAGE = 5000000;
+// 192 bytes. A photo that a card can be read from is far longer.
+export const MIN_IMAGE = 256;
 // The image, its two neighbours and some white space. Anything longer is not read to the end.
 export const MAX_BODY = MAX_IMAGE + 4096;
 export const MAX_ANSWER = 1 << 20;
@@ -63,8 +65,16 @@ export function checked(text) {
     return bad;
   if (o.asked !== ASKED) return { status: 409, error: "version", asked: ASKED };
   if (o.image.length > MAX_IMAGE) return { status: 413, error: "too_large" };
-  // The first three bytes of every JPEG, FF D8 FF, are exactly these four characters.
-  if (o.image.length % 4 || !o.image.startsWith("/9j/") || !/^[A-Za-z0-9+/]+={0,2}$/.test(o.image))
+  // The first three bytes of every JPEG, FF D8 FF, are exactly these four characters. The last
+  // two, FF D9, are read from the end alone: decoding all of it would take time a worker lacks.
+  // This only turns away what is plainly not a whole JPEG. Anthropic judges the rest.
+  if (
+    o.image.length % 4 ||
+    o.image.length < MIN_IMAGE ||
+    !o.image.startsWith("/9j/") ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(o.image) ||
+    !atob(o.image.slice(-8)).endsWith("\xff\xd9")
+  )
     return bad;
   return { model: o.model, image: o.image };
 }
@@ -123,12 +133,21 @@ function strict(text) {
   }
 }
 
+// An answer of Claude's, as opposed to anything else that came with a success: a complete one
+// says why it stopped.
+const isMessage = (o) =>
+  isObject(o) &&
+  o.type === "message" &&
+  Array.isArray(o.content) &&
+  typeof o.stop_reason === "string" &&
+  o.stop_reason !== "";
+
 // What an answer says it cost, in nano-dollars, or null if that is not clear. If a model
 // answers that was not asked, never less than was set aside.
 export function cost(text, asked, aside) {
   const o = strict(text);
   const usage = o?.usage;
-  if (!isObject(o) || typeof o.model !== "string" || !isObject(usage)) return null;
+  if (!isMessage(o) || typeof o.model !== "string" || !isObject(usage)) return null;
   const count = (name, needed) => {
     const n = usage[name] ?? null;
     if (n === null) return needed ? NaN : 0;
@@ -139,6 +158,8 @@ export function cost(text, asked, aside) {
     written = count("cache_creation_input_tokens", false),
     output = count("output_tokens", true);
   if ([input, read, written, output].some(Number.isNaN)) return null;
+  // A photo and its instructions cannot come to nothing.
+  if (input + read + written < 1) return null;
   let sum = priced(o.model, input + read, written, output);
   if (usage.inference_geo !== "global") sum = inUnitedStates(sum);
   return o.model === asked ? sum : Math.max(sum, aside);
@@ -195,11 +216,10 @@ export function outcome(got, asked, aside) {
       },
     };
   }
-  const spent = cost(got.text, asked, aside);
   const message = parsed(got.text);
-  // Marked as a success, but not an answer of Claude's.
-  if (!isObject(message) || message.type !== "message" || !Array.isArray(message.content))
-    return { cost: spent, say: { status: spent === null ? "failed" : "schema" } };
+  // Marked as a success, but not an answer of Claude's, or not all of one.
+  if (!isMessage(message)) return { cost: null, say: { status: "failed" } };
+  const spent = cost(got.text, asked, aside);
   if (message.stop_reason !== "end_turn")
     return {
       cost: spent,

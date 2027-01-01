@@ -14,7 +14,8 @@ class Exchange {
 
   static String answer(String model, long in, long out) {
     return (
-      "{\"model\":\"" +
+      "{\"type\":\"message\",\"content\":[],\"stop_reason\":\"end_turn\"," +
+      "\"model\":\"" +
       model +
       "\",\"usage\":{\"inference_geo\":\"global\",\"input_tokens\":" +
       in +
