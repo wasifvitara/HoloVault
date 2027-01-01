@@ -27,6 +27,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import java.io.*;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -40,8 +41,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -144,8 +143,8 @@ public class Main extends Activity {
   private boolean shooting;
   private long shotAt = -SCRATCH_MS;
   private AlertDialog question;
-  // Where the owner enters the Anthropic key. Apart from question, which a
-  // script dialog can replace while this is open.
+  // Where the owner enters the Anthropic key or agrees to a higher budget.
+  // Apart from question, which a script dialog can replace while this is open.
   private AlertDialog entry;
   // Whether the activity is on screen, and how often the page has had to be
   // started again lately.
@@ -222,8 +221,7 @@ public class Main extends Activity {
   private final int instance = ++instances;
   private long hapticAt = -HAPTIC_GAP;
 
-  // "Ask Claude". The address is fixed here: the page can only ask for the
-  // beta form of it.
+  // "Ask Claude". The one address, which the page has no say in.
   private static final String CLAUDE = "https://api.anthropic.com/v1/messages";
   private static final String CLAUDE_ALIAS = "claude";
   // An admin key can change the owner's whole Anthropic account, so it is
@@ -243,6 +241,30 @@ public class Main extends Activity {
   private static final long BUDGET_DEFAULT = 5000000000L;
   private static final long BUDGET_MAX = 50000000000L;
   private static final long SPENT_MAX = 1000000000000000L;
+  // Anthropic's prices on 1 January 2027, in nano-dollars a token: input and
+  // output, then the same for a prompt over LONG_PROMPT tokens. These are also
+  // the only models a request may name.
+  private static final Map<String, long[]> PRICES = Map.of(
+    "claude-opus-5-6",
+    new long[] { 4000, 20000, 4000, 20000 },
+    "claude-sonnet-5-6",
+    new long[] { 2000, 10000, 2000, 10000 },
+    "claude-haiku-5-5",
+    new long[] { 100, 500, 500, 2500 }
+  );
+  // For any other model that answers: above everything Anthropic listed then.
+  private static final long[] OTHER_PRICE = { 16000, 80000, 16000, 80000 };
+  private static final long LONG_PROMPT = 100000;
+  // Writing to the cache costs up to this many times the input price.
+  private static final long CACHE_WRITE = 2;
+  // The most one image can come to on these models.
+  private static final long IMAGE_TOKENS = 4784;
+  // Room for what Anthropic adds to a prompt itself, such as its explanation
+  // of the answer's format. It gives no figure for that one. The largest it
+  // gives for a like addition, for tools, is 804.
+  private static final long ADDED_TOKENS = 2048;
+  private static final int MAX_TOKENS = 8192;
+  // No count of tokens is believed above this.
   private static final long TOKENS_MAX = 1000000000L;
   // Apart from io, so a request and an export never wait for each other. It
   // and the two below outlive the activity, as a request in progress does.
@@ -1227,8 +1249,8 @@ public class Main extends Activity {
   }
 
   // "Ask Claude": an optional request to Anthropic under the owner's own key.
-  // The page supplies the body, the version and the betas. It never learns the
-  // key, only whether there is one, and it has no say in where a request goes.
+  // The page supplies the body and the version. It never learns the key, only
+  // whether there is one, and it has no say in where a request goes.
   // Nothing here may put the key, a request or an answer into a log, a toast
   // or an error.
   //   claude:state:<id>             <- claude:state:<id>:<state>
@@ -1253,15 +1275,14 @@ public class Main extends Activity {
       runOnUiThread(() -> enterKey(to, head, has));
     });
     else if (kind.equals("budget")) {
-      // Out of sight nobody can have asked for a change. The answer says so.
-      if (showing() && rest.matches("[0-9]{1,11}")) {
-        long budget = Long.parseLong(rest);
-        if (budget <= BUDGET_MAX) claude()
-          .edit()
-          .putLong("budget", budget)
-          .apply();
+      long budget = rest.matches("[0-9]{1,11}") ? Long.parseLong(rest) : -1;
+      // Not in use, nobody can have asked for a change. The answer says so.
+      if (budget < 0 || budget > BUDGET_MAX || !active()) tellState(to, head);
+      else if (budget > budget(claude())) raiseBudget(to, head, budget);
+      else {
+        claude().edit().putLong("budget", budget).apply();
+        tellState(to, head);
       }
-      tellState(to, head);
     } else if (kind.equals("send")) {
       // The eighth is room for the escapes around the body.
       String refusal = !active()
@@ -1308,7 +1329,7 @@ public class Main extends Activity {
           .put("month", month)
           .put("spent", current ? p.getLong("spent", 0) : 0)
           .put("requests", current ? p.getLong("requests", 0) : 0)
-          .put("budget", p.getLong("budget", BUDGET_DEFAULT));
+          .put("budget", budget(p));
       } catch (JSONException e) {
         // Only for a number that is not finite.
         throw new IllegalStateException();
@@ -1388,14 +1409,9 @@ public class Main extends Activity {
       });
     if (has) builder.setNeutralButton("Remove", (d, w) -> removed[0] = true);
     AlertDialog dialog = builder.create();
-    dialog.setCanceledOnTouchOutside(false);
-    Window window = dialog.getWindow();
-    window.setSoftInputMode(
-      WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
-    );
-    if (!security().getBoolean("screenshots", false)) window.addFlags(
-      WindowManager.LayoutParams.FLAG_SECURE
-    );
+    dialog
+      .getWindow()
+      .setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
     // Replaces the button's own action, which would close the dialog even on
     // something that is not a key.
     Runnable save = () -> {
@@ -1416,12 +1432,55 @@ public class Main extends Activity {
       save.run();
       return true;
     });
-    entry = dialog;
-    dialog.show();
+    showEntry(dialog);
     dialog
       .getButton(DialogInterface.BUTTON_POSITIVE)
       .setOnClickListener(v -> save.run());
     field.requestFocus();
+  }
+
+  private void showEntry(AlertDialog dialog) {
+    dialog.setCanceledOnTouchOutside(false);
+    if (!security().getBoolean("screenshots", false)) dialog
+      .getWindow()
+      .addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    entry = dialog;
+    dialog.show();
+  }
+
+  // The page can lower the budget by itself. Only the owner can raise it, and
+  // here, where the page has no say in what the question is.
+  private void raiseBudget(WebMessagePort to, String head, long budget) {
+    if (entry != null) {
+      tellState(to, head);
+      return;
+    }
+    boolean[] agreed = { false };
+    showEntry(
+      new AlertDialog.Builder(this)
+        .setTitle("Raise the monthly budget?")
+        .setMessage(
+          "Ask Claude could then spend up to " +
+            dollars(budget) +
+            " US dollars a month with your Anthropic key. The budget is now " +
+            dollars(budget(claude())) +
+            "."
+        )
+        .setPositiveButton("Raise", (d, w) -> agreed[0] = true)
+        .setNegativeButton(android.R.string.cancel, null)
+        .setOnDismissListener(d -> {
+          if (entry == d) entry = null;
+          if (agreed[0]) claude().edit().putLong("budget", budget).apply();
+          tellState(to, head);
+        })
+        .create()
+    );
+  }
+
+  // Never rounded: the owner agrees to exactly this.
+  private static String dollars(long nano) {
+    BigDecimal d = BigDecimal.valueOf(nano, 9).stripTrailingZeros();
+    return "$" + (d.scale() < 2 ? d.setScale(2) : d).toPlainString();
   }
 
   // The key that seals the owner's key. It is made in the Android keystore and
@@ -1551,35 +1610,179 @@ public class Main extends Activity {
     Object version = ((JSONObject) o).opt("version");
     Object betas = ((JSONObject) o).opt("betas");
     Object body = ((JSONObject) o).opt("body");
-    String name = "[a-z0-9][a-z0-9._-]{0,63}";
+    // No betas: a request that needed one would stop working when it is
+    // retired, and this app is seldom updated.
     if (
-      !(beta instanceof Boolean) ||
+      !Boolean.FALSE.equals(beta) ||
+      !"".equals(betas) ||
       !(version instanceof String) ||
-      !(betas instanceof String) ||
       !(body instanceof String) ||
-      !((String) version).matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") ||
-      !((String) betas).matches("(" + name + "(, ?" + name + "){0,7})?") ||
-      ((String) body).isEmpty()
+      !((String) version).matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")
     ) return refused("failed");
-    byte[] data = ((String) body).getBytes(StandardCharsets.UTF_8);
+    JSONObject asked = checked((String) body);
+    if (asked == null) return refused("failed");
+    // Written out again from what was checked. The original could hold a name
+    // twice, and be read differently here and at Anthropic.
+    String text = asked.toString();
+    if (text == null) return refused("failed");
+    byte[] data = text.getBytes(StandardCharsets.UTF_8);
     if (data.length > MAX_ASK) return refused("too-large");
     String key = openKey();
     if (key == null) return refused("no-key");
-    if (!affordable()) return refused("budget");
+    long most = most(asked, data.length);
+    if (!affordable(claude(), most)) return refused("budget");
     if (!reachable) return refused("offline");
-    return exchange((Boolean) beta, (String) version, (String) betas, data, key);
+    return exchange(
+      (String) version,
+      data,
+      key,
+      asked.getString("model"),
+      most
+    );
+  }
+
+  // The body as this app sends it, or null for anything else. What is not
+  // known here could cost something not counted here.
+  private static JSONObject checked(String json) throws JSONException {
+    JSONTokener in = new JSONTokener(json);
+    Object o = in.nextValue();
+    if (!(o instanceof JSONObject) || in.nextClean() != 0) return null;
+    JSONObject body = (JSONObject) o;
+    Object tokens = body.opt("max_tokens");
+    Object messages = body.opt("messages");
+    if (
+      !only(
+        body,
+        "model",
+        "max_tokens",
+        "system",
+        "messages",
+        "output_config"
+      ) ||
+      !(body.opt("model") instanceof String) ||
+      !PRICES.containsKey(body.getString("model")) ||
+      !(tokens instanceof Integer) ||
+      (Integer) tokens < 1 ||
+      (Integer) tokens > MAX_TOKENS ||
+      (body.has("system") && !(body.opt("system") instanceof String)) ||
+      (body.has("output_config") && !output(body.opt("output_config"))) ||
+      !(messages instanceof JSONArray) ||
+      ((JSONArray) messages).length() == 0
+    ) return null;
+    for (int j = 0; j < ((JSONArray) messages).length(); j++) {
+      Object m = ((JSONArray) messages).opt(j);
+      if (
+        !(m instanceof JSONObject) ||
+        !only((JSONObject) m, "role", "content") ||
+        !"user".equals(((JSONObject) m).opt("role"))
+      ) return null;
+      Object content = ((JSONObject) m).opt("content");
+      if (content instanceof String) continue;
+      if (!(content instanceof JSONArray)) return null;
+      for (int k = 0; k < ((JSONArray) content).length(); k++) if (
+        !block(((JSONArray) content).opt(k))
+      ) return null;
+    }
+    return body;
+  }
+
+  private static boolean only(JSONObject o, String... names) {
+    List<String> allowed = Arrays.asList(names);
+    for (Iterator<String> i = o.keys(); i.hasNext(); ) if (
+      !allowed.contains(i.next())
+    ) return false;
+    return true;
+  }
+
+  private static boolean output(Object o) {
+    if (!(o instanceof JSONObject)) return false;
+    JSONObject config = (JSONObject) o;
+    Object format = config.opt("format");
+    return (
+      only(config, "effort", "format") &&
+      (!config.has("effort") || config.opt("effort") instanceof String) &&
+      (!config.has("format") ||
+        (format instanceof JSONObject &&
+          only((JSONObject) format, "type", "schema") &&
+          "json_schema".equals(((JSONObject) format).opt("type")) &&
+          ((JSONObject) format).opt("schema") instanceof JSONObject))
+    );
+  }
+
+  // Text, or an image sent whole. A link or a document has no limit that can
+  // be worked out here.
+  private static boolean block(Object o) {
+    if (!(o instanceof JSONObject)) return false;
+    JSONObject b = (JSONObject) o;
+    if ("text".equals(b.opt("type"))) return (
+      only(b, "type", "text") && b.opt("text") instanceof String
+    );
+    Object source = b.opt("source");
+    return (
+      "image".equals(b.opt("type")) &&
+      only(b, "type", "source") &&
+      source instanceof JSONObject &&
+      only((JSONObject) source, "type", "media_type", "data") &&
+      "base64".equals(((JSONObject) source).opt("type")) &&
+      ((JSONObject) source).opt("media_type") instanceof String &&
+      ((JSONObject) source).opt("data") instanceof String
+    );
+  }
+
+  // The most a checked request of this many bytes can cost. Text is never
+  // more than a token a byte, and an image has a limit of its own.
+  private static long most(JSONObject body, int bytes) throws JSONException {
+    long in = bytes + ADDED_TOKENS;
+    JSONArray messages = body.getJSONArray("messages");
+    for (int j = 0; j < messages.length(); j++) {
+      JSONArray blocks = messages.getJSONObject(j).optJSONArray("content");
+      for (int k = 0; blocks != null && k < blocks.length(); k++) {
+        JSONObject source = blocks.getJSONObject(k).optJSONObject("source");
+        if (source != null) in +=
+          IMAGE_TOKENS - JSONObject.quote(source.getString("data")).length();
+      }
+    }
+    return inUnitedStates(
+      priced(body.getString("model"), in, 0, body.getInt("max_tokens"))
+    );
+  }
+
+  // A workspace can be set to run only there, which costs a tenth more.
+  private static long inUnitedStates(long cost) {
+    return cost + (cost + 9) / 10;
+  }
+
+  private static long priced(String model, long in, long written, long out) {
+    long[] price = PRICES.getOrDefault(model, OTHER_PRICE);
+    int tier = in + written > LONG_PROMPT ? 2 : 0;
+    return (in + written * CACHE_WRITE) * price[tier] + out * price[tier + 1];
+  }
+
+  // What came back, or why nothing did.
+  private static class Reply {
+
+    String refusal;
+    int status;
+    String body;
+
+    Reply(String refusal) {
+      this.refusal = refusal;
+    }
+
+    Reply(int status, String body) {
+      this.status = status;
+      this.body = body;
+    }
   }
 
   private String exchange(
-    boolean beta,
     String version,
-    String betas,
     byte[] data,
-    String key
+    String key,
+    String model,
+    long most
   ) throws Exception {
-    HttpsURLConnection c = (HttpsURLConnection) URI.create(
-      beta ? CLAUDE + "?beta=true" : CLAUDE
-    )
+    HttpsURLConnection c = (HttpsURLConnection) URI.create(CLAUDE)
       .toURL()
       .openConnection();
     // Closing a connection can touch the network, so not on the UI thread.
@@ -1601,49 +1804,73 @@ public class Main extends Activity {
       // The default names the phone's model and build.
       c.setRequestProperty("User-Agent", "HoloVault");
       c.setRequestProperty("anthropic-version", version);
-      if (!betas.isEmpty()) c.setRequestProperty("anthropic-beta", betas);
       c.setRequestProperty("x-api-key", key);
-      try {
-        c.connect();
-      } catch (SSLException e) {
-        return refused("failed");
-      } catch (IOException e) {
-        // The body has not been sent.
-        return refused("offline");
-      }
-      try (OutputStream out = c.getOutputStream()) {
-        out.write(data);
-      }
-      int status = c.getResponseCode();
-      if (status < 100) return refused("failed");
-      ByteArrayOutputStream got = new ByteArrayOutputStream();
-      boolean whole = false;
-      try (
-        InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream()
-      ) {
-        byte[] buffer = new byte[16384];
-        int n = 0;
-        while (
-          in != null && got.size() <= MAX_ANSWER && (n = in.read(buffer)) != -1
-        ) got.write(buffer, 0, n);
-        whole = got.size() <= MAX_ANSWER;
-      } catch (IOException e) {}
-      String text = new String(got.toByteArray(), StandardCharsets.UTF_8);
-      // Before anything can fail: even a broken answer was paid for.
-      if (status == 200) count(cost(text));
-      if (!whole) return refused("failed");
+      Reply r = converse(c, claude(), data, model, most);
+      if (r.refusal != null) return refused(r.refusal);
       return new JSONObject()
-        .put("status", status)
+        .put("status", r.status)
         .put("requestId", header(c, "request-id"))
         .put("retryAfter", header(c, "retry-after"))
         // Nothing should repeat the key. This holds even if something did.
-        .put("body", text.replace(key, ""))
+        .put("body", r.body.replace(key, ""))
         .put("state", claudeState())
         .toString();
     } finally {
       main.removeCallbacks(late);
       c.disconnect();
     }
+  }
+
+  // The most it can cost is on disk before the body goes out. Only an answer
+  // that says what it did cost, or that it was turned away, takes its place.
+  // Whatever else happens, the end of the process included, that figure stays.
+  private static Reply converse(
+    HttpsURLConnection c,
+    SharedPreferences p,
+    byte[] data,
+    String model,
+    long most
+  ) {
+    try {
+      c.connect();
+    } catch (SSLException e) {
+      return new Reply("failed");
+    } catch (IOException e) {
+      // The body has not been sent.
+      return new Reply("offline");
+    }
+    String month = YearMonth.now().toString();
+    String refusal = setAside(p, month, most);
+    if (refusal != null) return new Reply(refusal);
+    ByteArrayOutputStream got = new ByteArrayOutputStream();
+    int status;
+    try {
+      try (OutputStream out = c.getOutputStream()) {
+        out.write(data);
+      }
+      status = c.getResponseCode();
+      if (status < 100) return new Reply("failed");
+      try (
+        InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream()
+      ) {
+        byte[] buffer = new byte[16384];
+        for (int n; in != null && (n = in.read(buffer)) != -1; ) {
+          got.write(buffer, 0, n);
+          if (got.size() > MAX_ANSWER) return new Reply("failed");
+        }
+      }
+    } catch (IOException e) {
+      return new Reply("failed");
+    }
+    String text = new String(got.toByteArray(), StandardCharsets.UTF_8);
+    long cost =
+      status == 200
+        ? cost(text, model, most)
+        : status >= 400 && status < 500 && turnedAway(text)
+          ? 0
+          : -1;
+    if (cost >= 0) settle(p, month, most, cost);
+    return new Reply(status, text);
   }
 
   // Empty unless it is as short and plain as these two always are.
@@ -1656,83 +1883,113 @@ public class Main extends Activity {
       : "";
   }
 
-  private boolean affordable() {
+  private static long budget(SharedPreferences p) {
+    return p.getLong("budget", BUDGET_DEFAULT);
+  }
+
+  private static long spent(SharedPreferences p, String month) {
+    return month.equals(p.getString("month", null)) ? p.getLong("spent", 0) : 0;
+  }
+
+  private static boolean affordable(SharedPreferences p, long most) {
     synchronized (claudeStore) {
-      SharedPreferences p = claude();
-      boolean current = YearMonth.now()
-        .toString()
-        .equals(p.getString("month", null));
-      return (
-        (current ? p.getLong("spent", 0) : 0) <
-        p.getLong("budget", BUDGET_DEFAULT)
-      );
+      return spent(p, YearMonth.now().toString()) + most <= budget(p);
     }
   }
 
-  // Waits for the disk: the process may end at any time.
-  private void count(long cost) {
+  // Counts a request about to be sent at the most it can cost. Returns why it
+  // may not be sent, or null. Waits for the disk: if that fails, so does this.
+  private static String setAside(SharedPreferences p, String month, long most) {
     synchronized (claudeStore) {
-      SharedPreferences p = claude();
-      String month = YearMonth.now().toString();
-      boolean current = month.equals(p.getString("month", null));
-      p
+      long total = spent(p, month) + most;
+      if (total > budget(p)) return "budget";
+      long requests = month.equals(p.getString("month", null))
+        ? p.getLong("requests", 0)
+        : 0;
+      return p
         .edit()
         .putString("month", month)
+        .putLong("spent", total)
+        .putLong("requests", requests + 1)
+        .commit()
+        ? null
+        : "failed";
+    }
+  }
+
+  // Puts the real cost in place of what was set aside. If another month has
+  // begun since, the one it belonged to is no longer kept.
+  private static void settle(
+    SharedPreferences p,
+    String month,
+    long most,
+    long cost
+  ) {
+    synchronized (claudeStore) {
+      if (!month.equals(p.getString("month", null))) return;
+      p
+        .edit()
         .putLong(
           "spent",
-          Math.min(SPENT_MAX, (current ? p.getLong("spent", 0) : 0) + cost)
+          Math.min(SPENT_MAX, Math.max(0, spent(p, month) - most) + cost)
         )
-        .putLong("requests", (current ? p.getLong("requests", 0) : 0) + 1)
         .commit();
     }
   }
 
-  // In nano-dollars, at Anthropic's prices of 1 January 2027. An unknown model
-  // is charged at more than any of these.
-  private static long cost(String text) {
-    String model = "";
-    long in = 0,
-      out = 0;
+  // Anthropic's own word that it rejected a request, which it does before any
+  // model runs. A page from something in between does not count, nor does a
+  // server error or a timeout: either could follow work that is charged for.
+  private static boolean turnedAway(String text) {
     try {
-      JSONObject o = new JSONObject(text);
-      model = o.optString("model");
-      JSONObject usage = o.optJSONObject("usage");
-      if (usage != null) {
-        in =
-          tokens(usage.optLong("input_tokens")) +
-          tokens(usage.optLong("cache_creation_input_tokens")) +
-          tokens(usage.optLong("cache_read_input_tokens"));
-        out = tokens(usage.optLong("output_tokens"));
-      }
+      JSONTokener in = new JSONTokener(text);
+      Object o = in.nextValue();
+      if (!(o instanceof JSONObject) || in.nextClean() != 0) return false;
+      JSONObject error = ((JSONObject) o).optJSONObject("error");
+      return (
+        "error".equals(((JSONObject) o).opt("type")) &&
+        error != null &&
+        error.opt("type") instanceof String &&
+        !"timeout_error".equals(error.opt("type"))
+      );
     } catch (JSONException | StackOverflowError e) {
-      // Cut short or not JSON, so take what can still be made out.
-      Matcher m = Pattern.compile(
-        "\"model\"\\s*:\\s*\"([A-Za-z0-9._-]{1,100})\""
-      ).matcher(text);
-      if (m.find()) model = m.group(1);
-      in =
-        largest(text, "input_tokens") +
-        largest(text, "cache_creation_input_tokens") +
-        largest(text, "cache_read_input_tokens");
-      out = largest(text, "output_tokens");
+      return false;
     }
-    if (model.startsWith("claude-opus-")) return in * 4000 + out * 20000;
-    if (model.startsWith("claude-sonnet-")) return in * 2000 + out * 10000;
-    if (model.startsWith("claude-haiku-")) return in * 100 + out * 500;
-    return in * 8000 + out * 40000;
   }
 
-  private static long largest(String text, String name) {
-    Matcher m = Pattern.compile(
-      "\"" + name + "\"\\s*:\\s*([0-9]{1,12})"
-    ).matcher(text);
-    long most = 0;
-    while (m.find()) most = Math.max(most, Long.parseLong(m.group(1)));
-    return tokens(most);
+  // What an answer says it cost, in nano-dollars, or -1 if that is not clear.
+  // If a model answers that was not asked, never less than was set aside.
+  private static long cost(String text, String asked, long most) {
+    try {
+      JSONTokener json = new JSONTokener(text);
+      Object o = json.nextValue();
+      if (!(o instanceof JSONObject) || json.nextClean() != 0) return -1;
+      Object model = ((JSONObject) o).opt("model");
+      JSONObject usage = ((JSONObject) o).optJSONObject("usage");
+      if (!(model instanceof String) || usage == null) return -1;
+      long in = tokens(usage, "input_tokens", true);
+      long read = tokens(usage, "cache_read_input_tokens", false);
+      long written = tokens(usage, "cache_creation_input_tokens", false);
+      long out = tokens(usage, "output_tokens", true);
+      if (in < 0 || read < 0 || written < 0 || out < 0) return -1;
+      long cost = priced((String) model, in + read, written, out);
+      Object where = usage.opt("inference_geo");
+      if (
+        where != null && where != JSONObject.NULL && !"global".equals(where)
+      ) cost = inUnitedStates(cost);
+      return model.equals(asked) ? cost : Math.max(cost, most);
+    } catch (JSONException | StackOverflowError e) {
+      return -1;
+    }
   }
 
-  private static long tokens(long n) {
-    return Math.max(0, Math.min(TOKENS_MAX, n));
+  // -1 for anything but a believable whole number.
+  private static long tokens(JSONObject usage, String name, boolean needed) {
+    if (usage.isNull(name)) return needed ? -1 : 0;
+    Object n = usage.opt(name);
+    if (!(n instanceof Integer || n instanceof Long)) return -1;
+    long v = ((Number) n).longValue();
+    return v < 0 || v > TOKENS_MAX ? -1 : v;
   }
 
   // Protocol: see src/native.js.
