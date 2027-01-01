@@ -8,6 +8,7 @@ import {
   asRead,
   boxesFor,
   certain,
+  doubtsIn,
   openIndex,
   parse,
   rank,
@@ -19,12 +20,14 @@ function match({ own, reading, told }) {
     boxes = boxesFor(own, parsed, told),
     { n, sure, heard, claudeName, claudeNumber } = asRead(boxes),
     name = boxes.name.replace(/#/g, " ").trim(),
-    { best, kind, tied } = rank({ name, sure, number: n, heard }, cards);
+    { best, kind, tied } = rank({ name, sure, number: n, heard }, cards),
+    doubts = doubtsIn(boxes);
   return {
     best,
     kind,
     tied,
-    certain: certain({ best, kind, tied }),
+    doubts,
+    certain: certain({ best, kind, tied }, doubts),
     name,
     number: n?.text || "",
     // Whose words they are: "claude", "owner", "phone" or "".

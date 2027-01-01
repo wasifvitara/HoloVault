@@ -12,7 +12,7 @@ import {
 } from "./claude.js";
 import { MAX_TOKENS } from "../supabase/functions/_shared/card.js";
 
-const client = (timeout) =>
+const client = (timeout, wanted) =>
   new Anthropic({
     // Not a key. The Android shell holds the real one and adds it to the request.
     apiKey: "held-by-the-android-shell",
@@ -20,7 +20,7 @@ const client = (timeout) =>
     // code. This page has no key to read, and the SDK cannot reach the network
     // from it: every request goes to the shell through `carry`.
     dangerouslyAllowBrowser: true,
-    fetch: carry,
+    fetch: (url, init) => carry(url, init, wanted),
     baseURL: "https://api.anthropic.com",
     // A retry would be another charge. The owner can tap again.
     maxRetries: 0,
@@ -64,7 +64,7 @@ function meaning(e) {
   return "schema";
 }
 
-export async function read(model, data, timeout) {
+export async function read(model, data, timeout, wanted) {
   const params = {
     model,
     // Thinking counts too. Ample for an answer of about 50 tokens, and the shell
@@ -91,7 +91,7 @@ export async function read(model, data, timeout) {
     // declines: it is a beta, and the owner updates this app rarely, so the day
     // that beta is retired every photo would fail. Decided with that trade-off in
     // view. A photo that is declined is simply said to be.
-    m = await client(timeout).messages.parse(params);
+    m = await client(timeout, wanted).messages.parse(params);
   } catch (e) {
     // Only an answer from Anthropic has a status: the shell's refusals do not.
     const theirs = e instanceof Anthropic.APIError && e.status;

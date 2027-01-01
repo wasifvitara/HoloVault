@@ -24,7 +24,7 @@ const ENDED = new Set([
 ]);
 
 // code: offline | signed-out | not-owner | rate-limited | asleep | payment |
-//       server | bad-request | credentials | other-account | aborted
+//       server | bad-request | credentials | other-account | aborted | unwanted
 // `status` is the effective HTTP status; `detail` is the server's own code, or
 // "late" when it was the time limit that ended the wait. `path` is the request that
 // failed, which need not be the one asked for: a renewal may come first. On a 401,
@@ -105,8 +105,10 @@ function classify(status, body, headers, path) {
 }
 
 // signal: once aborted, nothing further is sent, not even a retry.
-async function send(path, { method = "POST", token, json, bytes, ms = 20000, signal } = {}) {
+// wanted: asked just before each attempt. False and that one is not made.
+async function send(path, { method = "POST", token, json, bytes, ms = 20000, signal, wanted } = {}) {
   if (signal?.aborted) throw new CloudError("aborted");
+  if (wanted && !wanted()) throw new CloudError("unwanted");
   const headers = { apikey: CLOUD.key };
   if (token) headers.authorization = "Bearer " + token;
   if (bytes) headers["content-type"] = "application/octet-stream";
@@ -314,8 +316,8 @@ export const rpc = async (name, args = {}, signal) =>
 // One photo to the owner's own function, which asks Claude (src/claudeserver.js). It
 // can take minutes, and it can cost money: the only repeat is the one in `authed`,
 // after a 401, which the server answers before it does anything.
-export const askClaude = async (body) =>
-  parse(await authed("/functions/v1/ask-claude", { json: body, ms: 240000 }, [401]));
+export const askClaude = async (body, wanted) =>
+  parse(await authed("/functions/v1/ask-claude", { json: body, ms: 240000, wanted }, [401]));
 
 const store = (path, options) => authed("/storage/v1/object" + path, options, [401, 403]);
 const at = (path) => "/vault/" + path.split("/").map(encodeURIComponent).join("/");

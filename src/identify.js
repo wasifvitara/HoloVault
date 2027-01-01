@@ -723,10 +723,36 @@ export function asRead({ name, ownName, number, ownNumber, parsed, told }) {
         : "",
   };
 }
+// The different readings of the number: not the same digits with a stray letter.
+export const readingsOf = (numbers) =>
+  numbers.filter((x, k) => !k || !x.digits || x.digits !== numbers[0].digits);
+// What makes the words in the boxes doubtful, whatever card they fit. The panel says
+// the same beside each box.
+export function doubtsIn(boxes) {
+  const { claudeName, claudeNumber } = asRead(boxes),
+    { ownNumber, parsed, told } = boxes,
+    numbers = ownNumber ? [] : readingsOf(parsed.numbers),
+    out = [];
+  if (numbers.length > 1)
+    out.push(
+      "The number was read as " +
+        numbers
+          .slice(0, 3)
+          .map((x) => x.text)
+          .join(" or "),
+    );
+  if ((claudeName || claudeNumber) && told.confidence !== "high")
+    out.push("Claude’s confidence in this is " + told.confidence);
+  return out;
+}
 // Whether rank() left nothing to check: one printing, on both the name and the
-// number, and no piece of evidence that the panel would show in amber.
-export const certain = ({ best, kind, tied }) =>
-  kind === "number" && tied === 1 && best.evidence.every((e) => e.ok);
+// number, no piece of evidence that the panel would show in amber, and no doubt about
+// the words themselves.
+export const certain = ({ best, kind, tied }, doubts) =>
+  kind === "number" &&
+  tied === 1 &&
+  !doubts.length &&
+  best.evidence.every((e) => e.ok);
 // What choosing a printing changes about an item, and all that it changes.
 export const printing = (c) => ({
   ref: c.id,

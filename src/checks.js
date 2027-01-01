@@ -4,9 +4,10 @@
 //        method measures the photo again, and is stored even for a photo that
 //        is not saved yet, since saving does not change a photo's id.
 // and what Claude read from a photo, one answer for each model that was asked:
-//   { id: "c:" + photo id, v, answers: { [model]: reading } }
+//   { id: "c:" + photo id, v, answers: { [model]: reading }, failed: { [model]: code } }
+// failed   why a photo that was sent, and may have been charged, gave no answer
 import { useEffect, useRef, useState } from "react";
-import { db } from "./data";
+import { db, inTurn } from "./data";
 import { METHOD, idle, measureBlob } from "./quality";
 
 export const checkId = (photo) => "q:" + photo;
@@ -47,17 +48,28 @@ const merge = (photo, fields) =>
 // An answer from Claude was paid for, so it is stored at once, even for a photo
 // that is not saved yet. If that photo is discarded, the next start's sweep takes
 // the answer too. `v` is the version of the instructions: others do not count.
-// Null if there is none. Rejects if that cannot be found out, which is not the same.
-export async function paidAnswer(photo, model, v) {
+// Resolves with { answers, failed }. Rejects if they cannot be looked up, which is not
+// the same as there being none.
+export async function paidAnswers(photo, v) {
   const row = await db.checks.get("c:" + photo);
-  return (row?.v === v && row.answers?.[model]) || null;
+  const { answers = {}, failed = {} } = (row?.v === v && row) || {};
+  return { answers, failed };
 }
-export const keepAnswer = (photo, model, v, reading) =>
+// Stores what came of sending a photo to a model, in place of what was there for it:
+// { reading }, { code }, or neither when nothing was sent after all.
+export const keepOutcome = (photo, model, v, { reading, code }) =>
   db.transaction("rw", db.checks, async () => {
-    const id = "c:" + photo,
-      row = await db.checks.get(id);
-    const answers = { ...(row?.v === v && row.answers), [model]: reading };
-    await db.checks.put({ id, v, answers });
+    const { answers, failed } = await paidAnswers(photo, v);
+    const { [model]: _, ...others } = failed;
+    if (code) others[model] = code;
+    const known = reading || Object.keys({ ...answers, ...others }).length;
+    if (!known) return db.checks.delete("c:" + photo);
+    await db.checks.put({
+      id: "c:" + photo,
+      v,
+      answers: reading ? { ...answers, [model]: reading } : answers,
+      ...(Object.keys(others).length && { failed: others }),
+    });
   });
 
 // The issues to show for one photo of an item, { id, blob, row? }: none if it
@@ -67,7 +79,7 @@ async function issuesOf(p) {
   if (have?.kept) return [];
   if (have?.v === METHOD) return have.issues;
   await idle();
-  const found = await measureBlob(p.blob);
+  const found = await inTurn(() => measureBlob(p.blob));
   if (!found) return [];
   if (p.row) await merge(p.id, found).catch(() => {});
   return found.issues;

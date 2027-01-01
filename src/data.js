@@ -432,7 +432,7 @@ export async function refresh(ids) {
 // minute it is stopped, wherever it has got to, and `slow` is set on the error.
 // wanted: asked once more just before the worker starts.
 // reuse: starting a worker takes about as long as reading a card does, so after a
-// success it is kept for a moment, for the next call that says the same.
+// success it is kept for a moment if this says so, for whoever reads next.
 const LIMIT = 60000;
 const SPARE = 5000,
   // Its memory only ever grows, so none is used for ever.
@@ -443,7 +443,7 @@ export function endReader() {
   spare?.thread.terminate();
   spare = null;
 }
-async function ocr(work, wanted = () => true, reuse = false) {
+async function ocr(work, wanted = () => true, reuse = () => false) {
   let thread, timer, kit;
   const stopped = new Promise((_, no) => {
     timer = setTimeout(
@@ -456,7 +456,7 @@ async function ocr(work, wanted = () => true, reuse = false) {
     const { createWorker } = await import("tesseract.js");
     if (over || !wanted())
       throw Object.assign(Error("No longer wanted"), { closed: true });
-    if (reuse && spare) {
+    if (spare) {
       kit = spare;
       spare = null;
       clearTimeout(kit.timer);
@@ -503,32 +503,45 @@ async function ocr(work, wanted = () => true, reuse = false) {
   } finally {
     over = true;
     clearTimeout(timer);
-    if (good && reuse && !spare && ++kit.uses < USES) {
+    if (good && !spare && ++kit.uses < USES && reuse()) {
       spare = kit;
       kit.broken.catch(() => spare === kit && endReader());
       kit.timer = setTimeout(endReader, SPARE);
     } else thread?.terminate();
   }
 }
+// One photo is decoded and read at a time, whoever asks: the next waits its turn.
+let line = Promise.resolve();
+export const inTurn = (run) => {
+  const mine = line.then(run);
+  line = mine.catch(() => {});
+  return mine;
+};
 export const readPhoto = (photo) =>
-  ocr(async (worker) => {
-    await worker.setParameters({ tessedit_pageseg_mode: "11" });
-    return (await worker.recognize(photo)).data.text;
-  });
+  inTurn(() =>
+    ocr(async (worker) => {
+      await worker.setParameters({ tessedit_pageseg_mode: "11" });
+      return (await worker.recognize(photo)).data.text;
+    }),
+  );
 // ---- Reading a card -----------------------------------------------------
 // Resolves with { name: [text], number: [text], whole, width, height }, one text
 // per band. `enough(result)` says whether the bands gave something; if not, the
 // whole photo is read too, since the card may not fill the frame.
 // going: asked between the steps. Once it says no, the error has `closed` set.
-export async function readCard(
+// reuse: see above.
+export const readCard = (...args) => inTurn(() => readNow(...args));
+async function readNow(
   photo,
   enough,
   wanted,
-  { going = () => true, reuse = false } = {},
+  { going = () => true, reuse } = {},
 ) {
   const check = () => {
     if (!going()) throw Object.assign(Error("No longer wanted"), { closed: true });
   };
+  // It may have waited a while for its turn.
+  if (!wanted()) throw Object.assign(Error("No longer wanted"), { closed: true });
   const img = await createImageBitmap(photo);
   try {
     return await ocr(async (worker) => {

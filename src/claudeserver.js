@@ -197,7 +197,9 @@ const UNSURE = ["failed", "late", "trouble", "odd"];
 
 // Sends one prepared JPEG and resolves with the reading. Rejects with a ClaudeError
 // whose code starts with "server:".
-export async function askServer(model, jpeg) {
+// wanted   asked at the last moment, and again before the repeat after a 401: false
+//          and nothing leaves
+export async function askServer(model, jpeg, { wanted } = {}) {
   const no = (code, cause, said) =>
     new ClaudeError("server:" + code, cause, said);
   if (navigator.onLine === false) throw no("offline");
@@ -205,9 +207,12 @@ export async function askServer(model, jpeg) {
   const recount = () => void loadTotals().catch(() => {});
   let r;
   try {
-    r = await call((cloud) => cloud.askClaude({ model, image, asked: ASKED }));
+    r = await call((cloud) =>
+      cloud.askClaude({ model, image, asked: ASKED }, wanted),
+    );
   } catch (e) {
-    if (e?.code === "unloaded") throw new ClaudeError("unloaded", e);
+    if (["unloaded", "unwanted"].includes(e?.code))
+      throw new ClaudeError(e.code, e);
     const code = meaning(e);
     if (UNSURE.includes(code)) recount();
     throw no(code, e);

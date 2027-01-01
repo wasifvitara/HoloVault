@@ -7,6 +7,7 @@ import {
   asRead,
   boxesFor,
   certain,
+  doubtsIn,
   finishes,
   finishIn,
   guessName,
@@ -565,12 +566,31 @@ ok("a name the app made up is not the owner's", () => {
 ok("certain is one printing with nothing left to check", () => {
   const yes = { ok: true, text: "" },
     best = (...evidence) => ({ kind: "number", tied: 1, best: { evidence } });
-  assert.equal(certain(best(yes, yes)), true);
-  assert.equal(certain(best(yes, { ok: false, text: "" })), false);
-  assert.equal(certain({ ...best(yes), tied: 2 }), false);
-  assert.equal(certain({ ...best(yes), kind: "loose" }), false);
-  assert.equal(certain({ ...best(yes), kind: "name" }), false);
-  assert.equal(certain({ best: null, kind: "", tied: 0 }), false);
+  assert.equal(certain(best(yes, yes), []), true);
+  assert.equal(certain(best(yes, yes), ["a doubt"]), false);
+  assert.equal(certain(best(yes, { ok: false, text: "" }), []), false);
+  assert.equal(certain({ ...best(yes), tied: 2 }, []), false);
+  assert.equal(certain({ ...best(yes), kind: "loose" }, []), false);
+  assert.equal(certain({ ...best(yes), kind: "name" }, []), false);
+  assert.equal(certain({ best: null, kind: "", tied: 0 }, []), false);
+});
+ok("a second reading of the number, or a Claude that is not sure, is a doubt", () => {
+  const two = [
+    { text: "025/165", digits: "025/165" },
+    { text: "173/165", digits: "173/165" },
+  ];
+  const parsed = (numbers) => ({ name: "Pikachu", from: "known", exact: true, read: "Pikachu", numbers });
+  const told = (confidence, more) => ({ name: "Pikachu", number: "025/165", confidence, ...more });
+  const doubts = (...a) => doubtsIn(boxesFor(...a));
+  assert.deepEqual(doubts("", parsed(two.slice(0, 1)), null), []);
+  assert.deepEqual(doubts("", parsed(two), null), ["The number was read as 025/165 or 173/165"]);
+  // The same digits with a stray letter are one reading.
+  assert.deepEqual(doubts("", parsed([two[0], { text: "G025/165", digits: "025/165" }]), null), []);
+  assert.deepEqual(doubts("", parsed(two), told("high")), []);
+  for (const c of ["medium", "low"])
+    assert.deepEqual(doubts("", parsed([]), told(c)), ["Claude’s confidence in this is " + c]);
+  // Not when nothing of Claude's is used.
+  assert.deepEqual(doubts("Pikachu", parsed([]), told("low", { name: "Mew", number: "" })), []);
 });
 ok("the owner's name comes first, then Claude's reading, then the phone's", () => {
   const parsed = { name: "Mew", from: "known", exact: false, read: "Mevv", numbers: [{ text: "60/64", number: "60" }] },

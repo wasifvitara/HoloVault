@@ -18,7 +18,7 @@ import { backupBusy } from "./backup";
 import { appInUse, onCamera, onResume } from "./camera.js";
 import { READING } from "./bands.js";
 import { explain, meansFor } from "./claude.js";
-import { failureOf, known, send, underWay } from "./ask.js";
+import { knownByAny, send, spentOn, underWay } from "./ask.js";
 import { ownName, printing } from "./identify.js";
 import { inApp } from "./native";
 import { loadRaw, readingOf } from "./reading.js";
@@ -58,7 +58,7 @@ const madeFrom = (i) => i.photoIds[0] + "\n" + ownName(i.name);
 // By item id, kept between two visits so that coming back from the single-card panel
 // shows the list as it was: { from, photo, read, told, unchecked, found }
 //   read    "no" | "yes" | "failed" | "absent" (the photo is not on this phone)
-//   told    Claude's kept answer, or null
+//   told    Claude's kept answer, whichever model gave it, or null
 //   found   the answer of match.worker.js, or null while it is being worked out
 const cards = new Map();
 // Full cards fetched for their pictures, by catalogue id. null: there is none to show.
@@ -188,7 +188,7 @@ export function openMany(saved) {
           told = await Promise.all(
             some.map((i) =>
               mine
-                ? known({ id: i.photoIds[0] }, mine.model.id).catch(
+                ? knownByAny({ id: i.photoIds[0] }, mine.model.id).catch(
                     () => undefined,
                   )
                 : null,
@@ -221,7 +221,7 @@ export function openMany(saved) {
           cards.set(i.id, next);
           if (!next.found && (reading || next.told)) match(i.id, reading);
           // Sent from the single-card panel, and not answered yet.
-          const coming = mine && underWay({ id: next.photo }, mine.model.id);
+          const coming = mine && underWay({ id: next.photo });
           coming?.then(
             (r) => answered(i.id, next.photo, r),
             () => tell(),
@@ -271,9 +271,11 @@ export function openMany(saved) {
           out = null;
         try {
           const row = await db.photos.get(photo);
+          // Any of these can have changed while that was fetched.
+          if (paused || closed || away() || backupBusy()) continue;
           if (!row?.blob) read = "absent";
           else {
-            user = { current: !closed && !away(), gone: false };
+            user = { current: true, gone: false };
             out = await readingOf({ id: photo, blob: row.blob }, user, {
               reuse: true,
             });
@@ -301,29 +303,33 @@ export function openMany(saved) {
   }
 
   // ---- Claude ----------------------------------------------------------------------------
-  // What the phone could not settle and nobody has asked about: the photos that would
-  // be sent. One that may have been charged, or that Claude could not read, is left to
-  // the owner.
-  const sendable = (i) => {
-    const c = cards.get(i.id);
-    if (!asks || !c?.found || c.from !== madeFrom(i) || c.found.certain)
-      return false;
-    if (c.told || c.unchecked || !["yes", "failed"].includes(c.read))
-      return false;
-    const photo = { id: c.photo },
-      was = failureOf(photo, asks.model.id);
+  // Still worth sending: the phone could not settle it, and no model has answered.
+  const open = (i) => {
+    const c = i && cards.get(i.id);
     return (
-      !underWay(photo, asks.model.id) &&
-      (!was || ["stop", "wait"].includes(meansFor(was.code)))
+      !!asks &&
+      !!c?.found &&
+      c.from === madeFrom(i) &&
+      !c.found.certain &&
+      !c.told &&
+      !c.unchecked &&
+      ["yes", "failed"].includes(c.read)
     );
   };
-  // ids: exactly those the owner was shown the number and the cost of.
-  async function ask(ids) {
+  // The photos that would be sent. One that may have been charged already, or that
+  // Claude could not read, is left to the owner, on its own.
+  const sendable = (i) =>
+    open(i) &&
+    !underWay({ id: i.photoIds[0] }) &&
+    !spentOn({ id: i.photoIds[0] });
+  // list: [{ id, photo }], exactly those the owner was shown the number and the cost
+  // of. A photo that has taken the place of one of them since is not.
+  async function ask(list) {
     if (claude?.on || !asks) return;
     const { server, model } = asks;
     claude = {
       on: true,
-      total: ids.length,
+      total: list.length,
       done: 0,
       waiting: "",
       stopping: false,
@@ -337,7 +343,11 @@ export function openMany(saved) {
     say({});
     let misses = 0;
     // True once there is no more to be done about this photo, false if it stopped.
-    const one = async (id) => {
+    const one = async ({ id, photo }) => {
+      const now = () =>
+        queue.find((x) => x.id === id && x.photoIds[0] === photo);
+      // At the moment it would leave.
+      const wanted = () => !over() && !away() && !backupBusy() && open(now());
       for (let tries = 0; ;) {
         while (!over() && (away() || backupBusy())) {
           say({ waiting: away() ? "away" : "backup" });
@@ -346,9 +356,8 @@ export function openMany(saved) {
         if (over()) return false;
         say({ waiting: "" });
         // Confirmed, edited, deleted or answered since he tapped: not sent.
-        const i = queue.find((x) => x.id === id);
+        const i = now();
         if (!i || !sendable(i)) return true;
-        const photo = i.photoIds[0];
         try {
           const row = await db.photos.get(photo);
           if (over()) return false;
@@ -358,13 +367,16 @@ export function openMany(saved) {
             { id: photo, blob: row.blob },
             model.id,
             server,
+            wanted,
           );
           answered(id, photo, told);
           if (told.unkept) say({ unkept: true });
           misses = 0;
           return true;
         } catch (e) {
-          const means = meansFor(e?.code);
+          // It never left. The top of the loop knows why.
+          if (e?.code === "unwanted") continue;
+          const means = meansFor(e?.code, e?.said);
           if (means === "wait" && ++tries < TRIES) {
             say({ now: "", waiting: "pace" });
             if (!over()) await nap(AGAIN);
@@ -378,29 +390,34 @@ export function openMany(saved) {
         }
       }
     };
-    for (const id of ids) {
-      if (await one(id)) say({ done: claude.done + 1 });
+    for (const what of list) {
+      if (await one(what)) say({ done: claude.done + 1 });
       if (over()) break;
     }
     say({ on: false, waiting: "", now: "", stopped: claude.stopping });
   }
 
   // ---- Changing the vault --------------------------------------------------------------------
-  // items: as they were on screen. One that has changed since is left alone. Resolves
-  // with how many were confirmed.
-  async function confirm(items) {
+  // shown: [{ item, found }], both as they were on screen when he tapped. A card whose
+  // item or suggestion is another by now is left alone. Resolves with how many were
+  // confirmed.
+  // all: only what is certain, as the button says
+  async function confirm(shown, all = false) {
     const list = [],
       full = [];
-    for (const i of items) {
+    for (const { item: i, found } of shown) {
       const c = cards.get(i.id),
-        best = c?.from === madeFrom(i) && c.found?.best?.card;
-      if (!best) continue;
+        best = found?.best?.card;
+      if (!best || c?.from !== madeFrom(i) || (all && !c.found?.certain))
+        continue;
+      if (JSON.stringify(c.found) !== JSON.stringify(found)) continue;
+      // Fetched for its picture, and kept as the single-card panel keeps one.
       const more = fetched.get(best.id);
       if (more) full.push(more);
       list.push({
         id: i.id,
         from: revision(i),
-        change: printing(more || best),
+        change: printing(best),
       });
     }
     if (full.length) await db.cards.bulkPut(full);
@@ -502,6 +519,7 @@ export function openMany(saved) {
       tell();
     },
     close() {
+      if (closed) return;
       closed = true;
       clearTimeout(timer);
       drop();
@@ -522,6 +540,7 @@ const NOTHING = {
   best: null,
   kind: "",
   tied: 0,
+  doubts: [],
   certain: false,
   name: "",
   number: "",

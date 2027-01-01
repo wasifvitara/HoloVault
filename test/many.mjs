@@ -65,9 +65,31 @@ async function shellHears(text) {
 }
 const inPage = () => {
   // Every read by the phone: `readers` counts workers, `reads` the photos given them.
+  // The pause between two tries is a short one. With window.slow set, the screen hears
+  // of changes late, and a sheet takes a while to close.
+  const later = window.setTimeout;
+  window.setTimeout = (fn, ms, ...rest) =>
+    later(fn, ms === 30000 ? 300 : window.slow && (ms === 120 || ms === 155) ? 2500 : ms, ...rest);
+  // With window.held set to [], pictures made for sending wait in it.
+  const toBlob = HTMLCanvasElement.prototype.toBlob;
+  HTMLCanvasElement.prototype.toBlob = function (...args) {
+    if (window.held) window.held.push(() => toBlob.apply(this, args));
+    else toBlob.apply(this, args);
+  };
+  // onPhoto: called as the next photo is asked for from the database.
+  const get = IDBObjectStore.prototype.get;
+  IDBObjectStore.prototype.get = function (...args) {
+    const then = this.name === "photos" && window.onPhoto;
+    if (then) {
+      window.onPhoto = null;
+      then();
+    }
+    return get.apply(this, args);
+  };
   window.readers = 0;
   window.most = 0;
   let open = 0;
+  window.openReaders = () => open;
   const Real = window.Worker;
   window.Worker = class extends Real {
     constructor(url, ...rest) {
@@ -122,9 +144,10 @@ await ctx.route(
           contentType: "application/json",
           body: JSON.stringify({
             id,
-            name: "Gligar",
+            // Not quite what the index on the phone says.
+            name: "Gligar (fetched)",
             localId: id.split("-")[1],
-            set: { id: id.split("-")[0], name: "Battle Styles" },
+            set: { id: id.split("-")[0], name: "Battle Styles (fetched)" },
             image: "https://assets.tcgdex.net/en/swsh/swsh5/71",
           }),
         })
@@ -210,6 +233,7 @@ const put = (list) =>
       if (card?.[0]) g.fillText(card[0], 190, 118);
       g.font = "24px Arial";
       if (card?.[1]) g.fillText(card[1], 130, 1432);
+      if (card?.[2]) g.fillText(card[2], 800, 1432);
       return new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.9));
     };
     const rows = [];
@@ -449,7 +473,7 @@ try {
     id: "a", category: "Pokémon", photoIds: ["p-a"], condition: "Unknown", sales: [], notes: "mine", created: 1000, cost: 3,
   });
   assert.deepEqual(Object.keys(one).sort(), Object.keys({ ...model, cost: 3 }).sort());
-  await text("1 printing confirmed").waitFor();
+  await p.getByText(/^1 printing confirmed/).waitFor();
   await button("Undo").click();
   await cardOf("a").waitFor();
   assert.deepEqual(await row("a"), { ...others, ref: "", name: "Card 1", detail: "", auth: "Unchecked" });
@@ -476,7 +500,7 @@ try {
   assert.deepEqual(await rowsOf(), all);
   agree = true;
   await confirmAll.click();
-  await text(bulk.length + " printings confirmed").waitFor();
+  await p.getByText(new RegExp("^" + bulk.length + " printings confirmed")).waitFor();
   for (const id of bulk) assert.equal((await row(id)).ref, id === "b" ? "swsh5-71" : "sv03.5-025");
   assert.equal((await row("f")).auth, "Accepted");
   assert.deepEqual((await table("outbox")).map((o) => [o.kind, o.key, o.op]).sort(), bulk.map((k) => ["item", k, "put"]).sort());
@@ -498,7 +522,7 @@ try {
   await openMany();
   assert.equal(await cardOf("d").count(), 0);
   await cardOf("a").getByRole("button", { name: /^Confirm/ }).click();
-  await text("1 printing confirmed").waitFor();
+  await p.getByText(/^1 printing confirmed/).waitFor();
   // Changed after it was confirmed: undoing leaves that alone.
   await rawItem("a", { notes: "again" });
   await button("Undo").click();
@@ -572,13 +596,16 @@ try {
   gate = null;
   await openMany();
   await done(6);
-  assert.equal((await answers()).length, 3);
-  await button("Send 2 photos to Claude").waitFor();
+  const given = async () => (await answers()).filter((a) => Object.keys(a.answers).length).length;
+  assert.equal(await given(), 3);
+  // The one that was on its way may have been charged, so it is left to the owner.
+  await button("Send 1 photo to Claude").waitFor();
+  await cardOf("u3").getByText(/HoloVault closed while Claude was reading this photo\. It may still be charged/).waitFor();
   ok("an answer from either place counts in the other, and one on its way is not asked for again");
 
   // ---- What goes wrong ----
   const fresh = async (count) => {
-    await close().catch(() => {});
+    if (await sheet.count()) await close();
     await put(Array.from({ length: count }, (_, k) => ({ id: "w" + k, card: null })));
     await reload();
     await openMany();
@@ -596,7 +623,10 @@ try {
     [theirs(401), /did not accept your key/],
     [theirs(402), /billing problem/],
     [theirs(404), /not available to your key/],
-    [theirs(429), /reached a limit/],
+    [
+      { ...theirs(429), body: JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "You have reached your specified API usage limits." } }) },
+      /reached a limit/,
+    ],
     [theirs(400), /could not accept this request/],
   ]) {
     const had = photos.length;
@@ -620,6 +650,26 @@ try {
   await cardOf("w1").getByText("Name and number read by Claude").waitFor();
   await cardOf("w2").getByText(/it may still be charged/).waitFor();
   await button("Send 1 photo to Claude").waitFor();
+  // Nor after the app has been closed, with any model, and the card still says why.
+  for (const model of ["claude-sonnet-5-6", "claude-opus-5-6"]) {
+    await p.evaluate((m) => localStorage.setItem("claudeModel", m), model);
+    await reload();
+    await openMany();
+    await done(4);
+    await button("Send 1 photo to Claude").waitFor();
+    await cardOf("w0").getByText(/Claude declined to read this photo/).waitFor();
+    await cardOf("w2").getByText(/it may still be charged/).waitFor();
+    // Answered by Opus, and so answered.
+    await cardOf("w1").getByText("Name and number read by Claude").waitFor();
+  }
+  await cardOf("w2").getByRole("button", { name: /^Open / }).click();
+  await p.locator(".askClaude .idWarn").filter({ hasText: /it may still be charged/ }).waitFor();
+  // A refusal that cost nothing does not wipe out the earlier charge.
+  answer = refused("budget");
+  await button("Send this photo to Claude").click();
+  await p.locator(".askClaude .idWarn").filter({ hasText: /Not enough of this month/ }).waitFor();
+  await p.getByLabel("Close", { exact: true }).click();
+  await sheet.waitFor();
   // The key goes: the answers stay, and why it stopped is said.
   had = photos.length;
   answer = () => ((shell = { ...shell, key: false }), refused("no-key"));
@@ -657,6 +707,167 @@ try {
   await close();
   ok("nothing is sent while the app is out of sight, nor after three useless answers in a row");
 
+  // ---- A rate limit passes ----
+  await fresh(2);
+  answer = (k) => (k === 1 || k === 3 ? theirs(429, "rate_limit_error") : reply());
+  await button("Send 2 photos to Claude").click();
+  await askBox.getByText("Claude has been through 2 photos").waitFor();
+  assert.equal(photos.length, 4);
+  assert.deepEqual([photos[0], photos[2]], [photos[1], photos[3]]);
+  ok("a passing rate limit from Anthropic is waited out, a spending limit is not");
+
+  // ---- Only what he agreed to ----
+  await fresh(3);
+  gate = new Promise((go) => (open = go));
+  answer = () => reply();
+  await button("Send 3 photos to Claude").click();
+  await until("it is sent", () => photos.length === 1);
+  // The second card gets another first photo meanwhile, in another window of the app.
+  const other = await ctx.newPage();
+  other.on("dialog", (d) => d.accept());
+  await other.goto(root);
+  await other.getByRole("button", { name: "Collection", exact: true }).click();
+  await other.getByText("Card 2", { exact: true }).first().click();
+  await other.getByRole("button", { name: "Remove photo 1", exact: true }).click();
+  const shotOf = Buffer.from(
+    (await p.evaluate(() => {
+      const c = document.createElement("canvas");
+      c.width = 1074;
+      c.height = 1500;
+      c.getContext("2d").fillRect(0, 0, 500, 500);
+      return c.toDataURL("image/png");
+    })).split(",")[1],
+    "base64",
+  );
+  await other.locator(".sheet .links input[type=file]").first().setInputFiles({ name: "new.png", mimeType: "image/png", buffer: shotOf });
+  await other.getByRole("button", { name: "Remove photo 1", exact: true }).waitFor();
+  await other.getByRole("button", { name: "Save item", exact: true }).click();
+  await until("it is saved", async () => (await row("w1")).photoIds[0] !== "p-w1");
+  // And this window has been told.
+  await other.locator(".sheet").waitFor({ state: "detached" });
+  await other.waitForTimeout(500);
+  await other.close();
+  await p.bringToFront();
+  await until("it is read here", async () => {
+    const id = "t:" + (await row("w1")).photoIds[0];
+    return (await readings()).some((x) => x.id === id);
+  });
+  open();
+  gate = null;
+  await askBox.getByText("Claude has been through 3 photos").waitFor();
+  assert.equal(photos.length, 2);
+  await button("Send 1 photo to Claude").waitFor();
+  ok("a photo that took the place of an agreed one is not sent in its stead");
+
+  // ---- Stopped before it has left ----
+  await fresh(2);
+  await p.evaluate(() => (window.held = []));
+  await button("Send 2 photos to Claude").click();
+  await until("it is being prepared", () => p.evaluate(() => window.held.length === 1));
+  await button("Stop after this photo").click();
+  await p.evaluate(() => window.held.splice(0).forEach((go) => go(), (window.held = null)));
+  await askBox.getByText("Stopped after 0 of 2 photos").waitFor();
+  await p.waitForTimeout(300);
+  assert.equal(photos.length, 0);
+  // Nothing was sent, so nothing is held against it.
+  await button("Send 2 photos to Claude").waitFor();
+  assert.equal((await answers()).filter((a) => a.failed).length, 0);
+  // Closed while one is on its way: seen through, and the next one does not follow,
+  // however long the sheet takes to go.
+  gate = new Promise((go) => (open = go));
+  await button("Send 2 photos to Claude").click();
+  await until("it is sent", () => photos.length === 1);
+  await p.evaluate(() => (window.slow = true));
+  await p.getByLabel("Close", { exact: true }).click();
+  open();
+  gate = null;
+  await until("its answer is kept", given);
+  await p.waitForTimeout(1000);
+  assert.equal(await sheet.count(), 1);
+  assert.equal(photos.length, 1);
+  await p.evaluate(() => (window.slow = false));
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  await openMany();
+  await button("Send 1 photo to Claude").waitFor();
+  ok("a stop, and closing, hold for every photo that has not left");
+
+  // ---- What was on screen ----
+  await close();
+  await put([
+    { id: "s0", card: ["Pikachu", ""] },
+    { id: "s1", card: PIKACHU },
+    { id: "s2", card: ["Pikachu", "025/165", "173/165"] },
+    { id: "s3", card: null },
+  ]);
+  await reload();
+  await openMany();
+  await done(4);
+  await cardOf("s2").getByText("The number was read as 173/165 or 025/165").waitFor({ state: "attached" });
+  await button("Confirm all 1 certain").waitFor();
+  // The answers come in while the screen has yet to hear of them.
+  const first0 = cardOf("s0").getByRole("button", { name: /^Confirm Pikachu/ });
+  const offered = await first0.getAttribute("aria-label");
+  photos.length = 0;
+  answer = (k) => (k === 1 ? reply({ number: "173" }) : reply({ confidence: "medium" }));
+  await p.evaluate(() => (window.slow = true));
+  await button("Send 3 photos to Claude").click();
+  await until("all are answered", async () => (await given()) === 3);
+  await p.waitForTimeout(400);
+  assert.equal(await first0.getAttribute("aria-label"), offered);
+  await first0.click();
+  await p.getByText("1 card changed meanwhile and was left as it is").waitFor();
+  assert.equal((await row("s0")).ref, "");
+  await p.evaluate(() => (window.slow = false));
+  await askBox.getByText("Claude has been through 3 photos").waitFor();
+  await cardOf("s0").getByText("151 · #173", { exact: true }).waitFor();
+  // Certain now, by Claude's own account. The others fit as well, but it was not sure.
+  await button("Confirm all 2 certain").waitFor();
+  for (const id of ["s2", "s3"])
+    await cardOf(id).getByText("Claude’s confidence in this is medium").waitFor({ state: "attached" });
+  ok("a confirm applies what was on screen or nothing, and a doubt is never certain");
+
+  // ---- One at a time, and not after a pause ----
+  await close();
+  await put(Array.from({ length: 6 }, (_, k) => ({ id: "r" + k, card: GLIGAR })));
+  shell = { ...STATE };
+  await reload();
+  await p.evaluate(() => {
+    window.onPhoto = () =>
+      [...document.querySelectorAll("button")].find((b) => b.textContent === "Pause").click();
+  });
+  await openMany();
+  await button("Resume").waitFor();
+  await p.waitForTimeout(1500);
+  assert.equal(await p.evaluate(() => window.readers), 0);
+  assert.equal((await readings()).length, 0);
+  await button("Resume").click();
+  // Away to the single-card panel while a photo is being read: of that very card, so
+  // that both wait for one reading, and of one still to come.
+  for (const which of ["now", "r5"]) {
+    const at = sheet.locator("[data-id]", { hasText: "Reading the photo" });
+    await until("a photo is being read", () => p.evaluate(() => window.bitmaps === 1));
+    const id = which === "now" ? await at.getAttribute("data-id") : which;
+    await cardOf(id).getByRole("button", { name: /^Open / }).click();
+    await panel.locator(".idName").waitFor({ timeout: 60000 });
+    // Kept for nobody once the screen that wanted more has gone.
+    await p.waitForTimeout(700);
+    assert.equal(await p.evaluate(() => window.openReaders()), 0);
+    await p.getByLabel("Close", { exact: true }).click();
+    await sheet.waitFor();
+  }
+  await done(6);
+  assert.deepEqual(await p.evaluate(() => [window.most, window.mostBitmaps]), [1, 1]);
+  // Closed in the middle of one: the reader goes with the screen.
+  await close();
+  await put(Array.from({ length: 3 }, (_, k) => ({ id: "q" + k, card: GLIGAR })));
+  await reload();
+  await openMany();
+  await until("a photo is being read", () => p.evaluate(() => window.bitmaps === 1));
+  await close();
+  await p.waitForTimeout(1500);
+  assert.deepEqual(await p.evaluate(() => [window.openReaders(), window.bitmaps]), [0, 0]);
+  ok("one photo is read at a time wherever it is asked for, and a pause holds at once");
+
   // ---- Pictures from the catalogue, only when asked for ----
   shell = { ...STATE };
   assert.deepEqual(calls, []);
@@ -674,6 +885,9 @@ try {
   await cardOf("a").getByRole("button", { name: /^Confirm/ }).click();
   await text("Every card with a photo has a printing.").waitFor();
   assert.deepEqual((await table("cards")).map((c) => c.id), ["swsh5-71"]);
+  // What was on screen is what is written, not what came with the picture.
+  const chosen = await row("a");
+  assert.deepEqual([chosen.name, chosen.detail], ["Gligar", "Battle Styles #71"]);
   await button("Undo").click();
   await cardOf("a").waitFor();
   await close();

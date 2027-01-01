@@ -462,12 +462,19 @@ await test("every refusal says what it means for the photos after it", () => {
     ["photo", "next"],
     ["failed", "unsure"],
     ["server:late", "unsure"],
+    ["interrupted", "unsure"],
     ["server:trouble", "unsure"],
     // Not one of ours: nobody can say whether it was charged.
     ["something else", "unsure"],
     [undefined, "unsure"],
   ])
     assert.equal(meansFor(code), want, code);
+  // Anthropic's 429: only its words tell a limit that passes from one that does not.
+  for (const at of ["limit", "server:limit"]) {
+    assert.equal(meansFor(at), "wait");
+    assert.equal(meansFor(at, "This request would exceed your rate limit."), "wait");
+    assert.equal(meansFor(at, "You have reached your specified API usage limits."), "stop");
+  }
 });
 
 console.log("Claude request tests passed: " + passed);

@@ -79,9 +79,10 @@ export function Claude({ say }) {
       </p>
       <p>
         A photo leaves this phone only when you tap the button for that photo in
-        Identify card. Nothing else about the item goes with it: no name, notes,
-        prices or ids. An answer is kept on this phone, so the same photo is not
-        sent to the same model twice.
+        Identify card, or the button in Identify cards that says how many photos
+        it sends and about what they cost. Nothing else about the item goes with
+        it: no name, notes, prices or ids. An answer is kept on this phone, so
+        the same photo is not sent to the same model twice.
       </p>
       {configured && (
         <>
@@ -684,6 +685,7 @@ export function AskClaude({
       (r) => {
         if (r) show(r, still, false);
         if (!live.current) return;
+        const was = failureOf(photo, model.id);
         if (!r && was && !OVER.includes(was.code)) setError(was.text);
         setChecked(true);
       },

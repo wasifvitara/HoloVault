@@ -69,7 +69,11 @@ export async function readingOf(photo, user, { reuse = false } = {}) {
             photo.blob,
             (r) => pickNumbers(r.number).length > 0,
             () => [...users].some((u) => u.current),
-            { reuse, going: () => [...users].some((u) => !u.gone) },
+            {
+              // Not once the one who wanted more has gone, whoever else waits for this.
+              reuse: () => reuse && user.current,
+              going: () => [...users].some((u) => !u.gone),
+            },
           ).finally(() => running.delete(key)),
         };
         running.set(key, run);

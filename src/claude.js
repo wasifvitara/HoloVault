@@ -160,7 +160,7 @@ const SAY = {
     " is left for this model, so nothing was sent. A cheaper model or a higher budget in Settings may let it through.",
   offline: () => "You are offline, so nothing was sent.",
   locked: () =>
-    "HoloVault was locked, so nothing was sent. Unlock it and try again.",
+    "HoloVault was locked or not in front, so nothing was sent. Open it and try again.",
   busy: () =>
     "Another photo is still being read. Try again when it has finished.",
   "too-large": () => "This photo is too large, so Claude did not read it.",
@@ -168,6 +168,11 @@ const SAY = {
     "The connection to Claude failed. If the photo got there, it may still be charged.",
   // Nothing came back.
   late: () => "No answer came back in time. The photo may still be charged.",
+  // Kept before a photo leaves, and replaced by whatever comes of it.
+  interrupted: () =>
+    "HoloVault closed while Claude was reading this photo. It may still be charged, and sending it again can be charged again.",
+  // Given up before it left. Not shown: whoever gave it up knows.
+  unwanted: () => "This was stopped, so nothing was sent.",
   // The answer may be on this phone, and already paid for.
   unchecked: () =>
     "HoloVault could not check whether this photo has been read before, so nothing was sent. Close the app, open it and try again.",
@@ -331,10 +336,13 @@ export class ClaudeError extends Error {
 const MEANS = {
   next: "photo unchecked too-large size bad-request refusal cut schema stopped",
   wait: "busy slow_down rate-limited locked",
-  unsure: "failed late trouble odd down",
+  unsure: "failed late trouble odd down interrupted",
 };
-export function meansFor(code) {
+// said: Anthropic's own words, if any. They alone tell a rate limit, which passes in a
+// moment, from a spending or usage limit, which does not.
+export function meansFor(code, said = "") {
   const c = String(code).replace(/^server:/, "");
+  if (c === "limit") return /^You have reached your/i.test(said) ? "stop" : "wait";
   return (
     Object.keys(MEANS).find((k) => MEANS[k].split(" ").includes(c)) ||
     (Object.hasOwn(SAY, code) ? "stop" : "unsure")
@@ -350,7 +358,12 @@ export const explain = (e) =>
 // the key. The page itself cannot: its content security policy does not name the
 // host. Nothing else the SDK might ask for is carried.
 export const ENDPOINT = "https://api.anthropic.com/v1/messages";
-export async function carry(url, { method, headers, body, signal } = {}) {
+// wanted   asked at the last moment: false and nothing leaves
+export async function carry(
+  url,
+  { method, headers, body, signal } = {},
+  wanted = () => true,
+) {
   if (
     String(url) !== ENDPOINT ||
     String(method).toUpperCase() !== "POST" ||
@@ -364,6 +377,7 @@ export async function carry(url, { method, headers, body, signal } = {}) {
     betas: h.get("anthropic-beta") || "",
     body,
   };
+  if (!wanted()) throw new ClaudeError("unwanted");
   // The SDK's own time limit ends the wait, through the signal.
   const r = await claude("send", JSON.stringify(message), {
     ms: WAIT + 5000,
@@ -386,7 +400,7 @@ export const WAIT = 180000;
 
 // Sends one prepared JPEG, which is charged for, and resolves with the reading.
 // Rejects with a ClaudeError.
-export async function ask(model, jpeg, { ms = WAIT } = {}) {
+export async function ask(model, jpeg, { ms = WAIT, wanted } = {}) {
   const data = base64(new Uint8Array(await jpeg.arrayBuffer()));
   let sdk;
   try {
@@ -394,5 +408,5 @@ export async function ask(model, jpeg, { ms = WAIT } = {}) {
   } catch (e) {
     throw new ClaudeError("unloaded", e);
   }
-  return sdk.read(model, data, ms);
+  return sdk.read(model, data, ms, wanted);
 }

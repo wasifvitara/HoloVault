@@ -520,7 +520,9 @@ try {
   }
   assert.equal(photos.length, 7);
   assert.equal(await read.count(), 0);
-  assert.equal((await table("checks")).find((r) => r.id === "c:" + photo.id).v, 0);
+  // No answer, that is. That the photo was read, and charged for, without one is kept.
+  const { answers: none, failed } = (await table("checks")).find((r) => r.id === "c:" + photo.id);
+  assert.deepEqual([none, failed], [{}, { "claude-opus-5-6": "cut" }]);
   ok("the budget and other refusals are said plainly and nothing is kept");
 
   // ---- Typed while Claude was reading ----
@@ -667,13 +669,12 @@ try {
   await warned.filter({ hasText: "Claude declined to read this photo." }).waitFor();
   assert.equal(await warned.count(), 1);
   await close();
-  // Not kept once the app has closed.
+  // Nor lost once the app has closed: it was paid for, and would be again.
   await p.reload();
   await p.locator("nav").waitFor();
   await comeBack();
   await sendIt.waitFor();
-  await p.waitForTimeout(200);
-  assert.equal(await warned.count(), 0);
+  await warned.filter({ hasText: "Claude declined to read this photo." }).waitFor();
   // Nor after an answer.
   await leaveAndFail({ status: 0, error: "failed" });
   await comeBack();

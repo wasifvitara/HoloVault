@@ -23,7 +23,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { art } from "./data";
-import { failureOf } from "./ask.js";
+import { failureOf, spentOn } from "./ask.js";
 import { useAsk } from "./ClaudePanel";
 import { costOf } from "./claude.js";
 import { setName } from "./identify.js";
@@ -57,7 +57,17 @@ const source = ({ nameBy, numberBy }) =>
           .replace(/^n/, "N");
 
 // saved rows first, as the single-card panel has them
-export function Many({ items, catalog, shot, say, open, near, ready }) {
+// closing: the sheet is on its way out, and everything stops with the tap that closed it
+export function Many({
+  items,
+  catalog,
+  shot,
+  say,
+  open,
+  near,
+  ready,
+  closing,
+}) {
   const ask = useAsk();
   const engine = useRef(null);
   // Made in an effect, which is also where it ends: it holds a worker.
@@ -68,6 +78,9 @@ export function Many({ items, catalog, shot, say, open, near, ready }) {
     made(true);
     return () => e.close();
   }, []);
+  useLayoutEffect(() => {
+    if (closing) engine.current?.close();
+  }, [closing]);
   // Whether there is anyone to ask is known a moment after opening. Waiting for it, but
   // not for long, saves working everything out twice.
   const [late, setLate] = useState(false);
@@ -124,9 +137,9 @@ export function Many({ items, catalog, shot, say, open, near, ready }) {
   const latest = useRef();
   latest.current = { shown, open, say };
   const shut = useRef(0);
-  const apply = async (some) => {
+  const apply = async (some, all) => {
     try {
-      const n = await engine.current.confirm(some);
+      const n = await engine.current.confirm(some, all);
       if (n < some.length)
         latest.current.say(
           count(some.length - n, "card") +
@@ -139,10 +152,10 @@ export function Many({ items, catalog, shot, say, open, near, ready }) {
       latest.current.say("Could not be stored. Check device space.");
     }
   };
-  const one = useCallback((i) => {
+  const one = useCallback((item, found) => {
     if (Date.now() < shut.current) return;
     shut.current = Date.now() + SHUT;
-    apply([i]);
+    apply([{ item, found }]);
   }, []);
   const look = useCallback((i) => {
     const { shown, open } = latest.current,
@@ -274,7 +287,11 @@ export function Many({ items, catalog, shot, say, open, near, ready }) {
                 type="button"
                 className="soft wide"
                 aria-describedby="many-offer"
-                onClick={() => engine.current.ask(offer.map((i) => i.id))}
+                onClick={() =>
+                  engine.current.ask(
+                    offer.map((i) => ({ id: i.id, photo: i.photoIds[0] })),
+                  )
+                }
               >
                 <Sparkles />
                 <span className="grow">
@@ -342,7 +359,10 @@ export function Many({ items, catalog, shot, say, open, near, ready }) {
               online={view.pictures}
               failure={
                 !c?.told && ask.ready && c
-                  ? failureOf({ id: c.photo }, model.id)?.text
+                  ? (
+                      spentOn({ id: c.photo }) ||
+                      failureOf({ id: c.photo }, model.id)
+                    )?.text
                   : ""
               }
             />
@@ -369,7 +389,10 @@ export function Many({ items, catalog, shot, say, open, near, ready }) {
                     "? You can undo it straight afterwards.",
                 )
               )
-                apply(together);
+                apply(
+                  together.map((item) => ({ item, found: has(item).found })),
+                  true,
+                );
             }}
           >
             <Check /> Confirm all {together.length} certain
@@ -397,7 +420,10 @@ function Foot({ view, engine, say, children }) {
     <div className="manyFoot">
       {view.undo > 0 && (
         <div className="row" role="status">
-          <span className="grow">{count(view.undo, "printing")} confirmed</span>
+          <span className="grow">
+            {count(view.undo, "printing")} confirmed
+            <small>Undo is here until you leave this screen.</small>
+          </span>
           <button
             type="button"
             onClick={async () => {
@@ -523,6 +549,11 @@ const Row = memo(function Row({
                   {e.ok ? <Check /> : <TriangleAlert />} {e.text}
                 </li>
               ))}
+              {f.doubts.map((text) => (
+                <li key={text} className="check">
+                  <TriangleAlert /> {text}
+                </li>
+              ))}
             </ul>
             <small>{source(f)}</small>
           </>
@@ -558,7 +589,7 @@ const Row = memo(function Row({
               " #" +
               best.card.localId
             }
-            onClick={() => one(i)}
+            onClick={() => one(i, f)}
           >
             <Check /> Confirm
           </button>

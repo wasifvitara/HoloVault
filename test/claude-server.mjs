@@ -589,7 +589,7 @@ try {
   await ctx.setOffline(false);
   assert.equal(asked().length, n + 1);
   const rows = await table("checks");
-  assert.equal(rows.filter((r) => r.id.startsWith("c:")).length, 1);
+  assert.equal(rows.filter((r) => Object.keys(r.answers || {}).length).length, 1);
   assert.equal(await read.count(), 0);
   done("each answer in the contract has its sentence, says what it cost, and is not asked twice");
 
@@ -891,6 +891,17 @@ try {
   await button("Stop after this photo").click();
   await askBox.getByText(/^Stopped after 0 of \d photos?$/).waitFor();
   await p.waitForTimeout(1500);
+  assert.equal(asked().length, base + 1);
+  // Stopped between a 401 and the repeat after it: the photo does not leave again.
+  base = asked().length;
+  const hold = new Promise((go) => (open = go));
+  reply = { status: 401, body: {}, wait: hold };
+  await offer.click();
+  await until("it is sent", () => asked().length === base + 1);
+  await button("Stop after this photo").click();
+  open();
+  await askBox.getByText(/^Stopped after 0 of \d photos?$/).waitFor();
+  await p.waitForTimeout(500);
   assert.equal(asked().length, base + 1);
   // The session ends: said, and what was answered stays where it is.
   const byClaude = many.getByText("Name as you entered it, number read by Claude");

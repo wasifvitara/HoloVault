@@ -863,6 +863,7 @@ function App() {
                 items={unknown}
                 near={modal.near}
                 ready={!!data}
+                closing={closing}
                 {...{ catalog, shot, say }}
                 open={(i, near) =>
                   show({

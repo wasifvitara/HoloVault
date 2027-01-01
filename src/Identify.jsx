@@ -24,6 +24,7 @@ import {
   ownName as ownNameIn,
   parse,
   rank,
+  readingsOf,
   setName,
   typedNumber,
   withFinish,
@@ -332,10 +333,7 @@ export function Identify({ photo, name: typed, notes, onNotes, catalog, on }) {
       </section>
     );
   const numbers = parsed.numbers;
-  // The other readings worth naming: not the same digits with a stray letter.
-  const readings = numbers.filter(
-    (x, k) => !k || !x.digits || x.digits !== numbers[0].digits,
-  );
+  const readings = readingsOf(numbers);
   // The strip whose text gave the number. Nothing read: both corners, as the
   // place to look. Read somewhere else in the photo: neither.
   const from = (reading?.number || []).findIndex((t) =>
