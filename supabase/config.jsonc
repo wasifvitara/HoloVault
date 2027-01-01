@@ -476,6 +476,15 @@
     // },
   },
 
+  "functions": {
+    "ask-claude": {
+      // `functions deploy` takes this to the hosted project too. The platform's own check only
+      // understands the older kind of key. The function asks the project's Auth service who is
+      // calling, before anything else.
+      "verify_jwt": false
+    }
+  },
+
   "analytics": {
     "enabled": false,
     "port": 54327,

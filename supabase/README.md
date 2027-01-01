@@ -2,15 +2,22 @@
 
 An optional, end-to-end encrypted cloud copy of one owner's vault. The phone's database is the
 source of truth. The server holds ciphertext and cannot check content, only shape and size.
+
+Apart from that copy, and usable without it, it can ask Claude to read a photo of a card, so that the
+owner's Anthropic key never has to be on the phone. Section 8 has all of that. A photo passes through
+in readable form then, and nothing about it is kept.
+
 Nothing in this folder is secret: no keys, no project reference, no passwords. Keep it that way.
 
-This file is the contract for the sync client.
+This file is the contract for the app.
 
 - `config.jsonc` configures the local stack only.
 - `cloud/supabase/config.jsonc` holds only the hardening keys. It is the one that goes to hosted.
 - `migrations/` has the schema, then fixes to it. A file that has been applied to hosted is never
   edited; add another one.
-- `tests/` has the pgTAP checks. `../test/cloud/security.mjs` has the end-to-end checks over HTTP.
+- `functions/` has the Edge Function `ask-claude`, and in `_shared/` what it has in common with the app.
+- `tests/` has the pgTAP checks. `../test/cloud/` has the end-to-end checks over HTTP: `security.mjs`
+  for the vault, `claude.mjs` for `ask-claude`.
 
 ## 1. Requests
 
@@ -434,21 +441,154 @@ triggers on `storage.objects`), and `security.mjs` passes against both. What dif
 Hosted auth settings come from `cloud/supabase/config.jsonc`, pushed with `--workdir supabase/cloud`.
 Never push `config.jsonc` from this folder.
 
-## 8. Run it locally (Docker, free)
+## 8. Ask Claude
+
+`POST /functions/v1/ask-claude` sends one photo of a card to Anthropic with a key that only this project
+has, and answers with what Claude read. It works for the registered owner, whether or not there is a
+vault, and does not touch one.
+
+Headers: `apikey`, `Authorization: Bearer <access token>` and `content-type: application/json`. The body
+has exactly three names:
+
+```json
+{ "model": "claude-opus-5-6", "image": "<base64 of one JPEG>", "asked": 1 }
+```
+
+`model` is one of the three in `functions/_shared/card.js`. `image` is at most 5,000,000 characters.
+`asked` is the version of the instructions the app was built with (`ASKED` in the same file). The
+instructions, the answer's schema, the limits and the prices are the server's own, and a request cannot
+change them.
+
+| HTTP | Body | Meaning |
+| --- | --- | --- |
+| 401 | `{"error":"unauthorized"}` | No valid session. Refresh once, then sign in again. |
+| 403 | `{"error":"not_owner"}` | Signed in, but not the registered owner. |
+| 400 | `{"error":"bad_request"}` | Not the three names, a wrong type, another model, not base64, or not a JPEG. |
+| 405 | `{"error":"method"}` | Not a `POST`. |
+| 409 | `{"error":"version","asked"}` | The app's instructions are not the server's. `asked` is the server's. |
+| 413 | `{"error":"too_large"}` | The image is over the limit. |
+| 503 | `{"error":"server"}` | The project's own Auth or database did not answer, so nothing was sent. |
+| 200 | `{"status":"ok","model","output","state"}` | `output` is the JSON object Claude gave, unchanged and unchecked. `model` is the model that answered. |
+| 200 | `{"status":"refusal" or "cut" or "schema" or "stopped","state"}` | Claude answered, but declined, was cut short, did not keep to the schema, or stopped for another reason. Counted at its cost. |
+| 200 | `{"status":"anthropic","code","type","message","state"}` | Anthropic answered with an error: its HTTP status, its type, and its message if nothing in that could be part of a key. |
+| 200 | `{"status":"failed","state"}` | No complete answer from Anthropic within 60 seconds. What was set aside stays counted. |
+| 200 | `{"status":"budget" or "busy" or "slow_down","state"}` | Nothing was sent: too little of the budget is left for this model, another request is under way, or there were 30 in the last 5 minutes. |
+| 200 | `{"status":"unavailable"}` | No usable Anthropic key is set on the server. Nothing was sent. |
+
+Any other 5xx comes from the platform itself, for instance when a worker is stopped. Money may have been
+set aside by then, so ask `claude_state` and do not repeat the request without the owner.
+
+`state` is `{"month":"2027-01","spent":0,"requests":0,"budget":5000000000}`. Money is in whole
+nano-dollars (1e-9 US dollars), and the month is UTC by the server's clock.
+
+### Who is asking
+
+The platform's own check (`verify_jwt`) is off for this function, as Supabase advises for projects with
+publishable and secret keys: it only understands the older kind. The function asks the project's Auth
+service about the token before it reads the body, which covers the signature, the expiry and a session
+that was signed out. Whether that account is the owner is decided in the database, by `claude_reserve`.
+
+The app's page is the only one a browser lets in: preflights and answers carry permission for
+`https://appassets.androidplatform.net` and for nothing else. The gateway of the local stack answers
+preflights itself and allows every page, so test this past it, as `claude.mjs` does.
+
+### Money
+
+The rules are those of the Android shell (`most`, `cost` and `converse` in `Main.java`), which does the
+same when the key is on the phone.
+
+1. Before anything is sent, `claude_reserve` records the most the request can cost. If that is more than
+   is left of the month's budget, nothing is sent.
+2. A complete answer that says what it used replaces that with the real cost. If another model answered
+   than was asked, it is never counted below what was set aside.
+3. An error releases it only if its status and its type both say that Anthropic turned the request away
+   (`REJECTED` and `REJECTIONS` in `functions/ask-claude/rules.js`).
+4. Anything else keeps it: a timeout, a dropped connection, an unreadable answer, a stopped function.
+
+So the total can be higher than Anthropic's bill, and not lower. If the phone goes away in the middle, the
+function carries on and settles. Set a monthly limit in Anthropic's Console as well: that one holds
+even if something here is wrong.
+
+### Functions for the app
+
+Like the vault's: owner only, 42501 for anyone else.
+
+- `claude_state()` returns `state`.
+- `claude_set_budget(p_budget bigint)` returns `state`. The budget is 5 dollars until it is set, and can be
+  0 to 50000000000 (50 dollars). Anything else, null included, changes nothing: compare `budget`.
+
+### Functions for `ask-claude`
+
+Secret key only. A signed-in session gets 42501, the owner's included.
+
+- `claude_reserve(p_uid uuid, p_model text, p_most bigint)` returns `{"status":"ok","id","state"}`, or
+  `busy`, `slow_down` or `budget` with the state, in that order, or `not_owner`. It holds the owner's lock,
+  so two instances of the function can never both be let in.
+- `claude_settle(p_uid uuid, p_id bigint, p_cost bigint)` ends a request and returns the state. A null
+  `p_cost` means the cost is not known: what was set aside stays counted, and the next request need not
+  wait. Only an open request of that account can be ended, and only once; anything else changes nothing.
+
+A request that is never ended, because the function was stopped, holds up the next one for three minutes.
+
+### What is kept
+
+`private.claude_requests` has one row a request: the account, the month, the model, the amount set aside,
+the cost, and when it began and ended. `private.claude_settings` has the budget. Never the photo, the
+answer, a hash of either, or an address. Rows older than last month go when a new one is written.
+
+The function writes nothing to its log. Keep it so: no `console` in `functions/`, and the SDK's own logging stays off.
+
+### The key, and the stand-in
+
+The key is the function's secret `ANTHROPIC_API_KEY`. Use one made for this project alone, in a Console
+workspace with its own spend limit. An Admin API key is not accepted.
+
+Anthropic's address is a constant. The tests need a stand-in, and the function uses one only when all of
+this is true (`address` in `rules.js`): `SUPABASE_URL` is exactly the local stack's `http://kong:8000`,
+`DENO_DEPLOYMENT_ID` and `SB_REGION` are absent, and `CLAUDE_STAND_IN_PORT` is a port number. The stand-in
+is then that port on the computer Docker runs on. The platform sets the first three itself: on a hosted
+project the URL is always `https`, and a secret cannot have a name that starts with `SUPABASE_`. So
+setting `CLAUDE_STAND_IN_PORT` there does nothing. `ANTHROPIC_BASE_URL`, which the SDK would otherwise
+follow, is ignored everywhere, and the function refuses to send to any address but the one it chose.
+
+### Deploying
+
+From the top folder, with the project named every time. `functions deploy` takes `verify_jwt` from
+`config.jsonc` in this folder and nothing else from it. `config push` does not touch functions, so
+`cloud/supabase/config.jsonc` has no entry for this one.
+
+```sh
+npx supabase db push --remote=<project ref> --dry-run     # then without --dry-run
+npx supabase secrets set --remote=<project ref> --env-file <file with only ANTHROPIC_API_KEY in it>
+npx supabase functions deploy ask-claude --remote=<project ref> --use-api
+```
+
+`secrets set` uploads every name in the file, so never give it one that holds other keys. The SDK is
+pinned in `functions/ask-claude/deno.json`. What the SDK itself depends on is resolved at deployment: the CLI
+does not read a `deno.lock`.
+
+## 9. Run it locally (Docker, free)
 
 ```sh
 npx supabase start                 # first start pulls images
 npx supabase db reset              # rebuild from the migrations
 npx supabase test db               # pgTAP
 node test/cloud/security.mjs       # REST, storage and auth checks
+npm run test:cloud-claude          # Ask Claude, with a stand-in for Anthropic
 npx supabase config validate --workdir supabase/cloud
 npx supabase stop
 ```
 
-The suite creates two users named `hv-sec-…`, makes one the owner, and deletes everything it made,
+`security.mjs` creates two users named `hv-sec-…`, makes one the owner, and deletes everything it made,
 through the Storage API for objects. It refuses to run where another owner is registered unless
 `ALLOW_OWNER_RESET=1`, and then restores that owner afterwards. Against a real project, stop syncing
 while it runs: the owner has no access until it finishes, and the budget cases lower the shared
 limits for a moment.
+
+`claude.mjs` does the same with users named `hv-claude-…`, under the same rule about a registered owner.
+It serves the function itself, so do not have `supabase functions serve` running. It uses a made-up key and
+sends nothing to Anthropic. With `CLAUDE_REAL=1` it makes one real, paid request instead, through a
+function that is already being served with a real key; the top of the file says how.
+`npm run test:claude-rules`, part of `npm test`, checks the function's rules without Docker.
 
 To remove the storage guards: `drop function private.guard_vault_object() cascade;`

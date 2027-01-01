@@ -1,12 +1,13 @@
 -- Structure: what exists, who may touch it. Nothing here writes vault rows.
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(77);
+select plan(93);
 
 create temp table vault_tables (s name, t name) on commit drop;
 insert into vault_tables values
   ('public', 'vault_meta'), ('public', 'vault_items'), ('public', 'vault_photos'),
-  ('private', 'owner'), ('private', 'limits');
+  ('private', 'owner'), ('private', 'limits'),
+  ('private', 'claude_settings'), ('private', 'claude_requests');
 
 -- Row level security ---------------------------------------------------------
 select ok(
@@ -19,7 +20,7 @@ from vault_tables;
 select is(
   (select count(*)::int from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'private' and c.relkind in ('r', 'p', 'v', 'm', 'f')),
-  2, 'schema private holds no other table or view'
+  4, 'schema private holds no other table or view'
 );
 
 -- Table privileges, exact ----------------------------------------------------
@@ -60,12 +61,16 @@ insert into client_fns values
   ('public.push_photo(text,integer,text,boolean,uuid)'),
   ('public.mark_photo_uploaded(text,uuid)'),
   ('public.photo_status(text[],uuid)'),
-  ('public.pending_photos(text,integer,uuid)');
+  ('public.pending_photos(text,integer,uuid)'),
+  ('public.claude_state()'),
+  ('public.claude_set_budget(bigint)');
 create temp table expected_exec (sig regprocedure, grantee text) on commit drop;
 insert into expected_exec select sig::regprocedure, 'authenticated' from client_fns;
 insert into expected_exec values
   ('public.admin_set_owner(uuid)', 'service_role'),
   ('public.admin_get_owner()', 'service_role'),
+  ('public.claude_reserve(uuid,text,bigint)', 'service_role'),
+  ('public.claude_settle(uuid,bigint,bigint)', 'service_role'),
   ('private.is_owner()', 'authenticated'),
   ('private.can_upload(text)', 'authenticated');
 -- Every function the migrations created, in either schema.
