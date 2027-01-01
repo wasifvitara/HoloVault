@@ -229,6 +229,40 @@ export const writeItems = (list) =>
     for (const entry of list) await put(entry, sync);
   });
 
+// Changes some fields of several items at once: [{ id, from, change }], `from` as for
+// writeItem. All in one transaction, but an item that has changed or gone since is
+// left out rather than refusing the rest. Resolves with what is needed to take it
+// back: [{ before, v }] for those written, `v` being their revision afterwards.
+export const changeItems = (list) =>
+  db.transaction("rw", VAULT(), async () => {
+    const sync = await syncing(),
+      done = [];
+    for (const { id, from, change } of list) {
+      const before = await db.items.get(id);
+      if (!before || revision(before) !== from) continue;
+      await put({ row: { ...before, ...change }, from }, sync);
+      done.push({ before, v: revision(await db.items.get(id)) });
+    }
+    return done;
+  });
+// Takes that back: each row is again exactly as it was, its revision included, so an
+// editor that was open on it before is not told of a change that is no longer there.
+// An item that has changed since keeps what it has. Resolves with how many were put
+// back.
+export const unchangeItems = (done) =>
+  db.transaction("rw", VAULT(), async () => {
+    const sync = await syncing();
+    let n = 0;
+    for (const { before, v } of done) {
+      const now = await db.items.get(before.id);
+      if (!now || revision(now) !== v) continue;
+      await db.items.put(before);
+      if (sync) await mark("item", before.id, "put");
+      n++;
+    }
+    return n;
+  });
+
 // from   as for writeItem: the revision the owner was looking at. If the item
 //        has changed or gone since, StaleItemError and nothing is deleted.
 export const removeItem = (id, { from } = {}) =>
@@ -397,9 +431,20 @@ export async function refresh(ids) {
 // Runs `work(worker)` with one OCR worker and always ends that worker. After a
 // minute it is stopped, wherever it has got to, and `slow` is set on the error.
 // wanted: asked once more just before the worker starts.
+// reuse: starting a worker takes about as long as reading a card does, so after a
+// success it is kept for a moment, for the next call that says the same.
 const LIMIT = 60000;
-async function ocr(work, wanted = () => true) {
-  let thread, timer;
+const SPARE = 5000,
+  // Its memory only ever grows, so none is used for ever.
+  USES = 25;
+let spare = null;
+export function endReader() {
+  clearTimeout(spare?.timer);
+  spare?.thread.terminate();
+  spare = null;
+}
+async function ocr(work, wanted = () => true, reuse = false) {
+  let thread, timer, kit;
   const stopped = new Promise((_, no) => {
     timer = setTimeout(
       () => no(Object.assign(Error("Reading took too long"), { slow: true })),
@@ -411,6 +456,13 @@ async function ocr(work, wanted = () => true) {
     const { createWorker } = await import("tesseract.js");
     if (over || !wanted())
       throw Object.assign(Error("No longer wanted"), { closed: true });
+    if (reuse && spare) {
+      kit = spare;
+      spare = null;
+      clearTimeout(kit.timer);
+      thread = kit.thread;
+      return Promise.race([work(kit.worker), kit.broken]);
+    }
     const root = location.origin + "/ocr/";
     // The library hands its worker over only once everything is loaded, so one
     // stuck while loading could not be ended. It is created before the call
@@ -435,14 +487,27 @@ async function ocr(work, wanted = () => true) {
     } finally {
       globalThis.Worker = Real;
     }
-    return Promise.race([ready.then(work), broken]);
+    return Promise.race([
+      ready.then((worker) => {
+        kit = { worker, thread, broken, uses: 0 };
+        return work(worker);
+      }),
+      broken,
+    ]);
   };
+  let good = false;
   try {
-    return await Promise.race([run(), stopped]);
+    const out = await Promise.race([run(), stopped]);
+    good = true;
+    return out;
   } finally {
     over = true;
     clearTimeout(timer);
-    thread?.terminate();
+    if (good && reuse && !spare && ++kit.uses < USES) {
+      spare = kit;
+      kit.broken.catch(() => spare === kit && endReader());
+      kit.timer = setTimeout(endReader, SPARE);
+    } else thread?.terminate();
   }
 }
 export const readPhoto = (photo) =>
@@ -454,7 +519,16 @@ export const readPhoto = (photo) =>
 // Resolves with { name: [text], number: [text], whole, width, height }, one text
 // per band. `enough(result)` says whether the bands gave something; if not, the
 // whole photo is read too, since the card may not fill the frame.
-export async function readCard(photo, enough, wanted) {
+// going: asked between the steps. Once it says no, the error has `closed` set.
+export async function readCard(
+  photo,
+  enough,
+  wanted,
+  { going = () => true, reuse = false } = {},
+) {
+  const check = () => {
+    if (!going()) throw Object.assign(Error("No longer wanted"), { closed: true });
+  };
   const img = await createImageBitmap(photo);
   try {
     return await ocr(async (worker) => {
@@ -467,6 +541,7 @@ export async function readCard(photo, enough, wanted) {
       };
       const canvas = document.createElement("canvas");
       for (const { of, box, tall, contrast, mode } of BANDS) {
+        check();
         const [x, y, w, h] = box,
           k = Math.min(8, Math.max(1, tall / img.height));
         canvas.width = Math.max(1, Math.round(img.width * w * k));
@@ -489,11 +564,12 @@ export async function readCard(photo, enough, wanted) {
         out[of].push((await worker.recognize(canvas)).data.text);
       }
       if (!enough(out)) {
+        check();
         await worker.setParameters({ tessedit_pageseg_mode: "11" });
         out.whole = (await worker.recognize(photo)).data.text;
       }
       return out;
-    }, wanted);
+    }, wanted, reuse);
   } finally {
     img.close();
   }

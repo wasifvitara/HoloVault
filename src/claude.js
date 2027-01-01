@@ -5,7 +5,7 @@
 // pictures here, so it is tested in Node (test/claude.mjs).
 import { base64, claude } from "./native.js";
 
-// cost: measured, for one photo.
+// cost: measured, for one photo. cents: the same for a phone-size photo, in US cents.
 // wear: whether what the model says about wear is used. On 25 pictures of cards
 // with none, clean and again tilted and blurred, Opus reported wear on 0 and 0,
 // Sonnet on 0 and 1, and Haiku on 10 and 21.
@@ -14,18 +14,21 @@ export const MODELS = [
     id: "claude-opus-5-6",
     name: "Opus 5.6",
     cost: "About 1 US cent a photo",
+    cents: 0.8,
     wear: true,
   },
   {
     id: "claude-sonnet-5-6",
     name: "Sonnet 5.6",
     cost: "About half a US cent a photo",
+    cents: 0.4,
     wear: true,
   },
   {
     id: "claude-haiku-5-5",
     name: "Haiku 5.5",
     cost: "About a thirtieth of a US cent a photo",
+    cents: 0.03,
     wear: false,
   },
 ];
@@ -33,6 +36,17 @@ export const MODELS = [
 export const modelName = (id) =>
   "Claude " +
   (MODELS.find((m) => m.id === id)?.name || id.replace(/^claude-/, ""));
+// What n photos come to, in words.
+export function costOf(model, n) {
+  const cents = model.cents * n;
+  return cents < 0.1
+    ? "less than a tenth of a US cent"
+    : cents >= 100
+      ? "about US$" + (cents / 100).toFixed(2)
+      : "about " +
+        (cents < 10 ? +cents.toFixed(1) : Math.round(cents)) +
+        (cents.toFixed(1) === "1.0" ? " US cent" : " US cents");
+}
 const KEY = "claudeModel";
 export function chosenModel() {
   const id = globalThis.localStorage?.getItem(KEY);
@@ -308,6 +322,23 @@ export class ClaudeError extends Error {
         ? said.replace(/\s+/g, " ").trim().slice(0, 300)
         : "";
   }
+}
+// What a refusal means for the photos after it, when many are sent in a row.
+//   "next"   it was about this photo. Another may do better; this one would not
+//   "wait"   nothing was sent, and it passes by itself
+//   "unsure" it may have been charged, so nobody but the owner sends it again
+//   "stop"   it would be the same for every photo until the owner does something
+const MEANS = {
+  next: "photo unchecked too-large size bad-request refusal cut schema stopped",
+  wait: "busy slow_down rate-limited locked",
+  unsure: "failed late trouble odd down",
+};
+export function meansFor(code) {
+  const c = String(code).replace(/^server:/, "");
+  return (
+    Object.keys(MEANS).find((k) => MEANS[k].split(" ").includes(c)) ||
+    (Object.hasOwn(SAY, code) ? "stop" : "unsure")
+  );
 }
 // A plain sentence or two for the owner. Text, never markup.
 export const explain = (e) =>

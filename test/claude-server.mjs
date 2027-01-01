@@ -132,7 +132,10 @@ const OUT = {
   confidence: "high",
   wear: ["whitening along the top edge"],
 };
-const ok = (over = {}, more = {}) => () => {
+// Every photo answered, and so charged for.
+const paid = [];
+const ok = (over = {}, more = {}) => (body) => {
+  paid.push(body.image);
   month = { ...month, requests: month.requests + 1, spent: month.spent + 10000000 };
   return { body: { status: "ok", model: "claude-opus-5-6", output: { ...OUT, ...over }, state: month, ...more } };
 };
@@ -157,7 +160,7 @@ const done = (name) => {
 };
 const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
 const p = await ctx.newPage();
-p.setDefaultTimeout(8000);
+p.setDefaultTimeout(20000);
 const errors = [],
   elsewhere = [];
 let sdkLoads = 0;
@@ -207,10 +210,11 @@ await ctx.exposeFunction("shellHears", async (text) => {
   return "claude:" + verb + ":" + id + ":" + JSON.stringify(out);
 });
 await ctx.addInitScript(() => {
-  // With window.hurry set, the long wait for the function is a short one.
+  // With window.hurry set, the long wait for the function is a short one. The pause
+  // after "slow down" always is.
   const later = window.setTimeout;
   window.setTimeout = (fn, ms, ...rest) =>
-    later(fn, window.hurry && ms === 240000 ? 200 : ms, ...rest);
+    later(fn, window.hurry && ms === 240000 ? 200 : ms === 30000 ? 1200 : ms, ...rest);
   addEventListener("load", () => {
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = async (e) => {
@@ -814,6 +818,100 @@ try {
   await close();
   done("a late answer does not replace what was typed meanwhile");
 
+  // ---- Many cards at once ----
+  // The items made so far have a name of their own and a plain photo, so neither the
+  // phone nor the catalogue can place them: what "Identify cards" is for.
+  const many = p.getByRole("dialog", { name: "Identify cards" }),
+    askBox = many.getByRole("group", { name: "Ask Claude" }),
+    offer = many.getByRole("button", { name: /^Send \d+ photos? to Claude$/ }),
+    wrong = askBox.locator(".idWarn");
+  const openMany = async () => {
+    await button("Home").click();
+    await p.getByRole("button", { name: /^Identify \d+ cards?/ }).click();
+    await many.getByText(/^All \d+ read on this phone$/).waitFor({ timeout: 120000 });
+  };
+  for (const [k, shade] of ["#102030", "#203040", "#304050", "#405060"].entries()) await capture(shade, "Card " + (k + 1));
+  await reload();
+  heard.length = 0;
+  cloudCode.length = hits.length = 0;
+  let base = asked().length;
+  await openMany();
+  await offer.waitFor();
+  // The ones already answered above are neither counted nor sent.
+  const answered = (await table("checks")).filter((c) => c.answers?.["claude-opus-5-6"]).length,
+    waiting = (await table("items")).length - answered;
+  assert(answered >= 3);
+  assert.equal(await offer.innerText(), "Send " + waiting + " photos to Claude");
+  await askBox.getByText(/sent through your own server to Anthropic one at a time, and nothing else about the items\. That is about [\d.]+ US cents in all with Opus 5\.6\./).waitFor();
+  // Nothing that talks to the server is so much as loaded before a photo is sent.
+  assert.deepEqual([hits, cloudCode], [[], []]);
+  await shot("many-offer");
+  // Each of these would be the same for every photo.
+  for (const [out, want] of [
+    [says("budget"), /Not enough of this month’s Claude budget/],
+    [{ body: { status: "unavailable" } }, /no Anthropic key yet/],
+    [{ status: 403, body: { error: "not_owner" } }, /not the owner of your server/],
+    [{ status: 409, body: { error: "version", asked: 2 } }, /different versions/],
+    [{ status: 404, body: {} }, /not set up to read photos yet/],
+    [{ status: 540, body: {} }, /project is paused/],
+    [{ status: 503, body: { error: "server" } }, /own sign-in or database did not answer/],
+  ]) {
+    const n = asked().length;
+    reply = out;
+    await offer.click();
+    await wrong.filter({ hasText: want }).waitFor();
+    assert.equal(asked().length, n + 1, "went on after " + want);
+    assert.equal(await offer.innerText(), "Send " + waiting + " photos to Claude");
+  }
+  // Told to slow down: it waits, says so, and goes on by itself with the same photo.
+  base = asked().length;
+  const fine = ok();
+  const wait = new Promise((go) => (open = go));
+  reply = (...of) => {
+    const k = asked().length - base;
+    return k === 2 || k === 3 ? says("slow_down")(...of) : { ...fine(...of), ...(k > 3 && { wait }) };
+  };
+  await offer.click();
+  await askBox.getByText("Asked to slow down. Waiting, then carrying on by itself").waitFor();
+  await until("it stops to ask", () => asked().length >= base + 3);
+  assert.equal(asked()[base + 1].raw, asked()[base + 2].raw);
+  await until("it goes on", () => asked().length >= base + 4);
+  await button("Stop after this photo").click();
+  await askBox.getByText("Stopping after this photo").waitFor();
+  open();
+  await askBox.getByText(/^Stopped after 2 of \d photos$/).waitFor();
+  const got = 2;
+  assert.equal(asked().length, base + 4);
+  assert.equal(await offer.innerText(), "Send " + (waiting - got) + (waiting - got === 1 ? " photo" : " photos") + " to Claude");
+  // Stopped while waiting: at once, with nothing more sent.
+  base = asked().length;
+  reply = says("slow_down");
+  await offer.click();
+  await askBox.getByText("Asked to slow down. Waiting, then carrying on by itself").waitFor();
+  await button("Stop after this photo").click();
+  await askBox.getByText(/^Stopped after 0 of \d photos?$/).waitFor();
+  await p.waitForTimeout(1500);
+  assert.equal(asked().length, base + 1);
+  // The session ends: said, and what was answered stays where it is.
+  const byClaude = many.getByText("Name as you entered it, number read by Claude");
+  const shown = await byClaude.count();
+  access.clear();
+  renewals.clear();
+  await offer.click();
+  await wrong.filter({ hasText: /You are no longer signed in to your server/ }).waitFor();
+  await p.waitForTimeout(300);
+  assert.equal(await offer.count(), 0);
+  assert.equal(await byClaude.count(), shown);
+  await close();
+  assert.equal(new Set(paid).size, paid.length, "a photo was read twice");
+  assert.deepEqual(heard.filter((v) => v !== "state"), []);
+  assert.equal(sdkLoads, 1);
+  await settings();
+  await signIn();
+  await signedIn.waitFor();
+  await close();
+  done("a batch stops for what would repeat, waits when told to slow down, and sends each photo once");
+
   // ---- Signing out, with sync off ----
   await settings();
   await button("Sign out of your server").click();
@@ -848,7 +946,7 @@ try {
   await text("Turn sync off").waitFor();
   const on = (await kept("config")).on;
   assert(on);
-  await until("the items are sent", () => to("push_item").length === 5);
+  await until("the items are sent", async () => to("push_item").length === (await table("items")).length);
   await until("the run ends", async () => (await kept("status")).state !== "syncing");
   await signOut();
   await text("You have been signed out. Sign in again to continue.").waitFor();

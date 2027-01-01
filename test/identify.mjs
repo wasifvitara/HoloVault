@@ -4,6 +4,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { checkRow, isCardId } from "../src/schema.js";
 import {
+  asRead,
+  boxesFor,
+  certain,
   finishes,
   finishIn,
   guessName,
@@ -11,6 +14,7 @@ import {
   likeness,
   numbersIn,
   openIndex,
+  ownName,
   parse,
   pickNumbers,
   rank,
@@ -553,5 +557,32 @@ ok("a second answer replaces the first", () => {
   assert.equal(finishIn("Holo", ["Normal", "Holo"]), "Holo");
   assert.equal(finishIn(b, ["Holo", "Reverse holo"]), "Reverse holo");
   assert.equal(finishIn("151 #25", ["Holo"]), "");
+});
+ok("a name the app made up is not the owner's", () => {
+  for (const t of ["", "  ", "Pocket 3", "Card 12", undefined]) assert.equal(ownName(t), "");
+  for (const t of ["Pikachu", "Card 12 ex", "Pocket"]) assert.equal(ownName(t), t);
+});
+ok("certain is one printing with nothing left to check", () => {
+  const yes = { ok: true, text: "" },
+    best = (...evidence) => ({ kind: "number", tied: 1, best: { evidence } });
+  assert.equal(certain(best(yes, yes)), true);
+  assert.equal(certain(best(yes, { ok: false, text: "" })), false);
+  assert.equal(certain({ ...best(yes), tied: 2 }), false);
+  assert.equal(certain({ ...best(yes), kind: "loose" }), false);
+  assert.equal(certain({ ...best(yes), kind: "name" }), false);
+  assert.equal(certain({ best: null, kind: "", tied: 0 }), false);
+});
+ok("the owner's name comes first, then Claude's reading, then the phone's", () => {
+  const parsed = { name: "Mew", from: "known", exact: false, read: "Mevv", numbers: [{ text: "60/64", number: "60" }] },
+    told = { name: "Pikachu", number: "58/102", confidence: "low" };
+  const read = (...a) => {
+    const b = boxesFor(...a),
+      r = asRead(b);
+    return [b.name, b.number, r.sure, r.heard, r.claudeName, r.claudeNumber];
+  };
+  assert.deepEqual(read("", parsed, null), ["Mew", "60/64", true, "Mevv", false, false]);
+  assert.deepEqual(read("", parsed, told), ["Pikachu", "58/102", false, "", true, true]);
+  assert.deepEqual(read("", parsed, { ...told, confidence: "high", number: "" }), ["Pikachu", "60/64", true, "", true, false]);
+  assert.deepEqual(read("Abra", parsed, told), ["Abra", "58/102", true, "", false, true]);
 });
 console.log("identify tests passed: " + passed);

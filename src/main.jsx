@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Star,
+  ScanSearch,
   Search,
   X,
   Plus,
@@ -82,7 +83,9 @@ import { Sync } from "./SyncPanel";
 import { Claude } from "./ClaudePanel";
 import { configured } from "./claudeserver.js";
 import { Identify, Finish, Picture, Remember } from "./Identify.jsx";
-import { setName } from "./identify.js";
+import { printing } from "./identify.js";
+import { Many } from "./IdentifyMany.jsx";
+import { toIdentify } from "./many.js";
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { Sheet, Chart, CaptureGuide } from "./Motion";
@@ -215,6 +218,11 @@ function App() {
   const show = (next, discard = false) => {
     if (held.current || at !== place.current) return;
     if (next && unsaved.current && !discard) return;
+    // An item opened from "Identify cards" closes to where it was opened from.
+    if (!closing && modal?.back)
+      next = next
+        ? { back: modal.back, seek: false, ...next }
+        : modal.back;
     move();
     if (
       !next &&
@@ -314,6 +322,17 @@ function App() {
     .filter((c) => fresh(c, fx) && price(c, fx));
   const needs = (i) => i.auth === "Unchecked" || i.auth === "Needs review";
   const review = owned.filter(needs);
+  const unknown = React.useMemo(() => toIdentify(items), [items]);
+  const identify = unknown.length > 0 && (
+    <button className="row panel" onClick={() => show({ type: "many" })}>
+      <ScanSearch />
+      <span className="grow">
+        <b>Identify {unknown.length === 1 ? "1 card" : unknown.length + " cards"}</b>
+        <small>Photos with no printing chosen yet</small>
+      </span>
+      <ChevronRight />
+    </button>
+  );
   const money = (n) =>
     hidden
       ? "••••"
@@ -602,6 +621,7 @@ function App() {
                   <ChevronRight />
                 </button>
               )}
+              {identify}
               {owned.length > 0 && (
                 <>
                   <div className="heading">
@@ -656,6 +676,7 @@ function App() {
                 current={filter}
                 on={choose}
               />
+              {filter === "Review" && identify}
               <div className="grid" key={filter}>
                 {visible.map((i) => (
                   <button key={i.id} onClick={() => edit(i)}>
@@ -823,6 +844,7 @@ function App() {
                 scan: "Add to vault",
                 live: "Live scan",
                 item: "Item details",
+                many: "Identify cards",
                 guide: "Card guide",
               }[modal.type]
             }
@@ -836,8 +858,25 @@ function App() {
             {modal.type === "live" && (
               <LiveScan {...{ say, go, blank, closing }} back={scan} />
             )}
+            {modal.type === "many" && (
+              <Many
+                items={unknown}
+                near={modal.near}
+                ready={!!data}
+                {...{ catalog, shot, say }}
+                open={(i, near) =>
+                  show({
+                    type: "item",
+                    i,
+                    seek: true,
+                    back: { type: "many", near },
+                  })
+                }
+              />
+            )}
             {modal.type === "item" && (
               <Item
+                seeking={modal.seek}
                 {...{
                   initial: modal.i,
                   captured: modal.pics,
@@ -1116,7 +1155,9 @@ const inline = (url, k) => {
   } catch {}
   return { id: "inline-" + k, url, blob };
 };
+// seeking: open with the card match showing, as soon as the photos are there.
 function Item({
+  seeking,
   initial,
   captured,
   items,
@@ -1210,6 +1251,7 @@ function Item({
       setLost((it.photoIds?.length || 0) - list.length);
       change(list.map(view));
       setHold("");
+      if (seeking && it.category === "Pokémon" && list[0]?.blob) look(list[0].id);
     };
     if (!captured)
       load().catch(() => live.current && say("Photos could not be loaded"));
@@ -1520,12 +1562,7 @@ function Item({
             const at = spot();
             if (fetched) await db.cards.put(c);
             if (!open() || !asked() || spot() !== at) return;
-            patch({
-              ref: c.id,
-              name: c.name,
-              detail: setName(c) + " #" + c.localId,
-              auth: "Needs review",
-            });
+            patch(printing(c));
             choose(c.id);
             setMatches({ of: "", list: [] });
             look("");

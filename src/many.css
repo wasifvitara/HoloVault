@@ -1,0 +1,147 @@
+/* "Identify cards". A long list: what is off screen is neither laid out nor painted. */
+.many {
+  --amber: #ffcf7a;
+}
+.manyWork,
+.manyAsk {
+  padding: 16px;
+}
+.manyWork .row {
+  padding: 0;
+  border: 0;
+}
+.manyWork .meter {
+  margin-top: 14px;
+}
+.manyPause {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 48px;
+  padding: 0 6px;
+  color: var(--mint);
+}
+.manyPause svg {
+  width: 18px;
+}
+.manyAsk p {
+  margin: 0;
+}
+.manyAsk b + small,
+.manyAsk b + p,
+.manyAsk p + p {
+  display: block;
+  margin-top: 8px;
+}
+.manyAsk p.idWarn,
+.many .idWarn {
+  display: flex;
+  color: var(--amber);
+}
+.many .wide + small {
+  display: block;
+  margin-top: 8px;
+}
+.many .tabs.choices {
+  flex-wrap: nowrap;
+}
+.many .tabs.choices button {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 4px;
+}
+.manyHint {
+  margin-top: 12px;
+  color: var(--dim);
+  font-size: 13px;
+}
+.manyList {
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.manyCard {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr);
+  gap: 0 14px;
+  padding: 18px 0 10px;
+  border-top: 1px solid var(--edge);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+.manyPics img,
+.manyPics .idBlank {
+  display: grid;
+  width: 100%;
+  aspect-ratio: 0.716;
+  object-fit: contain;
+  border-radius: 9px;
+  background: #0d131c;
+}
+.manyPics.two {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.manyPics.two + .manyText {
+  grid-column: 1 / -1;
+}
+.manyText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.manyText > * {
+  display: block;
+}
+.manyText .idName {
+  margin-top: 2px;
+}
+.manyText .idFacts {
+  margin: 8px 0 6px;
+}
+.manyText > .idWarn {
+  margin-top: 10px;
+  font-size: 13px;
+}
+.manyName {
+  margin-bottom: 4px;
+}
+.manyCheck {
+  color: var(--amber);
+  font-size: 13px;
+}
+.manyCard .links {
+  grid-column: 1 / -1;
+  margin-top: 8px;
+}
+.manyCard .links button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 48px;
+}
+.manyFoot {
+  position: sticky;
+  bottom: -32px;
+  z-index: 1;
+  margin: 8px 0 -32px;
+  padding: 10px 0 calc(18px + env(safe-area-inset-bottom));
+  background: linear-gradient(#0000, var(--surface) 14px);
+}
+.manyFoot .wide {
+  margin-top: 6px;
+}
+.manyFoot .row {
+  padding: 4px 0;
+}
+.manyFoot .row button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 48px;
+  padding: 0 12px;
+  color: var(--mint);
+}

@@ -679,6 +679,62 @@ function apart(x, n, top, list) {
   return "number " + card.localId + " matches";
 }
 
+// ---- What goes into the boxes --------------------------------------------
+// The single-card panel and the screen for many cards must suggest the same
+// printing for the same card, so both take these from here.
+
+// The name the owner gave an item, or "". "Pocket 3" and "Card 3" are what the
+// binder and the live scan call a card they know nothing about.
+export const ownName = (name) => {
+  const t = String(name ?? "").trim();
+  return /^((Pocket|Card) \d+)?$/.test(t) ? "" : t.slice(0, NAME_MAX);
+};
+// The boxes before the owner has touched them: their own name first, then what
+// Claude read, then what the phone did.
+// own      from ownName
+// parsed   from parse()
+// told     Claude's reading, { name, number, confidence }, or null
+export const boxesFor = (own, parsed, told) => ({
+  name: own || told?.name || parsed.name,
+  ownName: !!(own || told?.name),
+  number: told?.number || parsed.numbers[0]?.text || "",
+  ownNumber: !!told?.number,
+  parsed,
+  told,
+});
+// What the boxes say, ready for rank(): { n, claudeName, claudeNumber, sure, heard }.
+// ownName, ownNumber: the box holds someone's words, and not what the phone read.
+export function asRead({ name, ownName, number, ownNumber, parsed, told }) {
+  // A box still holding Claude's words. They are matched as typed ones are, except
+  // that a name Claude was less sure of does not rule a card out.
+  const claudeName = ownName && !!told?.name && told.name === name,
+    claudeNumber = ownNumber && !!told?.number && told.number === number;
+  return {
+    claudeName,
+    claudeNumber,
+    // As read until the owner touches the box, then exactly as typed.
+    n: ownNumber ? typedNumber(number) : (parsed?.numbers[0] ?? null),
+    sure: ownName
+      ? !claudeName || told.confidence === "high"
+      : parsed?.from === "known" && !ownNumber,
+    heard:
+      !ownName && parsed?.from === "known" && !parsed.exact
+        ? parsed.read.slice(0, 40)
+        : "",
+  };
+}
+// Whether rank() left nothing to check: one printing, on both the name and the
+// number, and no piece of evidence that the panel would show in amber.
+export const certain = ({ best, kind, tied }) =>
+  kind === "number" && tied === 1 && best.evidence.every((e) => e.ok);
+// What choosing a printing changes about an item, and all that it changes.
+export const printing = (c) => ({
+  ref: c.id,
+  name: c.name,
+  detail: setName(c) + " #" + c.localId,
+  auth: "Needs review",
+});
+
 // ---- Finish --------------------------------------------------------------
 const FINISH = {
   normal: "Normal",

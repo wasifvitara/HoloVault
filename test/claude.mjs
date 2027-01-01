@@ -10,9 +10,11 @@ const {
   ask,
   carry,
   claudeState,
+  costOf,
   dollars,
   ENDPOINT,
   explain,
+  meansFor,
   MODELS,
   monthName,
   PROMPT,
@@ -425,6 +427,47 @@ await test("money is whole nano-dollars", async () => {
   assert.equal(dollars(0), "US$0.00");
   assert.equal(dollars(333000), "US$0.0003");
   assert.equal(dollars(5e9), "US$5.00");
+});
+
+await test("what a batch costs is said in round figures", () => {
+  const [opus, sonnet, haiku] = MODELS;
+  for (const [model, n, want] of [
+    [opus, 1, "about 0.8 US cents"],
+    [sonnet, 23, "about 9.2 US cents"],
+    [opus, 23, "about 18 US cents"],
+    [opus, 300, "about US$2.40"],
+    [haiku, 1, "less than a tenth of a US cent"],
+    [haiku, 40, "about 1.2 US cents"],
+  ])
+    assert.equal(costOf(model, n), want);
+});
+
+await test("every refusal says what it means for the photos after it", () => {
+  for (const [code, want] of [
+    ["server:budget", "stop"],
+    ["budget", "stop"],
+    ["no-key", "stop"],
+    ["key", "stop"],
+    ["rejected", "stop"],
+    ["server:signed-out", "stop"],
+    ["server:not-owner", "stop"],
+    ["server:version", "stop"],
+    ["server:unavailable", "stop"],
+    ["server:stuck", "stop"],
+    ["server:slow_down", "wait"],
+    ["server:busy", "wait"],
+    ["locked", "wait"],
+    ["refusal", "next"],
+    ["server:bad-request", "next"],
+    ["photo", "next"],
+    ["failed", "unsure"],
+    ["server:late", "unsure"],
+    ["server:trouble", "unsure"],
+    // Not one of ours: nobody can say whether it was charged.
+    ["something else", "unsure"],
+    [undefined, "unsure"],
+  ])
+    assert.equal(meansFor(code), want, code);
 });
 
 console.log("Claude request tests passed: " + passed);

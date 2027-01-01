@@ -10,19 +10,19 @@ import React, {
   useState,
 } from "react";
 import { Check, Globe, Layers, TriangleAlert, X } from "lucide-react";
-import { db, art, card, search, readCard } from "./data";
-import { BANDS, READING } from "./bands.js";
+import { art, card, search } from "./data";
+import { BANDS } from "./bands.js";
 import { AskClaude } from "./ClaudePanel";
-import { keyOf } from "./checks";
+import { loadIndex, readingOf, remember } from "./reading.js";
 import {
+  asRead,
   finishes,
   finishIn,
   NAME_MAX,
   NUMBER_MAX,
   numbersIn,
-  openIndex,
+  ownName as ownNameIn,
   parse,
-  pickNumbers,
   rank,
   setName,
   typedNumber,
@@ -46,90 +46,12 @@ const CORNERS = [
   tallest(NUMBERS.filter(onRight)),
 ];
 
-// The index of English cards is loaded the first time it is needed. Without it
-// saved and starter cards still work, and the next panel tries again.
-let index = null;
-const loadIndex = () =>
-  (index ??= import("./catalogue.json").then(
-    (m) => openIndex(m.default),
-    () => {
-      index = null;
-      return [];
-    },
-  ));
-// Readings under way, by photo: { done, users }. A photo is read once however
-// often the panel or the editor is closed and opened meanwhile.
-const running = new Map();
-// Readings of photos not saved yet, for as long as the photo is in memory.
-const held = new WeakMap();
-// Kept only for a photo in the vault. Readings of deleted photos go at the same
-// time, so the text of a card does not outlive it for long.
-const keep = (photo, reading) =>
-  db
-    .transaction("rw", db.photos, db.checks, async () => {
-      if (!(await db.photos.where("id").equals(photo).count())) return;
-      const rows = await db.checks.where("id").startsWith("t:").primaryKeys();
-      const live = new Set(
-        await db.photos
-          .where("id")
-          .anyOf(rows.map((k) => k.slice(2)))
-          .primaryKeys(),
-      );
-      await db.checks.bulkDelete(rows.filter((k) => !live.has(k.slice(2))));
-      await db.checks.put({ id: "t:" + photo, v: READING, ...reading });
-    })
-    .catch(() => {});
-// user: a ref that is true while the panel that asked is still there. Nothing is
-// started for one that has gone.
-async function readingOf(photo, user) {
-  const row = await db.checks.get("t:" + photo.id).catch(() => null);
-  if (
-    row?.v === READING &&
-    Array.isArray(row.name) &&
-    Array.isArray(row.number)
-  )
-    return row;
-  const key = keyOf(photo);
-  for (;;) {
-    if (!user.current) throw Error("Closed");
-    let done = held.get(photo.blob);
-    if (!done) {
-      let run = running.get(key);
-      if (!run) {
-        const users = new Set();
-        run = {
-          users,
-          done: readCard(
-            photo.blob,
-            (r) => pickNumbers(r.number).length > 0,
-            () => [...users].some((u) => u.current),
-          ).finally(() => running.delete(key)),
-        };
-        running.set(key, run);
-      }
-      run.users.add(user);
-      try {
-        done = await run.done;
-      } catch (e) {
-        // Given up on because the panel before this one had closed.
-        if (e?.closed && user.current) continue;
-        throw e;
-      }
-      held.set(photo.blob, done);
-    }
-    await keep(photo.id, done);
-    return done;
-  }
-}
-
 // Rendered for as long as the editor shows the photo. A new photo is usually
 // read before it is saved, so its reading is stored when the editor closes.
 export function Remember({ photo }) {
   useEffect(
     () => () => {
-      Promise.resolve(held.get(photo.blob) || running.get(keyOf(photo))?.done)
-        .then((r) => r && keep(photo.id, r))
-        .catch(() => {});
+      remember(photo);
     },
     [],
   );
@@ -176,10 +98,7 @@ export function Picture({ c, online, alt = "" }) {
 }
 
 export function Identify({ photo, name: typed, notes, onNotes, catalog, on }) {
-  // "Pocket 3" is what the binder scan calls a card it knows nothing about.
-  const [own] = useState(() =>
-    /^(Pocket \d+)?$/.test(typed.trim()) ? "" : typed.trim().slice(0, NAME_MAX),
-  );
+  const [own] = useState(() => ownNameIn(typed));
   const [reading, setReading] = useState(null),
     // What the phone made of the photo. null until it has finished or failed.
     [phone, setParsed] = useState(null),
@@ -263,19 +182,14 @@ export function Identify({ photo, name: typed, notes, onNotes, catalog, on }) {
   // The boxes are there as soon as either reading has something for them.
   const byClaude = !!(told?.name || told?.number),
     parsed = phone ?? (byClaude ? NOTHING : null);
-  // As read until the owner touches the box, then exactly as typed.
-  const n = ownNumber ? typedNumber(number) : (parsed?.numbers[0] ?? null);
-  // A box still holding Claude's words. They are matched as typed ones are, except
-  // that a name Claude was less sure of does not rule a card out.
-  const claudeName = ownName && !!told?.name && told.name === name,
-    claudeNumber = ownNumber && !!told?.number && told.number === number;
-  const sure = ownName
-    ? !claudeName || told.confidence === "high"
-    : parsed?.from === "known" && !ownNumber;
-  const heard =
-    !ownName && parsed?.from === "known" && !parsed.exact
-      ? parsed.read.slice(0, 40)
-      : "";
+  const { n, claudeName, claudeNumber, sure, heard } = asRead({
+    name,
+    ownName,
+    number,
+    ownNumber,
+    parsed,
+    told,
+  });
   // Worked out with every change and not a moment later, so what is shown always
   // belongs to what is in the boxes.
   const result = useMemo(() => {
