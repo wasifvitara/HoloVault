@@ -24,6 +24,7 @@
     "test:identify-ui": "node test/identify-ui.mjs",
     "test:claude": "node test/claude.mjs",
     "test:claude-ui": "node test/claude-ui.mjs",
+    "test:shell": "node test/shell.mjs",
     "test:detect": "node test/detect.mjs",
     "test:live": "node test/live.mjs"
   },
