@@ -2,6 +2,15 @@
 
 A local-first Android collection tracker. See [the product requirements and current scope](PRD.md) and [the engineering handoff](CLAUDE.md).
 
+## What changed in 0.6
+
+HoloVault can now scan cards with its own camera. This is the first version that asks for the camera permission.
+
+- **Live scan.** Scan → Live scan shows the rear camera inside the app, outlines the card it finds, and photographs it when the card is steady, fills enough of the frame and is sharp and light enough. A manual shutter always works, with or without an outline. Each capture is straightened and cropped to the card; the uncorrected frame is kept beside it in case the outline was wrong.
+- **Card after card.** Captures collect in a tray that is saved on the phone as you go, so closing the scanner or the app loses nothing. Any capture can be removed, retaken or turned. Saving creates one draft item per capture, in order, marked "Needs review". The same card is not captured twice unless you tap the shutter for another copy.
+- **Camera rules.** The camera runs only while the scanner is open and the app is on screen, unlocked and the one in use. It stops when the scanner closes, when the app locks, when you leave the app and in the Recents view, and comes back by itself when you return. The app does not take the page's word for it: it reads Android's own record of its camera use, and if the camera is still on three seconds after it should have stopped, it ends the page that holds it and opens a fresh one. If even that fails, the app closes itself. Frames are processed on the phone and never stored or sent; only captures are kept.
+- **If you refuse the permission.** Live scan explains how to turn it on in Android's settings. Choosing existing photos still works. Taking a photo with Android's own camera app from HoloVault needs the same permission, because Android does not let an app that declares the camera permission open the camera app without it.
+
 ## What changed in 0.5
 
 Scanning got more trustworthy. Everything here runs on the phone and needs no new permission.
@@ -60,7 +69,7 @@ npm test
 
 The first build downloads public starter thumbnails and copies the local OCR worker, WASM and English data from npm. Tests need Google Chrome and use temporary browser profiles. The browser preview is a test harness. Android camera, system prompts, notifications, the app lock and document export require the APK.
 
-`npm test` builds without cloud settings and runs the backup container tests, the sync encryption tests, the Android bridge tests, the photo measurement and card matching tests, the database-level backup and storage tests, the interface suite and the scanning and card identification suites. `npm run test:scale` measures a 1,000 item vault and takes longer. `npm run test:sync` runs two simulated phones against a local Supabase stack and needs Docker; the server's own tests are described in [supabase/README.md](supabase/README.md). `node test/inspect.mjs` decrypts a backup on a computer and prints a content digest, which is how two backups are compared exactly.
+`npm test` builds without cloud settings and runs the backup container tests, the sync encryption tests, the Android bridge tests, the photo measurement, card matching and card detection tests, the database-level backup and storage tests, the interface suite and the scanning, card identification and live scanner suites. `npm run test:scale` measures a 1,000 item vault and takes longer. `npm run test:sync` runs two simulated phones against a local Supabase stack and needs Docker; the server's own tests are described in [supabase/README.md](supabase/README.md). `node test/inspect.mjs` decrypts a backup on a computer and prints a content digest, which is how two backups are compared exactly.
 
 `node catalogue.mjs` refreshes `src/catalogue.json`, the bundled index of English cards and sets, from the public TCGdex catalogue in two requests. Run it by hand when new sets come out. It is never run by a build or a test.
 
@@ -68,7 +77,7 @@ Builds create an ignored signing keystore and password under .local on the first
 
 ## Privacy and data
 
-Inventory and photos use private WebView IndexedDB on the device. Camera scratch space is private and cleared after use. No advertising, analytics or developer keys. Photos are measured and read on the device and are never sent anywhere. Public lookups disclose search terms, card IDs and IP addresses to their respective services. Only values shaped like a catalogue ID are ever looked up. eBay links open the external browser with the search terms.
+Inventory and photos use private WebView IndexedDB on the device. Camera scratch space is private and cleared after use. The live scanner's camera frames stay in memory on the phone; captures you have not saved yet are kept in a local store that is left out of backups and of cloud sync. No advertising, analytics or developer keys. Photos are measured and read on the device and are never sent anywhere. Public lookups disclose search terms, card IDs and IP addresses to their respective services. Only values shaped like a catalogue ID are ever looked up. eBay links open the external browser with the search terms.
 
 Backups are encrypted on the device with AES-256-GCM under a key derived from your passphrase with PBKDF2-HMAC-SHA256 at 600,000 iterations. The file is authenticated in chunks, so a truncated, reordered or altered backup is rejected. The strength of a backup is the strength of its passphrase. There is no recovery path for a forgotten one.
 
@@ -77,6 +86,10 @@ Cloud sync, when on, uses the same primitives: a random vault key is wrapped und
 Android cloud backup and device-to-device transfer are switched off for this app. The collection moves only through its own encrypted backups and, if you turn it on, its own encrypted sync. There is no separate database encryption key: the local database is protected by Android's app sandbox, the device lock and the app lock, so keep a device lock enabled.
 
 ## Known limits
+
+- Live scan has been exercised on an emulator's virtual camera and on generated frames, not on real cards in a real room. Finding a card is weakest for black-bordered cards (the inner printed frame may be outlined), on tiled or cluttered surfaces, and when the card is small in the frame. A sheet of paper with a card's proportions is outlined too. When the outline is wrong, use the shutter and keep the uncorrected frame.
+- A card that runs off the edge of the frame is never captured by itself, but the scanner often says "No card found" there instead of asking you to move the whole card into view.
+- If the scanner's page freezes while you are using it, the app steps in only once you leave it: the camera is taken back about three seconds later and a fresh page opens. If the app ever has to close itself, it says why the next time you open it.
 
 - Reading a card's printed text is unreliable for the small collector number: on 25 clean catalogue pictures it was read 17 times, and far less often with tilt, blur or a card that does not fill the frame. Typing the number is the expected path. Full-art cards are the hardest.
 - Photo checks have not been tuned on real photos. If good photos get a badge, the limits in `src/quality.js` need loosening.
