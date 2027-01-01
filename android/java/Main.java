@@ -161,11 +161,18 @@ public class Main extends Activity {
   // callback changes it: a pause just to deliver a result keeps it and reports
   // nothing.
   private boolean top;
-  // The activity's window has the input focus. From Android 17 this is the only
+  // One of this app's windows has the input focus: the activity's, or that of
+  // the one dialog of its own that may be open. From Android 17 this is the only
   // word of the Recents view, which no longer takes the top position. Only
-  // Android's own callback changes it, and losing it to one of this app's own
-  // dialogs does not count.
+  // Android's own callbacks change the two it is made from.
   private boolean focused;
+  private boolean windowFocus;
+  private boolean dialogFocus;
+  // When a dialog of this app's own was last opened or closed. For a moment
+  // around that, neither window has the focus.
+  private long dialogAt;
+  private static final long FOCUS_HANDOVER = 300;
+  private final Runnable focusCheck = this::focusNow;
   private int gone;
   private long goneSince;
   private static final int GONE_LIMIT = 3;
@@ -414,15 +421,57 @@ public class Main extends Activity {
   // From Android 17, Recents leaves the activity resumed and on top and only
   // takes the window's focus. So does anything else drawn over the app that the
   // owner is now looking at: the notification shade, the other half of a split
-  // screen. A dialog of this app's own takes the focus too, and is not leaving,
-  // so that loss is not recorded.
+  // screen.
   public void onWindowFocusChanged(boolean has) {
     super.onWindowFocusChanged(has);
-    if (!has && (entry != null || question != null)) return;
+    windowFocus = has;
+    focusChanged();
+  }
+
+  // A dialog of this app's own takes the focus from the activity and is not
+  // leaving: the app has the focus while either window does. Called before the
+  // dialog is shown.
+  private void watchFocus(AlertDialog dialog) {
+    dialogAt = SystemClock.uptimeMillis();
+    dialog
+      .getWindow()
+      .getDecorView()
+      .getViewTreeObserver()
+      .addOnWindowFocusChangeListener(has -> {
+        // A dialog that has closed says nothing about the present.
+        if (dialog != entry && dialog != question) return;
+        dialogFocus = has;
+        focusChanged();
+      });
+  }
+
+  // The dialog has gone. The activity gets the focus back a moment later.
+  private void dialogClosed() {
+    dialogFocus = false;
+    dialogAt = SystemClock.uptimeMillis();
+    focusChanged();
+  }
+
+  // Gaining the focus counts at once. So does losing it, except while it is
+  // passing between the activity and a dialog of this app's own, when for a
+  // moment neither has it: then the loss counts only if it lasts.
+  private void focusChanged() {
+    main.removeCallbacks(focusCheck);
+    boolean passing =
+      entry != null ||
+      question != null ||
+      SystemClock.uptimeMillis() - dialogAt < FOCUS_HANDOVER;
+    if (windowFocus || dialogFocus || !passing) focusNow();
+    else main.postDelayed(focusCheck, FOCUS_HANDOVER);
+  }
+
+  private void focusNow() {
+    boolean now = windowFocus || dialogFocus;
+    if (now == focused) return;
     boolean was = resumed && top && focused;
-    focused = has;
-    if (was && !has) pauseCamera();
-    else if (!was && has && resumed && top) inUse();
+    focused = now;
+    if (was && !now) pauseCamera();
+    else if (!was && now && resumed && top) inUse();
   }
 
   // Resumed, on top and with the focus, whichever came last.
@@ -1031,8 +1080,12 @@ public class Main extends Activity {
               result.cancel()
             )
             .setOnCancelListener(d -> result.cancel())
-            .setOnDismissListener(d -> question = null)
+            .setOnDismissListener(d -> {
+              question = null;
+              dialogClosed();
+            })
             .create();
+          watchFocus(question);
           if (!security().getBoolean("screenshots", false)) question
             .getWindow()
             .addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -1493,7 +1546,10 @@ public class Main extends Activity {
       .setPositiveButton("Save", null)
       .setNegativeButton(android.R.string.cancel, null)
       .setOnDismissListener(d -> {
-        if (entry == d) entry = null;
+        if (entry == d) {
+          entry = null;
+          dialogClosed();
+        }
         field.setText("");
         claudeWork.execute(() -> {
           boolean done = removed[0]
@@ -1559,6 +1615,7 @@ public class Main extends Activity {
   private void showEntry(AlertDialog dialog) {
     dialog.setCanceledOnTouchOutside(false);
     entry = dialog;
+    watchFocus(dialog);
     dialog.show();
   }
 
@@ -1625,7 +1682,10 @@ public class Main extends Activity {
       .setPositiveButton("Raise", (d, w) -> agreed[0] = true)
       .setNegativeButton(android.R.string.cancel, null)
       .setOnDismissListener(d -> {
-        if (entry == d) entry = null;
+        if (entry == d) {
+          entry = null;
+          dialogClosed();
+        }
         claudeWork.execute(() -> {
           boolean stored = !agreed[0] || storeBudget(claude(), budget);
           tell(to, head + claudeState());
