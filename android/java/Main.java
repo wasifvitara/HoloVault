@@ -136,6 +136,9 @@ public class Main extends Activity {
   private long goneSince;
   private static final int GONE_LIMIT = 3;
   private static final long GONE_WINDOW = 120000;
+  // Why the app closed itself. Stored, so a number keeps its meaning.
+  private static final int CLOSED_PAGE = 1;
+  private static final int CLOSED_CAMERA = 2;
 
   private static final String CAMERA = "android.permission.CAMERA";
   // Request codes for the camera permission, a fresh one each time, so a late
@@ -283,6 +286,7 @@ public class Main extends Activity {
   // Resumed and on top, whichever came last.
   private void inUse() {
     resumeCamera();
+    explainClosing();
     if (answer != null) cameraAnswered(answer);
   }
 
@@ -514,7 +518,7 @@ public class Main extends Activity {
       // lose that, and with it any way to know the renderer is really gone.
       if (!endRenderer() && web != null) closePage();
     } else if (ending == RENDERER_ENDING && web != null) closePage();
-    else if (cameraOn()) quit();
+    else if (cameraOn()) quit(CLOSED_CAMERA);
     else ended();
   }
 
@@ -556,15 +560,42 @@ public class Main extends Activity {
     // Out of sight it can wait: onStart begins again.
     if (web == null || !unproven || !started) return;
     if (SystemClock.elapsedRealtime() - loadAt > CAMERA_GRACE) expectLoad();
-    else quit();
+    else quit(CLOSED_PAGE);
   }
 
   // The last resort. Finishing leaves the process running, and the camera
   // with it; ending the process takes both away.
-  private void quit() {
-    toast("HoloVault had to close. Open it again to carry on.");
+  private void quit(int reason) {
+    closing(reason);
     finish();
     android.os.Process.killProcess(android.os.Process.myPid());
+  }
+
+  // Android drops a message from an app that is not in use, so then the reason
+  // is kept for the next time it is opened. It waits for the disk: the process
+  // may end on the next line.
+  private void closing(int reason) {
+    if (started && resumed && top && !locked) toast(whyClosed(reason));
+    else closings().edit().putInt("reason", reason).commit();
+  }
+
+  // Once, and only to an owner who is looking at the open vault.
+  private void explainClosing() {
+    if (!active()) return;
+    int reason = closings().getInt("reason", 0);
+    if (reason == 0) return;
+    closings().edit().remove("reason").apply();
+    toast(whyClosed(reason));
+  }
+
+  private static String whyClosed(int reason) {
+    return reason == CLOSED_CAMERA
+      ? "HoloVault closed to switch the camera off. Your collection is safe."
+      : "HoloVault closed because its page kept stopping. Your collection is safe.";
+  }
+
+  private SharedPreferences closings() {
+    return getSharedPreferences("closings", MODE_PRIVATE);
   }
 
   private void watchCamera() {
@@ -593,6 +624,7 @@ public class Main extends Activity {
     web.setVisibility(View.VISIBLE);
     cover.setVisibility(View.GONE);
     resumeCamera();
+    explainClosing();
   }
 
   // Used for the first unlock and every relock.
@@ -960,7 +992,7 @@ public class Main extends Activity {
     }
     if (++gone > GONE_LIMIT) {
       // Starting again is not helping, so stop instead of looping.
-      toast("HoloVault could not stay open. Close other apps and try again.");
+      closing(CLOSED_PAGE);
       finish();
       return;
     }
