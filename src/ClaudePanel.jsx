@@ -21,6 +21,7 @@ import {
   explain,
   loadState,
   modelName,
+  monthName,
   MODELS,
   onClaudeState,
   QUALITY,
@@ -216,7 +217,7 @@ export function Claude({ say }) {
       </form>
       {state && (
         <p role="status">
-          This month: {state.requests}{" "}
+          {monthName(state.month)}: {state.requests}{" "}
           {state.requests === 1 ? "request" : "requests"},{" "}
           {dollars(state.spent)} of {dollars(state.budget)} counted. This is the
           app’s own count and it errs on the high side. Your Anthropic account
@@ -239,6 +240,16 @@ const held = (photo) => {
   if (!map.has(key)) map.set(key, {});
   return map.get(key);
 };
+// Why the last request for a photo gave nothing, { code, text }, by photo and model.
+// It may have been charged, so it is said even if the panel had closed by then.
+// Gone with the next request for it, or when the app closes.
+const failures = new Map();
+const failureOf = (photo, model) => failures.get(keyOf(photo))?.[model];
+function forget(key, model) {
+  const { [model]: _, ...others } = failures.get(key) || {};
+  if (Object.keys(others).length) failures.set(key, others);
+  else failures.delete(key);
+}
 const underWay = (photo, model) => running.get(keyOf(photo))?.[model];
 const stored = (photo) => typeof keyOf(photo) === "string";
 async function known(photo, model) {
@@ -253,6 +264,7 @@ function send(photo, model) {
   if (!running.has(key)) running.set(key, {});
   const mine = running.get(key);
   return (mine[model] ??= (async () => {
+    forget(key, model);
     try {
       const had = await known(photo, model);
       if (had) return had;
@@ -273,6 +285,12 @@ function send(photo, model) {
         ));
       if (!kept) held(photo)[model] = { ...reading, unkept: true };
       return held(photo)[model];
+    } catch (e) {
+      failures.set(key, {
+        ...failures.get(key),
+        [model]: { code: e.code, text: explain(e) },
+      });
+      throw e;
     } finally {
       // Only now that the answer is held and stored.
       delete mine[model];
@@ -342,7 +360,12 @@ export function AskClaude({
   }
   // An answer from earlier, or one still on its way, needs no new request.
   useEffect(() => {
-    if (!key) return;
+    const was = failureOf(photo, model.id);
+    // Said without a key only if that was the trouble, and not once there is one.
+    if (!key) {
+      if (was?.code === "no-key") setError(was.text);
+      return;
+    }
     if (underWay(photo, model.id)) {
       setChecked(true);
       go(false);
@@ -351,7 +374,9 @@ export function AskClaude({
     const still = begin();
     known(photo, model.id).then((r) => {
       if (r) show(r, still, false);
-      if (live.current) setChecked(true);
+      if (!live.current) return;
+      if (!r && was && was.code !== "no-key") setError(was.text);
+      setChecked(true);
     });
   }, [key]);
   // The shell can find there is no usable key only when a photo is to be sent. What

@@ -17,14 +17,18 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.system.ErrnoException;
 import android.system.OsConstants;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.Base64;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.*;
 import android.widget.EditText;
-import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 import java.io.*;
 import java.math.BigDecimal;
@@ -1415,20 +1419,56 @@ public class Main extends Activity {
     field.setFilters(
       new InputFilter[] { new InputFilter.LengthFilter(400) }
     );
-    FrameLayout box = new FrameLayout(this);
-    int side = Math.round(20 * getResources().getDisplayMetrics().density);
+    AlertDialog.Builder builder = new AlertDialog.Builder(this);
+    Context theme = builder.getContext();
+    float dp = getResources().getDisplayMetrics().density;
+    int inset = Math.round(4 * dp);
+    TextView about = new TextView(theme);
+    about.setTextAppearance(android.R.style.TextAppearance_Material_Subhead);
+    about.setPadding(inset, 2 * inset, inset, 2 * inset);
+    about.setText(
+      has
+        ? "A key is saved on this phone. Enter another to replace it, or remove it."
+        : "Use a key made only for HoloVault. It is kept encrypted on this phone and sent only to Anthropic."
+    );
+    // Not setError: its bubble lies over the buttons and takes their taps.
+    TextView problem = new TextView(theme);
+    problem.setTextAppearance(android.R.style.TextAppearance_Material_Body1);
+    android.content.res.TypedArray colours = theme.obtainStyledAttributes(
+      new int[] { android.R.attr.colorError }
+    );
+    problem.setTextColor(colours.getColor(0, 0xffff6e6e));
+    colours.recycle();
+    problem.setPadding(inset, 0, inset, inset);
+    // Always there, if empty, so that a screen reader hears it change.
+    problem.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+    field.addTextChangedListener(
+      new TextWatcher() {
+        public void beforeTextChanged(CharSequence s, int at, int n, int now) {}
+
+        public void onTextChanged(CharSequence s, int at, int was, int n) {}
+
+        public void afterTextChanged(Editable s) {
+          problem.setText("");
+        }
+      }
+    );
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    int side = Math.round(20 * dp);
     box.setPadding(side, 0, side, 0);
+    box.addView(about);
     box.addView(field);
+    box.addView(problem);
+    // All of it in one view that scrolls, and no setMessage: given both,
+    // Android no longer keeps room for the buttons on a small screen.
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(box);
     String[] entered = { null };
     boolean[] removed = { false };
-    AlertDialog.Builder builder = new AlertDialog.Builder(this)
+    builder
       .setTitle("Anthropic API key")
-      .setMessage(
-        has
-          ? "A key is saved on this phone. Enter another to replace it, or remove it."
-          : "Use a key made only for HoloVault. It is kept encrypted on this phone and sent only to Anthropic."
-      )
-      .setView(box)
+      .setView(scroll)
       .setPositiveButton("Save", null)
       .setNegativeButton(android.R.string.cancel, null)
       .setOnDismissListener(d -> {
@@ -1455,10 +1495,21 @@ public class Main extends Activity {
     Runnable save = () -> {
       String key = field.getText().toString().trim();
       if (!key.matches(CLAUDE_KEY)) {
-        field.setError(
+        problem.setText(
           key.startsWith(CLAUDE_ADMIN)
             ? "That is an admin key, which can change your whole Anthropic account. Make an ordinary API key for HoloVault."
             : "That is not an Anthropic API key. Paste the whole key, starting with sk-ant-."
+        );
+        // Once it has its height.
+        problem.post(() ->
+          problem.requestRectangleOnScreen(
+            new android.graphics.Rect(
+              0,
+              0,
+              problem.getWidth(),
+              problem.getHeight()
+            )
+          )
         );
         return;
       }
@@ -1546,7 +1597,7 @@ public class Main extends Activity {
       .setMessage(
         "Ask Claude could then spend up to " +
           dollars(budget) +
-          " US dollars a month with your Anthropic key. The budget is now " +
+          " a month with your Anthropic key. The budget is now " +
           dollars(now) +
           "."
       )
@@ -1570,7 +1621,7 @@ public class Main extends Activity {
   // Never rounded: the owner agrees to exactly this.
   private static String dollars(long nano) {
     BigDecimal d = BigDecimal.valueOf(nano, 9).stripTrailingZeros();
-    return "$" + (d.scale() < 2 ? d.setScale(2) : d).toPlainString();
+    return "US$" + (d.scale() < 2 ? d.setScale(2) : d).toPlainString();
   }
 
   // The key that seals the owner's key. It is made in the Android keystore and

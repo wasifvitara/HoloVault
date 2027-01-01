@@ -147,6 +147,17 @@ export const editKey = async () => take(await claude("key", undefined, DIALOG));
 export const BUDGET_MAX = 50;
 export const setBudget = async (dollars) =>
   take(await claude("budget", Math.round(dollars * 100) * 1e7, DIALOG));
+// The month the shell is counting, in words. It never goes back, so after a change
+// of the phone's clock it need not be the calendar's.
+export function monthName(month) {
+  const [, y, m] = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month) || [];
+  return y
+    ? new Date(+y, m - 1).toLocaleDateString("en-AU", {
+        month: "long",
+        year: "numeric",
+      })
+    : "This month";
+}
 export const dollars = (nano) =>
   "US$" +
   (nano / 1e9).toLocaleString("en-AU", {

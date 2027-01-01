@@ -14,6 +14,7 @@ const {
   ENDPOINT,
   explain,
   MODELS,
+  monthName,
   PROMPT,
   readingFrom,
   SCHEMA,
@@ -418,6 +419,9 @@ await test("money is whole nano-dollars", async () => {
     assert.equal((await setBudget(typed)).budget, +want);
     assert.equal(sent[0].message, want);
   }
+  assert.equal(monthName("2027-02"), "February 2027");
+  assert.equal(monthName("2026-12"), "December 2026");
+  for (const odd of ["2027-13", "2027-00", "", undefined]) assert.equal(monthName(odd), "This month");
   assert.equal(dollars(0), "US$0.00");
   assert.equal(dollars(333000), "US$0.0003");
   assert.equal(dollars(5e9), "US$5.00");

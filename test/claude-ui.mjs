@@ -307,7 +307,7 @@ try {
   await models.getByRole("button", { name: /^Opus 5.6/ }).click();
 
   const budget = field("Monthly budget in US dollars");
-  await p.getByText(/This month: 0 requests, US\$0.00 of US\$5.00 counted/).waitFor();
+  await p.getByText(/January 2027: 0 requests, US\$0.00 of US\$5.00 counted/).waitFor();
   assert.equal(await budget.inputValue(), "5");
   assert(await button("Save budget").isDisabled());
   for (const bad of ["", "-1", "50.01"]) {
@@ -342,7 +342,7 @@ try {
   }
   await tall(models);
   if (process.env.SHOTS) {
-    await p.getByText(/This month/).scrollIntoViewIfNeeded();
+    await p.getByText(/January 2027/).scrollIntoViewIfNeeded();
     await p.screenshot({ path: process.env.SHOTS + "/budget.png" });
     await p.locator("h2", { hasText: /^Claude$/ }).scrollIntoViewIfNeeded();
     await p.screenshot({ path: process.env.SHOTS + "/settings.png" });
@@ -562,7 +562,14 @@ try {
   await close();
   // Settings has the figures as they stand after the last answer.
   await settings();
-  await p.getByText("This month: " + state.requests + " requests, US$0.0" + state.requests).waitFor();
+  await p.getByText("January 2027: " + state.requests + " requests, US$0.0" + state.requests).waitFor();
+  await close();
+  // The shell's month, whatever the phone's calendar says.
+  state = { ...state, month: "2031-02" };
+  await settings();
+  await p.getByText("February 2031: " + state.requests + " requests").waitFor();
+  assert.equal(await p.getByText(/This month|January 2027/).count(), 0);
+  state = { ...state, month: "2027-01" };
   await close();
   ok("closing and reopening the panel does not send the photo again");
 
@@ -598,6 +605,89 @@ try {
   assert.equal(photos.length, once + 1);
   await close();
   ok("an item opened again finds the request on its way, and the photo is sent once");
+
+  // ---- A failure that arrives after the item has closed ----
+  await capture("#778899");
+  await field("Name").fill("Left early");
+  await button("Save item").click();
+  await p.locator(".sheet").waitFor({ state: "detached" });
+  const comeBack = async () => {
+    await button("Collection").click();
+    await p.getByText("Left early", { exact: true }).first().click();
+    await button("Identify card").waitFor();
+    await identify();
+  };
+  const leaveAndFail = async (out) => {
+    gate = new Promise((done) => (open = done));
+    answer = out;
+    const n = photos.length,
+      states = heard.filter((v) => v === "state").length;
+    await sendIt.click();
+    while (photos.length === n) await p.waitForTimeout(20);
+    await close();
+    open();
+    gate = null;
+    // The figures are asked for again once the request has settled.
+    while (heard.filter((v) => v === "state").length === states) await p.waitForTimeout(20);
+  };
+  const lost = warned.filter({
+    hasText: "The connection to Claude failed. If the photo got there, it may still be charged.",
+  });
+  await comeBack();
+  await leaveAndFail({ status: 0, error: "failed" });
+  const sentBy = photos.length;
+  for (let k = 0; k < 2; k++) {
+    await comeBack();
+    await lost.waitFor();
+    assert(await sendIt.isEnabled());
+    await close();
+  }
+  assert.equal(photos.length, sentBy);
+  // It belongs to the model that was asked.
+  await p.evaluate(() => localStorage.setItem("claudeModel", "claude-sonnet-5-6"));
+  await comeBack();
+  await sendIt.waitFor();
+  await p.waitForTimeout(200);
+  assert.equal(await warned.count(), 0);
+  await close();
+  await p.evaluate(() => localStorage.removeItem("claudeModel"));
+  // Gone as soon as the owner taps, and the next failure takes its place.
+  await comeBack();
+  await lost.waitFor();
+  gate = new Promise((done) => (open = done));
+  answer = reply({}, { stop_reason: "refusal", content: [] });
+  await sendIt.click();
+  await button("Claude is reading the photo").waitFor();
+  assert.equal(await warned.count(), 0);
+  open();
+  gate = null;
+  await warned.filter({ hasText: "Claude declined to read this photo." }).waitFor();
+  await close();
+  await comeBack();
+  await warned.filter({ hasText: "Claude declined to read this photo." }).waitFor();
+  assert.equal(await warned.count(), 1);
+  await close();
+  // Not kept once the app has closed.
+  await p.reload();
+  await p.locator("nav").waitFor();
+  await comeBack();
+  await sendIt.waitFor();
+  await p.waitForTimeout(200);
+  assert.equal(await warned.count(), 0);
+  // Nor after an answer.
+  await leaveAndFail({ status: 0, error: "failed" });
+  await comeBack();
+  await lost.waitFor();
+  answer = reply(reading());
+  await sendIt.click();
+  await read.waitFor();
+  assert.equal(await warned.count(), 0);
+  await close();
+  await comeBack();
+  await read.waitFor();
+  assert.equal(await warned.count(), 0);
+  await close();
+  ok("a failure that came after the item closed is said when it is opened again");
 
   // ---- A request come back to is not one just asked for ----
   await capture("#245689");

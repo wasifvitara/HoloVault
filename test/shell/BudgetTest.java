@@ -38,10 +38,10 @@ class BudgetTest {
     Check.that("also after a restart", Shell.budget(disk.open()), 400L);
 
     // What the owner is asked to agree to is never rounded.
-    Check.that("nothing", Shell.dollars(0), "$0.00");
-    Check.that("five", Shell.dollars(5000000000L), "$5.00");
-    Check.that("with cents", Shell.dollars(12340000000L), "$12.34");
-    Check.that("the most", Shell.dollars(50000000000L), "$50.00");
-    Check.that("the least", Shell.dollars(1), "$0.000000001");
+    Check.that("nothing", Shell.dollars(0), "US$0.00");
+    Check.that("five", Shell.dollars(5000000000L), "US$5.00");
+    Check.that("with cents", Shell.dollars(12340000000L), "US$12.34");
+    Check.that("the most", Shell.dollars(50000000000L), "US$50.00");
+    Check.that("the least", Shell.dollars(1), "US$0.000000001");
   }
 }
