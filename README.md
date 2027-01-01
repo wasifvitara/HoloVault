@@ -2,6 +2,18 @@
 
 A local-first Android collection tracker. See [the product requirements and current scope](PRD.md) and [the engineering handoff](CLAUDE.md).
 
+## What changed in 0.7
+
+An optional, paid reader. HoloVault can ask Claude, Anthropic's online model, to read a card from one photo. Nothing changes, and nothing is sent, unless you add your own Anthropic key.
+
+- **Ask Claude.** In Identify card, "Send this photo to Claude" sends that one photo and nothing else about the item. Claude's reading of the name and collector number goes through the same matching as a typed number, so you get the same list of exact printings. On 25 catalogue pictures, clean and then tilted with blur, each of the three models read the name and the number every time, where the on-phone reader managed 23 and 17, then 16 and 7.
+- **Wear it can see.** Opus and Sonnet also list wear visible in the photo, which you can add to the item's notes line by line. These are observations from one photo, not a grade and not proof that a card is genuine. Haiku is not used for wear: in testing it reported wear on cards that had none.
+- **Your key, kept by Android.** You enter the key in a box that belongs to Android, not to the page. It is encrypted with a key that never leaves the phone's keystore, and it is never in the APK, a backup, the cloud copy or a log. Admin keys are refused. The page that draws the interface never sees the key and cannot reach Anthropic by itself: the app's Android part makes the request, to one fixed address, and accepts only the one kind of request this feature makes (one JPEG and its instructions). The box where you type the key is always hidden from screenshots and screen recording, and it closes if you leave the app.
+- **A budget that fails safe.** The app keeps a monthly total. Before each photo it sets aside the most that photo could cost (about 8 US cents with Opus) and replaces that with the real cost only when a full answer arrives, so a request that is lost part-way is still counted and the figure errs on the high side. A request Anthropic refuses outright costs nothing. The budget starts at US$5 a month, and raising it is confirmed in an Android dialog. Set a spend limit on the key's workspace at Anthropic as well: that is the hard stop.
+- **Plain reasons when it does not work.** No key, no connection, the budget, a refused key, a reached spend limit or an empty credit balance each get their own sentence, with Anthropic's own words where it gave any.
+- **No repeat charges.** An answer is kept on the phone for that photo and model.
+- **Models and cost.** Opus 5.6 (about 1 US cent a photo), Sonnet 5.6 (about half a cent) and Haiku 5.5 (about a thirtieth of a cent). Anthropic keeps what is sent to Opus 5.6 for 30 days, as a condition of that model.
+
 ## What changed in 0.6
 
 HoloVault can now scan cards with its own camera. This is the first version that asks for the camera permission.
@@ -77,7 +89,7 @@ Builds create an ignored signing keystore and password under .local on the first
 
 ## Privacy and data
 
-Inventory and photos use private WebView IndexedDB on the device. Camera scratch space is private and cleared after use. The live scanner's camera frames stay in memory on the phone; captures you have not saved yet are kept in a local store that is left out of backups and of cloud sync. No advertising, analytics or developer keys. Photos are measured and read on the device and are never sent anywhere. Public lookups disclose search terms, card IDs and IP addresses to their respective services. Only values shaped like a catalogue ID are ever looked up. eBay links open the external browser with the search terms.
+Inventory and photos use private WebView IndexedDB on the device. Camera scratch space is private and cleared after use. The live scanner's camera frames stay in memory on the phone; captures you have not saved yet are kept in a local store that is left out of backups and of cloud sync. No advertising, analytics or developer keys. Photos are measured and read on the device and are never sent anywhere, with one exception you control: with a Claude key set, tapping "Send this photo to Claude" sends that one photo, re-encoded so camera details are dropped, with fixed instructions to Anthropic under your key. Nothing else about the item goes with it, and nothing is sent until you tap. Public lookups disclose search terms, card IDs and IP addresses to their respective services. Only values shaped like a catalogue ID are ever looked up. eBay links open the external browser with the search terms.
 
 Backups are encrypted on the device with AES-256-GCM under a key derived from your passphrase with PBKDF2-HMAC-SHA256 at 600,000 iterations. The file is authenticated in chunks, so a truncated, reordered or altered backup is rejected. The strength of a backup is the strength of its passphrase. There is no recovery path for a forgotten one.
 
@@ -86,6 +98,10 @@ Cloud sync, when on, uses the same primitives: a random vault key is wrapped und
 Android cloud backup and device-to-device transfer are switched off for this app. The collection moves only through its own encrypted backups and, if you turn it on, its own encrypted sync. There is no separate database encryption key: the local database is protected by Android's app sandbox, the device lock and the app lock, so keep a device lock enabled.
 
 ## Known limits
+
+- Ask Claude was measured on catalogue pictures, which are easy. It has not been tried on photos of worn, sleeved or foil cards, or on anything but English Pokémon cards. Anthropic's automatic fallback to another model is left off, because it is a beta and this app is updated rarely: a photo Claude declines is simply reported.
+- The app's own budget is an estimate from the token counts in each answer at the prices of 1 January 2027, and it follows the phone's clock: a month that has begun never goes back, but a clock set a month ahead starts a new one. Anthropic's spend limit on the key's workspace is the hard stop.
+- The app cannot check that a photo is sent only on your tap from outside its own interface: the Android part limits where a request can go, what it can contain and how much can be spent, and the interface asks once for each photo.
 
 - Live scan has been exercised on an emulator's virtual camera and on generated frames, not on real cards in a real room. Finding a card is weakest for black-bordered cards (the inner printed frame may be outlined), on tiled or cluttered surfaces, and when the card is small in the frame. A sheet of paper with a card's proportions is outlined too. When the outline is wrong, use the shutter and keep the uncorrected frame.
 - A card that runs off the edge of the frame is never captured by itself, but the scanner often says "No card found" there instead of asking you to move the whole card into view.
