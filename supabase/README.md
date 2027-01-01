@@ -603,6 +603,7 @@ npx supabase db reset              # rebuild from the migrations
 npx supabase test db               # pgTAP
 node test/cloud/security.mjs       # REST, storage and auth checks
 npm run test:cloud-claude          # Ask Claude, with a stand-in for Anthropic
+npm run test:cloud-claude-app      # the same function, asked by the app itself in Chrome
 npx supabase config validate --workdir supabase/cloud
 npx supabase stop
 ```
@@ -617,6 +618,8 @@ limits for a moment.
 It serves the function itself, so do not have `supabase functions serve` running. It uses a made-up key and
 sends nothing to Anthropic. With `CLAUDE_REAL=1` it makes one real, paid request instead, through a
 function that is already being served with a real key; the top of the file says how.
+`claude-app.mjs` has the same users, the same rules and the same stand-in (`claude-stack.mjs`), and drives
+the built app at its own address. Run one of the two at a time. It needs Google Chrome and `openssl`.
 `npm run test:claude-rules`, part of `npm test`, checks the function's rules without Docker.
 
 To remove the storage guards: `drop function private.guard_vault_object() cascade;`

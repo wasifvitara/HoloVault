@@ -27,6 +27,7 @@
     "test:claude-server": "node test/claude-server.mjs",
     "test:claude-rules": "node test/claude-rules.mjs",
     "test:cloud-claude": "node test/cloud/claude.mjs",
+    "test:cloud-claude-app": "node test/cloud/claude-app.mjs",
     "test:many": "node test/many.mjs",
     "test:shell": "node test/shell.mjs",
     "test:detect": "node test/detect.mjs",
